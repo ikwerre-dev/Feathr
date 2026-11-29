@@ -8,6 +8,11 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use feathr::{Browser, BrowserConfig, Extract, FetchConfig};
 
+// mimalloc: faster multi-threaded allocation and lower fragmentation than
+// the system allocator for many short-lived pages.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Parser)]
 #[command(
     name = "feathr",
@@ -112,13 +117,18 @@ fn browser(net: &NetArgs, concurrency: usize) -> Result<Browser> {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_env("FEATHR_LOG")
-                .unwrap_or_else(|_| "info".into()),
-        )
-        .with_writer(io::stderr)
-        .init();
+    // Logging is only set up when it can produce output: `serve` logs at
+    // info by default, other commands only when FEATHR_LOG is set. Building
+    // the filter costs startup time a one-shot command shouldn't pay.
+    let log_filter = std::env::var("FEATHR_LOG")
+        .ok()
+        .or_else(|| matches!(cli.command, Command::Serve { .. }).then(|| "info".to_owned()));
+    if let Some(filter) = log_filter {
+        tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
+            .with_writer(io::stderr)
+            .init();
+    }
 
     match cli.command {
         Command::Open {
