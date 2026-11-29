@@ -1,0 +1,6 @@
+/target
+**/node_modules
+/frontend/dist
+/bench/results/*.json
+.DS_Store
+*.log
