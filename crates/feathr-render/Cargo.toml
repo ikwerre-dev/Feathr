@@ -1,0 +1,26 @@
+[package]
+name = "feathr-render"
+description = "Layout, paint and full-page screenshots for the Feathr headless browser (Blitz: Stylo + Taffy + Vello CPU)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+anyrender = "0.15.1"
+anyrender_vello_cpu = "0.19.0"
+blitz-dom = { version = "0.3.0-beta.6", default-features = false, features = ["svg", "woff"] }
+blitz-html = "0.3.0-beta.6"
+blitz-paint = { version = "0.3.0-beta.6", default-features = false, features = ["svg"] }
+blitz-traits = "0.3.0-beta.6"
+bytes.workspace = true
+parley = { version = "0.13.0", default-features = false, features = ["std"] }
+png = "0.18"
+serde.workspace = true
+thiserror.workspace = true
+url.workspace = true
+
+[lints]
+workspace = true

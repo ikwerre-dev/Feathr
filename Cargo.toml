@@ -18,6 +18,7 @@ categories = ["web-programming", "command-line-utilities"]
 feathr = { path = "crates/feathr", version = "0.1.0" }
 feathr-dom = { path = "crates/feathr-dom", version = "0.1.0" }
 feathr-js = { path = "crates/feathr-js", version = "0.1.0" }
+feathr-render = { path = "crates/feathr-render", version = "0.1.0" }
 feathr-net = { path = "crates/feathr-net", version = "0.1.0" }
 feathr-signature = { path = "crates/feathr-signature", version = "0.1.0" }
 feathr-server = { path = "crates/feathr-server", version = "0.1.0" }
