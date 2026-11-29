@@ -1,0 +1,209 @@
+//! `feathr`: the command-line interface.
+
+use std::io::{self, BufRead, Write};
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use clap::{Args, Parser, Subcommand};
+use feathr::{Browser, BrowserConfig, Extract, FetchConfig};
+
+#[derive(Parser)]
+#[command(
+    name = "feathr",
+    version,
+    about = "A feather-light, blazing-fast headless browser."
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Open one page and print a JSON report.
+    Open {
+        /// URL to open.
+        url: String,
+        #[command(flatten)]
+        extract: ExtractArgs,
+        #[command(flatten)]
+        net: NetArgs,
+        /// Print compact JSON on one line.
+        #[arg(long)]
+        compact: bool,
+    },
+    /// Open many pages concurrently; prints one JSON report per line.
+    Batch {
+        /// File with one URL per line, or `-` for stdin.
+        file: String,
+        #[command(flatten)]
+        extract: ExtractArgs,
+        #[command(flatten)]
+        net: NetArgs,
+        /// Maximum pages in flight at once.
+        #[arg(short = 'j', long, default_value_t = 64)]
+        concurrency: usize,
+    },
+    /// Serve the JSON HTTP API.
+    Serve {
+        /// Address to listen on. Keep it on localhost unless you know why.
+        #[arg(long, default_value = "127.0.0.1:7070")]
+        addr: SocketAddr,
+        #[command(flatten)]
+        net: NetArgs,
+        /// Maximum pages in flight at once.
+        #[arg(short = 'j', long, default_value_t = 64)]
+        concurrency: usize,
+    },
+}
+
+#[derive(Args)]
+struct ExtractArgs {
+    /// CSS selector to extract (repeatable).
+    #[arg(short, long = "select")]
+    selectors: Vec<String>,
+    /// Include all links.
+    #[arg(long)]
+    links: bool,
+    /// Include the visible text.
+    #[arg(long)]
+    text: bool,
+}
+
+#[derive(Args)]
+struct NetArgs {
+    /// Per-request timeout in seconds.
+    #[arg(long, default_value_t = 30)]
+    timeout: u64,
+    /// User-Agent header.
+    #[arg(long)]
+    user_agent: Option<String>,
+}
+
+impl From<ExtractArgs> for Extract {
+    fn from(a: ExtractArgs) -> Self {
+        Self {
+            selectors: a.selectors,
+            links: a.links,
+            text: a.text,
+        }
+    }
+}
+
+fn browser(net: &NetArgs, concurrency: usize) -> Result<Browser> {
+    let mut fetch = FetchConfig {
+        timeout: Duration::from_secs(net.timeout),
+        ..Default::default()
+    };
+    if let Some(ua) = &net.user_agent {
+        fetch.user_agent = ua.clone();
+    }
+    Ok(Browser::new(BrowserConfig {
+        fetch,
+        max_concurrency: concurrency,
+        ..Default::default()
+    })?)
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_env("FEATHR_LOG")
+                .unwrap_or_else(|_| "info".into()),
+        )
+        .with_writer(io::stderr)
+        .init();
+
+    match cli.command {
+        Command::Open {
+            url,
+            extract,
+            net,
+            compact,
+        } => {
+            // A single page needs no thread pool: the current-thread runtime
+            // starts faster and uses less memory.
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let browser = browser(&net, 1)?;
+            let report = rt.block_on(browser.report(&url, &extract.into()))?;
+            let mut out = io::stdout().lock();
+            if compact {
+                serde_json::to_writer(&mut out, &report)?;
+            } else {
+                serde_json::to_writer_pretty(&mut out, &report)?;
+            }
+            writeln!(out)?;
+        }
+        Command::Batch {
+            file,
+            extract,
+            net,
+            concurrency,
+        } => {
+            let urls = read_urls(&file)?;
+            if urls.is_empty() {
+                bail!("no URLs in {file}");
+            }
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            let results =
+                rt.block_on(browser(&net, concurrency)?.report_many(urls.clone(), extract.into()));
+            let mut out = io::BufWriter::new(io::stdout().lock());
+            let mut failed = 0usize;
+            for (url, result) in urls.iter().zip(results) {
+                match result {
+                    Ok(report) => serde_json::to_writer(&mut out, &report)?,
+                    Err(err) => {
+                        failed += 1;
+                        let line = serde_json::json!({
+                            "url": url,
+                            "error": { "code": err.code(), "message": err.to_string() },
+                        });
+                        serde_json::to_writer(&mut out, &line)?;
+                    }
+                }
+                writeln!(out)?;
+            }
+            out.flush()?;
+            if failed > 0 {
+                std::process::exit(2);
+            }
+        }
+        Command::Serve {
+            addr,
+            net,
+            concurrency,
+        } => {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            rt.block_on(feathr_server::serve(addr, browser(&net, concurrency)?))
+                .with_context(|| format!("serving on {addr}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn read_urls(file: &str) -> Result<Vec<String>> {
+    let reader: Box<dyn BufRead> = if file == "-" {
+        Box::new(io::stdin().lock())
+    } else {
+        Box::new(io::BufReader::new(
+            std::fs::File::open(file).with_context(|| format!("opening {file}"))?,
+        ))
+    };
+    let mut urls = Vec::new();
+    for line in reader.lines() {
+        let line = line?;
+        let line = line.trim();
+        if !line.is_empty() && !line.starts_with('#') {
+            urls.push(line.to_owned());
+        }
+    }
+    Ok(urls)
+}
