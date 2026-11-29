@@ -126,3 +126,27 @@ fn rejects_absurd_sizes() {
     .unwrap_err();
     assert!(matches!(err, RenderError::InvalidSize { .. }));
 }
+
+#[test]
+#[ignore = "timing probe, run manually"]
+fn probe_render_stages() {
+    use std::time::Instant;
+    let rows: String = (0..400).map(|i| format!("<tr><td>{i}</td><td>row text {i} lorem ipsum</td><td>{}</td></tr>", i * 7)).collect();
+    let paras: String = (0..60).map(|i| format!("<p>paragraph {i} feather light fast browser page signature agent render parse tree node</p>")).collect();
+    let html = format!("<!doctype html><html><head><style>body{{font-family:sans-serif;max-width:60em;margin:auto}}.x{{color:green}}</style></head><body><h1>Probe</h1>{paras}<table>{rows}</table></body></html>");
+    for _ in 0..3 {
+        let t = Instant::now();
+        let _ctx = fonts::context(&html);
+        let fonts_t = t.elapsed();
+        let t = Instant::now();
+        let mut doc = HtmlDocument::from_html(&html, DocumentConfig { viewport: Some(Viewport::new(1280, 800, 1.0, ColorScheme::Light)), font_ctx: Some(fonts::context(&html)), ..Default::default() });
+        let parse_t = t.elapsed();
+        let t = Instant::now();
+        doc.resolve(0.0);
+        let resolve_t = t.elapsed();
+        let h = doc.root_element().scroll_height().max(doc.root_element().final_layout().size.height);
+        let t = Instant::now();
+        let shot = screenshot(&html, None, &Offline, &RenderOptions { full_page: true, ..Default::default() }).unwrap();
+        eprintln!("fonts {fonts_t:?} from_html {parse_t:?} resolve {resolve_t:?} height {h} | full screenshot {:?} (layout {} paint {} encode {})", t.elapsed(), shot.layout_ms, shot.paint_ms, shot.encode_ms);
+    }
+}

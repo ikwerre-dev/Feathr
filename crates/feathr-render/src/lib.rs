@@ -21,7 +21,7 @@ use std::time::Instant;
 
 use anyrender::ImageRenderer;
 use anyrender_vello_cpu::VelloCpuImageRenderer;
-use blitz_dom::DocumentConfig;
+use blitz_dom::{DocumentConfig, Point};
 use blitz_html::HtmlDocument;
 use blitz_traits::net::{NetHandler, NetProvider, Request};
 use blitz_traits::shell::{ColorScheme, Viewport};
@@ -139,6 +139,11 @@ impl QueueProvider {
 
 const MAX_RESOURCE_ROUNDS: usize = 6;
 
+/// Height of each horizontal strip in device pixels. Chosen so that a
+/// 1280×512 RGBA buffer is about 2.5 MB — one strip at a time holds
+/// well under the budget even for very wide pages.
+const STRIP_HEIGHT_DEVICE: u32 = 512;
+
 /// Renders `html` to a PNG.
 pub fn screenshot(
     html: &str,
@@ -231,20 +236,7 @@ pub fn screenshot(
     };
     let layout_ms = ms(layout_started.elapsed());
 
-    let paint_started = Instant::now();
-    let mut renderer = VelloCpuImageRenderer::new(width, height);
-    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
-    renderer.render_to_vec(
-        |scene| blitz_paint::paint_scene(scene, &mut doc, scale as f64, width, height, 0, 0),
-        &mut rgba,
-    );
-    let paint_ms = ms(paint_started.elapsed());
-
-    let encode_started = Instant::now();
-    drop(renderer);
-    let png = encode_png_on_white(&rgba, width, height)?;
-    drop(rgba);
-    let encode_ms = ms(encode_started.elapsed());
+    let (png, paint_ms, encode_ms) = paint_and_encode_strips(&mut doc, scale, width, height)?;
     let _ = started;
 
     Ok(Screenshot {
@@ -260,14 +252,33 @@ pub fn screenshot(
     })
 }
 
-/// Flattens premultiplied RGBA onto a white background (like a browser's
-/// default canvas) and encodes an RGB PNG. Rows are converted and streamed
-/// one at a time, so no second full-size image buffer is allocated.
-fn encode_png_on_white(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, RenderError> {
+/// Paints the page in horizontal bands and streams each band straight into
+/// the PNG writer. The RGBA buffer never holds more than one band, so the
+/// peak memory does not grow with page height. A viewport screenshot fits
+/// in a single band; a tall full-page screenshot is split into several.
+///
+/// Rows are flattened from premultiplied RGBA onto a white background (like
+/// a browser's default canvas) and written as RGB, so there is no second
+/// full-size image buffer at any point.
+fn paint_and_encode_strips(
+    doc: &mut blitz_html::HtmlDocument,
+    scale: f32,
+    width: u32,
+    height: u32,
+) -> Result<(Vec<u8>, f64, f64), RenderError> {
     use std::io::Write;
     let err = |e: &dyn std::fmt::Display| RenderError::Encode(e.to_string());
-    let mut out = Vec::with_capacity(rgba.len() / 8);
+
+    let mut paint_total = std::time::Duration::ZERO;
+    let mut encode_total = std::time::Duration::ZERO;
+
+    // Start with one strip's worth of capacity; a PNG of a well-compressing
+    // page is usually smaller than that, and the Vec grows for the rest.
+    // Allocating the full raw size up front would wipe out the memory win.
+    let mut out = Vec::with_capacity(width as usize * STRIP_HEIGHT_DEVICE as usize);
+
     {
+        let encode_start = Instant::now();
         let mut encoder = png::Encoder::new(&mut out, width, height);
         encoder.set_color(png::ColorType::Rgb);
         encoder.set_depth(png::BitDepth::Eight);
@@ -275,19 +286,62 @@ fn encode_png_on_white(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, 
         encoder.set_filter(png::Filter::Sub);
         let mut writer = encoder.write_header().map_err(|e| err(&e))?;
         let mut stream = writer.stream_writer().map_err(|e| err(&e))?;
+        encode_total += encode_start.elapsed();
+
         let mut row = vec![0u8; width as usize * 3];
-        for source in rgba.chunks_exact(width as usize * 4) {
-            for (dst, px) in row.chunks_exact_mut(3).zip(source.chunks_exact(4)) {
-                let inv = 255 - px[3] as u16;
-                dst[0] = (px[0] as u16 + inv).min(255) as u8;
-                dst[1] = (px[1] as u16 + inv).min(255) as u8;
-                dst[2] = (px[2] as u16 + inv).min(255) as u8;
+        // One renderer, reused for every strip. For same-sized strips we only
+        // pay for `reset()` (cheap: drops recorded commands, keeps buffers);
+        // the last strip may be shorter, which triggers one `resize()`.
+        let first_strip_h = STRIP_HEIGHT_DEVICE.min(height);
+        let mut renderer = VelloCpuImageRenderer::new(width, first_strip_h);
+        let mut current_strip_h = first_strip_h;
+        let mut rgba: Vec<u8> = Vec::with_capacity(width as usize * first_strip_h as usize * 4);
+        let mut y: u32 = 0;
+        while y < height {
+            let strip_h = STRIP_HEIGHT_DEVICE.min(height - y);
+
+            let paint_start = Instant::now();
+            if strip_h != current_strip_h {
+                renderer.resize(width, strip_h);
+                current_strip_h = strip_h;
+            } else {
+                renderer.reset();
             }
-            stream.write_all(&row).map_err(|e| err(&e))?;
+            // Scroll the document so that document row `y` (device px) lands
+            // at the top of this strip. paint_scene reads viewport_scroll
+            // live and translates every element by -scroll * scale, so we
+            // never need a negative initial_y (which the u32 API disallows).
+            doc.set_viewport_scroll(Point {
+                x: 0.0,
+                y: y as f64 / scale as f64,
+            });
+            renderer.render_to_vec(
+                |scene| blitz_paint::paint_scene(scene, doc, scale as f64, width, strip_h, 0, 0),
+                &mut rgba,
+            );
+            paint_total += paint_start.elapsed();
+
+            let enc_start = Instant::now();
+            for source in rgba.chunks_exact(width as usize * 4) {
+                for (dst, px) in row.chunks_exact_mut(3).zip(source.chunks_exact(4)) {
+                    let inv = 255 - px[3] as u16;
+                    dst[0] = (px[0] as u16 + inv).min(255) as u8;
+                    dst[1] = (px[1] as u16 + inv).min(255) as u8;
+                    dst[2] = (px[2] as u16 + inv).min(255) as u8;
+                }
+                stream.write_all(&row).map_err(|e| err(&e))?;
+            }
+            encode_total += enc_start.elapsed();
+
+            y += strip_h;
         }
+
+        let enc_start = Instant::now();
         stream.finish().map_err(|e| err(&e))?;
+        encode_total += enc_start.elapsed();
     }
-    Ok(out)
+
+    Ok((out, ms(paint_total), ms(encode_total)))
 }
 
 fn ms(d: std::time::Duration) -> f64 {
