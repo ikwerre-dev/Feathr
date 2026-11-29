@@ -10,6 +10,7 @@ authors.workspace = true
 
 [dependencies]
 ego-tree.workspace = true
+html5ever.workspace = true
 scraper = { workspace = true, features = ["atomic"] }
 serde.workspace = true
 thiserror.workspace = true

@@ -12,12 +12,17 @@
 //! assert_eq!(doc.select("p.a").unwrap()[0].text, "one");
 //! ```
 
+mod mutate;
+
 use std::collections::BTreeMap;
 
 use ego_tree::iter::Edge;
 use scraper::{ElementRef, Html, Node, Selector};
 use serde::{Deserialize, Serialize};
 use url::Url;
+
+pub use ego_tree::NodeId;
+pub use mutate::NodeKind;
 
 /// Elements whose text content is never visible to a user.
 const INVISIBLE_TAGS: &[&str] = &["script", "style", "noscript", "template", "head"];
@@ -169,9 +174,14 @@ impl Document {
         collapse_whitespace(parts.into_iter())
     }
 
-    /// Total number of element nodes in the document.
+    /// Number of element nodes attached to the document.
     pub fn element_count(&self) -> usize {
-        self.html.tree.values().filter(|n| n.is_element()).count()
+        self.html
+            .tree
+            .root()
+            .descendants()
+            .filter(|n| n.value().is_element())
+            .count()
     }
 
     /// Walks the tree depth-first in document order.
