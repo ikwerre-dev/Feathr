@@ -119,7 +119,8 @@ pub struct ScreenshotTimings {
 }
 
 /// A rendered page.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ScreenshotResult {
     /// URL that was requested.
     pub url: String,
@@ -144,4 +145,9 @@ pub struct ScreenshotResult {
     /// The PNG image.
     #[serde(skip)]
     pub png: Vec<u8>,
+    /// True when the PNG came from the screenshot cache instead of being
+    /// freshly rendered. Fetch, parse and JavaScript still ran; layout,
+    /// paint and encode did not.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cached: bool,
 }

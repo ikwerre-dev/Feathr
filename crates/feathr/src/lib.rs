@@ -20,6 +20,7 @@
 
 mod browser;
 mod report;
+mod screenshot_cache;
 
 pub use browser::{Browser, BrowserConfig, Page};
 pub use feathr_render::{RenderError, RenderOptions};

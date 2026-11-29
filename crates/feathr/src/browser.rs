@@ -33,6 +33,10 @@ pub struct BrowserConfig {
     pub plan_cache_capacity: usize,
     /// Minimum similarity for a non-exact plan-cache hit.
     pub plan_similarity: f32,
+    /// Maximum rendered screenshots kept for reuse (0 disables the cache).
+    /// A hit returns the stored PNG without running layout, paint or PNG
+    /// encode again — fetch, parse and JavaScript still run.
+    pub screenshot_cache_capacity: usize,
 }
 
 impl Default for BrowserConfig {
@@ -44,6 +48,7 @@ impl Default for BrowserConfig {
             max_concurrency: 64,
             plan_cache_capacity: 1024,
             plan_similarity: 0.9,
+            screenshot_cache_capacity: 256,
         }
     }
 }
@@ -60,6 +65,7 @@ struct Inner {
     plan_similarity: f32,
     javascript: bool,
     js: JsConfig,
+    screenshots: crate::screenshot_cache::ScreenshotCache,
 }
 
 /// A headless browser. Cheap to clone; clones share connections, the
@@ -152,8 +158,16 @@ impl Browser {
                 plan_similarity: config.plan_similarity,
                 javascript: config.javascript,
                 js,
+                screenshots: crate::screenshot_cache::ScreenshotCache::new(
+                    config.screenshot_cache_capacity,
+                ),
             }),
         })
+    }
+
+    /// Number of screenshots currently in the result cache.
+    pub fn screenshot_cache_len(&self) -> usize {
+        self.inner.screenshots.len()
     }
 
     /// The plan cache shared by every page of this browser.
@@ -266,6 +280,11 @@ impl Browser {
 
     /// Opens a page (running its JavaScript unless disabled) and renders it
     /// to a PNG: the viewport, or the whole page with `full_page`.
+    ///
+    /// When the browser's screenshot cache is enabled and the page's
+    /// content signature plus options match a previous render, the cached
+    /// PNG is returned (`cached: true`) without running layout, paint or
+    /// PNG encode again.
     pub async fn screenshot(
         &self,
         url: &str,
@@ -275,6 +294,40 @@ impl Browser {
         let page = self
             .open_with(url, options.js.unwrap_or(self.inner.javascript))
             .await?;
+
+        // Cache lookup: the key combines the post-JS content hash (the
+        // visible-text signature) and the options. A match means the user
+        // would see the same pixels, so we can skip the render.
+        let cache_key = if self.inner.screenshots.enabled() {
+            Some(crate::screenshot_cache::key_for(
+                &page.signature.content,
+                options,
+            ))
+        } else {
+            None
+        };
+        if let Some(key) = cache_key.as_deref() {
+            if let Some(hit) = self.inner.screenshots.get(key) {
+                let mut result = (*hit).clone();
+                // Keep the fields that describe *this* request; rendering
+                // was skipped, so its stage timings stay zero.
+                result.url = page.url.clone();
+                result.final_url = page.final_url.to_string();
+                result.status = page.status;
+                result.title = page.document.title();
+                result.timings.fetch_ms = ms(page.fetch_time);
+                result.timings.parse_ms = ms(page.parse_time);
+                result.timings.js_ms = ms(page.js_time);
+                result.timings.resources_ms = 0.0;
+                result.timings.layout_ms = 0.0;
+                result.timings.paint_ms = 0.0;
+                result.timings.encode_ms = 0.0;
+                result.timings.total_ms = ms(started.elapsed());
+                result.cached = true;
+                return Ok(result);
+            }
+        }
+
         let html = page.document.to_html();
         let base = page.final_url.clone();
         let render = options.render.clone();
@@ -290,7 +343,7 @@ impl Browser {
         .await
         .unwrap_or_else(|err| std::panic::resume_unwind(err.into_panic()))?;
 
-        Ok(ScreenshotResult {
+        let result = ScreenshotResult {
             url: page.url.clone(),
             final_url: page.final_url.to_string(),
             status: page.status,
@@ -311,7 +364,16 @@ impl Browser {
                 total_ms: ms(started.elapsed()),
             },
             png: shot.png,
-        })
+            cached: false,
+        };
+
+        if let Some(key) = cache_key {
+            self.inner
+                .screenshots
+                .insert(key, std::sync::Arc::new(result.clone()));
+        }
+
+        Ok(result)
     }
 
     fn build_report(&self, page: &Page, extract: &Extract) -> Result<PageReport, Error> {
@@ -573,6 +635,80 @@ mod tests {
         assert!(shot.height >= 240);
         assert_eq!(&shot.png[1..4], b"PNG");
         assert!(shot.timings.total_ms >= shot.timings.paint_ms);
+    }
+
+    #[tokio::test]
+    async fn repeat_screenshots_of_the_same_page_hit_the_cache() {
+        let server = FixtureServer::start().await;
+        let options = ScreenshotOptions {
+            render: feathr_render::RenderOptions {
+                width: 320,
+                height: 240,
+                full_page: true,
+                ..Default::default()
+            },
+            js: None,
+        };
+        let browser = browser();
+        let first = browser
+            .screenshot(server.url("/spa").as_str(), &options)
+            .await
+            .unwrap();
+        assert!(!first.cached, "first render is not a cache hit");
+        assert_eq!(browser.screenshot_cache_len(), 1);
+
+        let second = browser
+            .screenshot(server.url("/spa").as_str(), &options)
+            .await
+            .unwrap();
+        assert!(second.cached, "second render should hit the cache");
+        assert_eq!(second.png, first.png, "cached PNG matches the first");
+        assert_eq!(second.timings.paint_ms, 0.0);
+        assert_eq!(second.timings.encode_ms, 0.0);
+        assert_eq!(second.timings.layout_ms, 0.0);
+        // Changing an option (here, a different width) must miss the cache
+        // because the pixels would differ.
+        let wider = ScreenshotOptions {
+            render: feathr_render::RenderOptions {
+                width: 400,
+                ..options.render.clone()
+            },
+            ..options.clone()
+        };
+        let third = browser
+            .screenshot(server.url("/spa").as_str(), &wider)
+            .await
+            .unwrap();
+        assert!(!third.cached, "different options should not hit");
+        assert_eq!(browser.screenshot_cache_len(), 2);
+    }
+
+    #[tokio::test]
+    async fn screenshot_cache_can_be_disabled() {
+        let server = FixtureServer::start().await;
+        let mut config = BrowserConfig::default();
+        config.screenshot_cache_capacity = 0;
+        let browser = Browser::new(config).unwrap();
+        let options = ScreenshotOptions {
+            render: feathr_render::RenderOptions {
+                width: 320,
+                height: 240,
+                full_page: true,
+                ..Default::default()
+            },
+            js: None,
+        };
+        let first = browser
+            .screenshot(server.url("/spa").as_str(), &options)
+            .await
+            .unwrap();
+        let second = browser
+            .screenshot(server.url("/spa").as_str(), &options)
+            .await
+            .unwrap();
+        assert!(!first.cached);
+        assert!(!second.cached);
+        assert_eq!(browser.screenshot_cache_len(), 0);
     }
 
     #[tokio::test]
