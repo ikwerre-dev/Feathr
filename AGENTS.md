@@ -11,8 +11,11 @@ Read `CONTRIBUTING.md` (workflow and code patterns) and
 
 ## Rules
 
-- Keep crate boundaries: `dom` has no network code, `net` has no HTML code.
-- Library code: no `unwrap`/`expect`, no printing, no `unsafe`, `thiserror`
+- Keep crate boundaries: `dom` has no network code, `net` has no HTML code,
+  `js` and `render` load resources only through caller-supplied loaders.
+- Disk-light test runs: `cargo test --release --workspace` reuses release builds.
+- Library code: no `unwrap`/`expect`, no printing, no new `unsafe` (the only
+  allowed block is in `feathr-js/src/prelude_cache.rs`), `thiserror`
   errors with a stable `code()` when they reach the API.
 - Every untrusted input needs a limit; tree algorithms must be iterative.
 - Tests use `feathr-testkit`, never the public internet.

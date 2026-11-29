@@ -63,7 +63,8 @@ These are enforced by review and, where possible, by lints in `Cargo.toml`.
 - **One responsibility per crate.** `dom` knows nothing about the network;
   `net` knows nothing about HTML. The `feathr` crate composes them. New
   subsystems (JS, rendering) get their own crate.
-- **Dependencies point inward:** `cli → server → feathr → {dom, net, signature}`.
+- **Dependencies point inward:** `cli → server → feathr → {dom, net, js, render, signature}`.
+  `render` and `js` never do networking themselves; they ask the caller.
   Never the other way.
 - **Public APIs return owned, serializable data** (`ElementData`, `PageReport`)
   rather than borrowed views, so results can cross threads and the wire.
@@ -77,8 +78,9 @@ These are enforced by review and, where possible, by lints in `Cargo.toml`.
   with `#![allow(clippy::unwrap_used)]` in the test module.
 
 ### Safety and limits
-- `unsafe` is forbidden workspace-wide. Lifting this needs a design
-  discussion and a benchmark that proves it is worth it.
+- `unsafe` is denied workspace-wide. The only exception is the audited
+  bytecode loader in `feathr-js/src/prelude_cache.rs`. Adding another needs a
+  design discussion, a `SAFETY:` comment and a benchmark proving it is worth it.
 - Anything that consumes untrusted input has a limit: body size, timeouts,
   redirects, batch size, cache capacity. Unbounded growth is a bug.
 - Algorithms over the DOM must be iterative or depth-bounded, never
