@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use feathr_dom::{ElementData, Link};
+use feathr_js::JsReport;
 use feathr_signature::Signature;
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +17,9 @@ pub struct Extract {
     pub links: bool,
     /// Include the page's visible text.
     pub text: bool,
+    /// Run JavaScript for this page; `None` uses the browser default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub js: Option<bool>,
 }
 
 /// Where the time went, in milliseconds.
@@ -25,6 +29,8 @@ pub struct Timings {
     pub fetch_ms: f64,
     /// HTML parsing and signature computation.
     pub parse_ms: f64,
+    /// Running the page's JavaScript (0 when none ran).
+    pub js_ms: f64,
     /// Running the requested extraction.
     pub extract_ms: f64,
     /// Everything, end to end.
@@ -72,6 +78,9 @@ pub struct PageReport {
     /// A known plan for this kind of page, if the plan cache had one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan: Option<PlanMatch>,
+    /// What the page's JavaScript did, when it ran.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub js: Option<JsReport>,
     /// Timing breakdown.
     pub timings: Timings,
 }

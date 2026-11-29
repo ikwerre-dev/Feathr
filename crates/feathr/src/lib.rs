@@ -24,7 +24,8 @@ mod report;
 pub use browser::{Browser, BrowserConfig, Page};
 pub use report::{Extract, PageReport, PlanMatch, Timings};
 
-pub use feathr_dom::{Document, DomError, ElementData, Link, Visit};
+pub use feathr_dom::{Document, DomError, ElementData, Link, NodeId, Visit};
+pub use feathr_js::{ConsoleLine, JsConfig, JsReport};
 pub use feathr_net::{FetchConfig, FetchError};
 pub use feathr_signature::{CacheHit, PlanCache, Signature};
 

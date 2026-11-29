@@ -1,12 +1,14 @@
-//! The browser: shared fetcher, concurrency limit and plan cache.
+//! The browser: shared fetcher, concurrency limit, plan cache and JS engine.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use feathr_dom::Document;
+use feathr_js::{JsConfig, JsReport, ResourceLoader};
 use feathr_net::{FetchConfig, Fetcher};
 use feathr_signature::{PlanCache, Signature};
+use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use url::Url;
@@ -19,6 +21,10 @@ use crate::report::{Extract, PageReport, PlanMatch, Timings};
 pub struct BrowserConfig {
     /// Network limits.
     pub fetch: FetchConfig,
+    /// Run page JavaScript by default (requests can override it).
+    pub javascript: bool,
+    /// JavaScript limits.
+    pub js: JsConfig,
     /// Maximum pages loading at the same time.
     pub max_concurrency: usize,
     /// Maximum plans kept in the plan cache.
@@ -31,6 +37,8 @@ impl Default for BrowserConfig {
     fn default() -> Self {
         Self {
             fetch: FetchConfig::default(),
+            javascript: true,
+            js: JsConfig::default(),
             max_concurrency: 64,
             plan_cache_capacity: 1024,
             plan_similarity: 0.9,
@@ -43,6 +51,8 @@ struct Inner {
     limiter: Semaphore,
     plans: PlanCache<serde_json::Value>,
     plan_similarity: f32,
+    javascript: bool,
+    js: JsConfig,
 }
 
 /// A headless browser. Cheap to clone; clones share connections, the
@@ -57,6 +67,7 @@ impl std::fmt::Debug for Browser {
         f.debug_struct("Browser")
             .field("available_slots", &self.inner.limiter.available_permits())
             .field("plans", &self.inner.plans.len())
+            .field("javascript", &self.inner.javascript)
             .finish()
     }
 }
@@ -70,8 +81,10 @@ pub struct Page {
     bytes: usize,
     document: Document,
     signature: Signature,
+    js: Option<JsReport>,
     fetch_time: Duration,
     parse_time: Duration,
+    js_time: Duration,
 }
 
 impl Page {
@@ -87,25 +100,49 @@ impl Page {
     pub fn status(&self) -> u16 {
         self.status
     }
-    /// The parsed document.
+    /// The parsed (and, if JavaScript ran, mutated) document.
     pub fn document(&self) -> &Document {
         &self.document
     }
-    /// The page signature.
+    /// The page signature, computed after JavaScript ran.
     pub fn signature(&self) -> &Signature {
         &self.signature
+    }
+    /// What the page's JavaScript did, if any ran.
+    pub fn js(&self) -> Option<&JsReport> {
+        self.js.as_ref()
+    }
+}
+
+/// Loads page subresources from the JavaScript thread by blocking on the
+/// shared async fetcher.
+struct NetLoader {
+    fetcher: Fetcher,
+    runtime: Handle,
+}
+
+impl ResourceLoader for NetLoader {
+    fn load(&mut self, url: &Url) -> Result<(u16, String), String> {
+        self.runtime
+            .block_on(self.fetcher.get_resource(url))
+            .map(|r| (r.status, r.body))
+            .map_err(|e| e.to_string())
     }
 }
 
 impl Browser {
     /// Creates a browser.
     pub fn new(config: BrowserConfig) -> Result<Self, Error> {
+        let mut js = config.js;
+        js.user_agent.clone_from(&config.fetch.user_agent);
         Ok(Self {
             inner: Arc::new(Inner {
                 fetcher: Fetcher::new(&config.fetch)?,
                 limiter: Semaphore::new(config.max_concurrency.max(1)),
                 plans: PlanCache::new(config.plan_cache_capacity),
                 plan_similarity: config.plan_similarity,
+                javascript: config.javascript,
+                js,
             }),
         })
     }
@@ -115,23 +152,54 @@ impl Browser {
         &self.inner.plans
     }
 
-    /// Fetches and parses a page.
+    /// Fetches and parses a page, running its JavaScript if the browser is
+    /// configured to.
     pub async fn open(&self, url: &str) -> Result<Page, Error> {
+        self.open_with(url, self.inner.javascript).await
+    }
+
+    /// Fetches and parses a page; `javascript` overrides the browser default.
+    ///
+    /// Pages without runnable scripts never start a JavaScript engine, so
+    /// static pages cost the same with JavaScript enabled.
+    pub async fn open_with(&self, url: &str, javascript: bool) -> Result<Page, Error> {
         let parsed = Url::parse(url).map_err(|err| Error::InvalidUrl {
             url: url.to_owned(),
             reason: err.to_string(),
         })?;
 
-        let response = {
-            // Closed only if the semaphore is dropped, which cannot happen
-            // while `self` is alive; treat it as unlimited just in case.
-            let _permit = self.inner.limiter.acquire().await.ok();
-            self.inner.fetcher.get(&parsed).await?
-        };
+        // Held for the whole page (fetch + JS) so concurrency also bounds
+        // memory. Closed only if the semaphore is dropped, which cannot
+        // happen while `self` is alive.
+        let _permit = self.inner.limiter.acquire().await.ok();
+        let response = self.inner.fetcher.get(&parsed).await?;
 
         let parse_started = Instant::now();
-        let document = Document::parse(&response.body, Some(&response.url));
+        let mut document = Document::parse(&response.body, Some(&response.url));
+        let mut parse_time = parse_started.elapsed();
+
+        let mut js_report = None;
+        let mut js_time = Duration::ZERO;
+        if javascript && feathr_js::has_scripts(&document) {
+            let js_started = Instant::now();
+            let loader = NetLoader {
+                fetcher: self.inner.fetcher.clone(),
+                runtime: Handle::current(),
+            };
+            let config = self.inner.js.clone();
+            let (doc, report) = tokio::task::spawn_blocking(move || {
+                feathr_js::run_page(document, Box::new(loader), &config)
+            })
+            .await
+            .unwrap_or_else(|err| std::panic::resume_unwind(err.into_panic()));
+            document = doc;
+            js_report = Some(report);
+            js_time = js_started.elapsed();
+        }
+
+        let sign_started = Instant::now();
         let signature = Signature::of(&document);
+        parse_time += sign_started.elapsed();
         Ok(Page {
             url: url.to_owned(),
             final_url: response.url,
@@ -139,15 +207,19 @@ impl Browser {
             bytes: response.bytes,
             document,
             signature,
+            js: js_report,
             fetch_time: response.elapsed,
-            parse_time: parse_started.elapsed(),
+            parse_time,
+            js_time,
         })
     }
 
     /// Opens a page and extracts a serializable report from it.
     pub async fn report(&self, url: &str, extract: &Extract) -> Result<PageReport, Error> {
         let started = Instant::now();
-        let page = self.open(url).await?;
+        let page = self
+            .open_with(url, extract.js.unwrap_or(self.inner.javascript))
+            .await?;
         let mut report = self.build_report(&page, extract)?;
         report.timings.total_ms = ms(started.elapsed());
         Ok(report)
@@ -212,9 +284,11 @@ impl Browser {
             links: extract.links.then(|| doc.links()),
             text: extract.text.then(|| doc.text()),
             plan,
+            js: page.js.clone(),
             timings: Timings {
                 fetch_ms: ms(page.fetch_time),
                 parse_ms: ms(page.parse_time),
+                js_ms: ms(page.js_time),
                 extract_ms: ms(started.elapsed()),
                 total_ms: 0.0,
             },
@@ -256,6 +330,7 @@ mod tests {
             selectors: vec!["h1".into(), "p.lead".into()],
             links: true,
             text: true,
+            js: None,
         };
         let report = browser()
             .report(server.url("/article").as_str(), &extract)
@@ -344,5 +419,55 @@ mod tests {
         let hit = similar.plan.unwrap();
         assert!(!hit.exact);
         assert_eq!(hit.plan["items"], "li.item");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn javascript_rendered_content_is_extracted() {
+        let server = FixtureServer::start().await;
+        let extract = Extract {
+            selectors: vec!["li.item".into()],
+            ..Default::default()
+        };
+        let report = browser()
+            .report(server.url("/spa").as_str(), &extract)
+            .await
+            .unwrap();
+        let js = report.js.as_ref().unwrap();
+        assert!(js.errors.is_empty(), "{:?}", js.errors);
+        assert_eq!(js.scripts_run, 1);
+        assert_eq!(report.title.as_deref(), Some("SPA ready"));
+        let names: Vec<_> = report.matches["li.item"]
+            .iter()
+            .map(|e| e.text.as_str())
+            .collect();
+        assert_eq!(names, ["Alpha", "Beta", "Gamma"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn javascript_can_be_disabled_per_request() {
+        let server = FixtureServer::start().await;
+        let extract = Extract {
+            selectors: vec!["li.item".into()],
+            js: Some(false),
+            ..Default::default()
+        };
+        let report = browser()
+            .report(server.url("/spa").as_str(), &extract)
+            .await
+            .unwrap();
+        assert!(report.js.is_none());
+        assert!(report.matches["li.item"].is_empty());
+        assert_eq!(report.title.as_deref(), Some("Loading…"));
+    }
+
+    #[tokio::test]
+    async fn static_pages_never_start_the_js_engine() {
+        let server = FixtureServer::start().await;
+        let report = browser()
+            .report(server.url("/listing/3").as_str(), &Extract::default())
+            .await
+            .unwrap();
+        assert!(report.js.is_none());
+        assert_eq!(report.timings.js_ms, 0.0);
     }
 }

@@ -69,6 +69,9 @@ struct ExtractArgs {
     /// Include the visible text.
     #[arg(long)]
     text: bool,
+    /// Don't run page JavaScript.
+    #[arg(long)]
+    no_js: bool,
 }
 
 #[derive(Args)]
@@ -87,6 +90,7 @@ impl From<ExtractArgs> for Extract {
             selectors: a.selectors,
             links: a.links,
             text: a.text,
+            js: a.no_js.then_some(false),
         }
     }
 }

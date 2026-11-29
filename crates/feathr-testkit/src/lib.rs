@@ -78,6 +78,20 @@ fn routes() -> Router {
                 (status, html(format!("<title>{code}</title>")))
             }),
         )
+        .route("/spa", get(|| async { html(SPA_HTML.to_owned()) }))
+        .route(
+            "/spa.js",
+            get(|| async { ([(header::CONTENT_TYPE, "application/javascript")], SPA_JS) }),
+        )
+        .route(
+            "/api/items.json",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "application/json")],
+                    r#"{"items":["Alpha","Beta","Gamma"]}"#,
+                )
+            }),
+        )
         .route(
             "/image.png",
             get(|| async {
@@ -92,6 +106,28 @@ fn routes() -> Router {
 fn html(body: String) -> impl IntoResponse {
     ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], body)
 }
+
+/// A single-page app shell: the content only exists after JavaScript runs.
+pub const SPA_HTML: &str = r#"<!doctype html><html><head><title>Loading…</title></head>
+<body><div id="root"></div><script src="/spa.js"></script></body></html>"#;
+
+/// Script for [`SPA_HTML`]: fetches JSON and renders a list after a timer.
+pub const SPA_JS: &str = r#"
+fetch("/api/items.json").then(r => r.json()).then(data => {
+  setTimeout(() => {
+    const ul = document.createElement("ul");
+    ul.id = "items";
+    for (const name of data.items) {
+      const li = document.createElement("li");
+      li.className = "item";
+      li.textContent = name;
+      ul.appendChild(li);
+    }
+    document.getElementById("root").appendChild(ul);
+    document.title = "SPA ready";
+  }, 250);
+});
+"#;
 
 /// A small article page with a title, headings, links and hidden script text.
 pub fn article_html() -> String {
