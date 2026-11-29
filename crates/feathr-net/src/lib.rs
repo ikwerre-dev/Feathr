@@ -119,6 +119,16 @@ impl Fetcher {
     /// Non-2xx responses are returned (with their status) rather than treated
     /// as errors, like a browser would render an error page.
     pub async fn get(&self, url: &Url) -> Result<Response, FetchError> {
+        self.fetch(url, true).await
+    }
+
+    /// Fetches a subresource (script, JSON, text) with `GET`. Same limits as
+    /// [`Fetcher::get`], but any content type is accepted.
+    pub async fn get_resource(&self, url: &Url) -> Result<Response, FetchError> {
+        self.fetch(url, false).await
+    }
+
+    async fn fetch(&self, url: &Url, document_only: bool) -> Result<Response, FetchError> {
         if !matches!(url.scheme(), "http" | "https") {
             return Err(FetchError::UnsupportedScheme(url.scheme().to_owned()));
         }
@@ -130,7 +140,7 @@ impl Fetcher {
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
-        if let Some(ct) = &content_type {
+        if document_only && let Some(ct) = &content_type {
             let mime = ct
                 .split(';')
                 .next()
@@ -232,6 +242,17 @@ mod tests {
         let server = FixtureServer::start().await;
         let err = fetcher().get(&server.url("/image.png")).await.unwrap_err();
         assert!(matches!(err, FetchError::NotADocument(_)));
+    }
+
+    #[tokio::test]
+    async fn resources_accept_any_content_type() {
+        let server = FixtureServer::start().await;
+        let res = fetcher()
+            .get_resource(&server.url("/image.png"))
+            .await
+            .unwrap();
+        assert_eq!(res.status, 200);
+        assert_eq!(res.bytes, 4);
     }
 
     #[tokio::test]
