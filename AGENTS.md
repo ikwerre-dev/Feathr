@@ -18,3 +18,4 @@ Read `CONTRIBUTING.md` (workflow and code patterns) and
 - Tests use `feathr-testkit`, never the public internet.
 - Conventional Commits, one logical change per commit.
 - Don't state performance numbers that you have not measured with `make bench`.
+- Never add AI attribution to commits or PRs (no `Co-Authored-By: Claude` trailers, no "Generated with" lines).
