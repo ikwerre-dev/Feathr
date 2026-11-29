@@ -1,0 +1,19 @@
+[package]
+name = "feathr-dom"
+description = "HTML parsing, DOM queries and tree walking for the Feathr headless browser."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+ego-tree.workspace = true
+scraper = { workspace = true, features = ["atomic"] }
+serde.workspace = true
+thiserror.workspace = true
+url.workspace = true
+
+[lints]
+workspace = true
