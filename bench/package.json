@@ -1,0 +1,15 @@
+{
+  "name": "feathr-bench",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Benchmarks Feathr against headless Chromium on identical local pages.",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "bench": "node run.mjs"
+  },
+  "dependencies": {
+    "@puppeteer/browsers": "^3.3.0",
+    "puppeteer-core": "^25.19.0"
+  }
+}
