@@ -1,0 +1,16 @@
+[package]
+name = "feathr-testkit"
+description = "Local fixture HTTP server shared by Feathr's tests. Not published."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+axum.workspace = true
+tokio.workspace = true
+url.workspace = true
+
+[lints]
+workspace = true
