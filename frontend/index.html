@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Feathr Demo</title>
+  </head>
+  <body>
+    <header class="top">
+      <div class="brand">
+        <span class="logo" aria-hidden="true">🪶</span>
+        <div>
+          <h1>Feathr</h1>
+          <p>Feather-light headless browser</p>
+        </div>
+      </div>
+      <span id="health" class="pill">checking API…</span>
+    </header>
+
+    <main>
+      <nav class="tabs" role="tablist">
+        <button role="tab" aria-selected="true" data-tab="open">Open a page</button>
+        <button role="tab" aria-selected="false" data-tab="batch">Batch</button>
+      </nav>
+
+      <section id="tab-open" class="panel">
+        <form id="open-form" class="card form">
+          <label>URL <input name="url" type="url" required value="https://example.com" /></label>
+          <label>CSS selectors <span class="hint">comma separated</span>
+            <input name="selectors" value="h1, p" />
+          </label>
+          <div class="row">
+            <label class="check"><input name="links" type="checkbox" checked /> Links</label>
+            <label class="check"><input name="text" type="checkbox" /> Visible text</label>
+            <button type="submit">Open</button>
+          </div>
+        </form>
+        <div id="open-result"></div>
+      </section>
+
+      <section id="tab-batch" class="panel" hidden>
+        <form id="batch-form" class="card form">
+          <label>URLs <span class="hint">one per line</span>
+            <textarea name="urls" rows="6">https://example.com
+https://example.org
+https://www.iana.org/help/example-domains</textarea>
+          </label>
+          <label>CSS selectors <span class="hint">comma separated</span>
+            <input name="selectors" value="h1" />
+          </label>
+          <div class="row"><button type="submit">Run batch</button></div>
+        </form>
+        <div id="batch-result"></div>
+      </section>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
