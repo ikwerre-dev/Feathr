@@ -1,0 +1,24 @@
+[package]
+name = "feathr-server"
+description = "JSON-over-HTTP API for driving the Feathr headless browser from any language."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+axum.workspace = true
+feathr.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+feathr-testkit.workspace = true
+tower.workspace = true
+
+[lints]
+workspace = true
