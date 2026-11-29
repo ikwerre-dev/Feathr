@@ -412,7 +412,12 @@ fn run_script(ctx: &rquickjs::Ctx<'_>, state: &Rc<RefCell<State>>, script: NodeI
     };
 
     call_hook(ctx, state, "__feathr_currentScript", (handle,));
-    if let Err(err) = ctx.eval::<(), _>(source).catch(ctx) {
+    // Classic scripts run in sloppy mode in browsers; rquickjs defaults to
+    // strict, which breaks ordinary page code (e.g. assigning read-only props).
+    let mut options = rquickjs::context::EvalOptions::default();
+    options.strict = false;
+    options.filename = Some(format!("script-{handle}.js"));
+    if let Err(err) = ctx.eval_with_options::<(), _>(source, options).catch(ctx) {
         state.borrow_mut().error(err.to_string());
     }
     call_hook(ctx, state, "__feathr_currentScript", (0u32,));

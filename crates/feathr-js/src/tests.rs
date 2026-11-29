@@ -218,3 +218,15 @@ fn prelude_bytecode_is_reused_across_pages() {
         assert_eq!(doc.select_first("#x").unwrap().unwrap().text, "function");
     }
 }
+
+#[test]
+fn classic_scripts_run_in_sloppy_mode() {
+    let (doc, report) = run(r##"<p>a</p><script>
+        undeclared = 1;                       // implicit global: an error in strict mode
+        document.querySelector("p").lang = "en";
+        document.body.dataset.ok = String(undeclared);
+    </script>"##);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(doc.select("p[lang=en]").unwrap().len(), 1);
+    assert_eq!(doc.select("body[data-ok='1']").unwrap().len(), 1);
+}

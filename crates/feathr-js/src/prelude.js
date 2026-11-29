@@ -674,20 +674,11 @@
     set hidden(v) {
       this.toggleAttribute("hidden", !!v);
     }
-    get title() {
-      return this.getAttribute("title") ?? "";
-    }
-    set title(v) {
-      this.setAttribute("title", v);
-    }
-    get lang() {
-      return this.getAttribute("lang") ?? "";
-    }
-    get dir() {
-      return this.getAttribute("dir") ?? "";
-    }
     get tabIndex() {
       return Number(this.getAttribute("tabindex") ?? -1);
+    }
+    set tabIndex(v) {
+      this.setAttribute("tabindex", String(v));
     }
   }
   const reflect = (C, props) => {
@@ -730,6 +721,8 @@
       });
     }
   };
+
+  reflect(HTMLElement, ["title", "lang", "dir", "accessKey", "draggable", "contentEditable", "translate"]);
 
   class HTMLAnchorElement extends HTMLElement {}
   reflectUrl(HTMLAnchorElement, ["href"]);
