@@ -1,0 +1,21 @@
+[package]
+name = "feathr-net"
+description = "Bounded, timeout-aware HTTP fetching for the Feathr headless browser."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+reqwest.workspace = true
+thiserror.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+feathr-testkit.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true
