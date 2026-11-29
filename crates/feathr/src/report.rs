@@ -84,3 +84,64 @@ pub struct PageReport {
     /// Timing breakdown.
     pub timings: Timings,
 }
+
+/// What to capture in a screenshot.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScreenshotOptions {
+    /// Size, scale and full-page settings.
+    #[serde(flatten)]
+    pub render: feathr_render::RenderOptions,
+    /// Run JavaScript before rendering; `None` uses the browser default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub js: Option<bool>,
+}
+
+/// Where a screenshot's time went, in milliseconds.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ScreenshotTimings {
+    /// Network for the document.
+    pub fetch_ms: f64,
+    /// HTML parsing and signature.
+    pub parse_ms: f64,
+    /// Page JavaScript.
+    pub js_ms: f64,
+    /// Loading stylesheets, fonts and images.
+    pub resources_ms: f64,
+    /// Style and layout.
+    pub layout_ms: f64,
+    /// Rasterization.
+    pub paint_ms: f64,
+    /// PNG encoding.
+    pub encode_ms: f64,
+    /// Everything, end to end.
+    pub total_ms: f64,
+}
+
+/// A rendered page.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScreenshotResult {
+    /// URL that was requested.
+    pub url: String,
+    /// URL after redirects.
+    pub final_url: String,
+    /// HTTP status.
+    pub status: u16,
+    /// Document title (after JavaScript).
+    pub title: Option<String>,
+    /// Image width in device pixels.
+    pub width: u32,
+    /// Image height in device pixels.
+    pub height: u32,
+    /// Subresources loaded for rendering.
+    pub resources_loaded: usize,
+    /// Subresources that failed or were skipped.
+    pub resources_failed: usize,
+    /// PNG size in bytes.
+    pub bytes: usize,
+    /// Timing breakdown.
+    pub timings: ScreenshotTimings,
+    /// The PNG image.
+    #[serde(skip)]
+    pub png: Vec<u8>,
+}

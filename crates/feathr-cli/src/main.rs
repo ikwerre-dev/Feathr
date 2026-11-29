@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
-use feathr::{Browser, BrowserConfig, Extract, FetchConfig};
+use feathr::{Browser, BrowserConfig, Extract, FetchConfig, RenderOptions, ScreenshotOptions};
 
 // mimalloc: faster multi-threaded allocation and lower fragmentation than
 // the system allocator for many short-lived pages.
@@ -49,6 +49,31 @@ enum Command {
         /// Maximum pages in flight at once.
         #[arg(short = 'j', long, default_value_t = 64)]
         concurrency: usize,
+    },
+    /// Render a page to PNG (runs its JavaScript first).
+    Screenshot {
+        /// URL to render.
+        url: String,
+        /// Output file.
+        #[arg(short, long, default_value = "screenshot.png")]
+        output: std::path::PathBuf,
+        /// Capture the whole page, not just the viewport.
+        #[arg(long)]
+        full_page: bool,
+        /// Viewport width in CSS pixels.
+        #[arg(long, default_value_t = 1280)]
+        width: u32,
+        /// Viewport height in CSS pixels.
+        #[arg(long, default_value_t = 800)]
+        height: u32,
+        /// Device pixel ratio, e.g. 2 for retina.
+        #[arg(long, default_value_t = 1.0)]
+        scale: f32,
+        /// Don't run page JavaScript.
+        #[arg(long)]
+        no_js: bool,
+        #[command(flatten)]
+        net: NetArgs,
     },
     /// Serve the JSON HTTP API.
     Serve {
@@ -187,6 +212,40 @@ fn main() -> Result<()> {
             if failed > 0 {
                 std::process::exit(2);
             }
+        }
+        Command::Screenshot {
+            url,
+            output,
+            full_page,
+            width,
+            height,
+            scale,
+            no_js,
+            net,
+        } => {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            let browser = browser(&net, 1)?;
+            let options = ScreenshotOptions {
+                render: RenderOptions {
+                    width,
+                    height,
+                    full_page,
+                    scale,
+                    ..Default::default()
+                },
+                js: no_js.then_some(false),
+            };
+            let shot = rt.block_on(browser.screenshot(&url, &options))?;
+            std::fs::write(&output, &shot.png)
+                .with_context(|| format!("writing {}", output.display()))?;
+            let mut out = io::stdout().lock();
+            serde_json::to_writer(
+                &mut out,
+                &serde_json::json!({ "output": output, "screenshot": shot }),
+            )?;
+            writeln!(out)?;
         }
         Command::Serve {
             addr,

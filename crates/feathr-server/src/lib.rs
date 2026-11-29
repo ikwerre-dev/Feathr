@@ -7,6 +7,7 @@
 //! | POST   | `/v1/batch`            | Open many pages concurrently          |
 //! | POST   | `/v1/plans`            | Store a plan for a page signature     |
 //! | GET    | `/v1/plans/{structure}`| Read a stored plan                    |
+//! | POST   | `/v1/screenshot`       | Render a page to PNG                  |
 //!
 //! The server fetches arbitrary URLs on behalf of its callers, so it must
 //! not be exposed to untrusted networks. It binds to localhost by default and
@@ -20,7 +21,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use feathr::{Browser, Error, Extract, FetchError, PageReport, Signature};
+use feathr::{Browser, Error, Extract, FetchError, PageReport, ScreenshotOptions, Signature};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -35,6 +36,7 @@ pub fn router(browser: Browser) -> Router {
         .route("/v1/batch", post(batch))
         .route("/v1/plans", post(store_plan))
         .route("/v1/plans/{structure}", get(load_plan))
+        .route("/v1/screenshot", post(screenshot))
         .with_state(browser)
 }
 
@@ -121,6 +123,8 @@ impl From<Error> for ApiError {
             | Error::Dom(_)
             | Error::Fetch(FetchError::UnsupportedScheme(_)) => StatusCode::BAD_REQUEST,
             Error::Fetch(FetchError::Timeout) => StatusCode::GATEWAY_TIMEOUT,
+            Error::Render(feathr::RenderError::InvalidSize { .. }) => StatusCode::BAD_REQUEST,
+            Error::Render(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Error::Fetch(_) => StatusCode::BAD_GATEWAY,
         };
         Self {
@@ -190,6 +194,36 @@ async fn batch(
         results,
         total_ms: (started.elapsed().as_secs_f64() * 1e6).round() / 1e3,
     }))
+}
+
+/// Request body for `/v1/screenshot`.
+#[derive(Debug, Deserialize)]
+pub struct ScreenshotRequest {
+    /// URL to render.
+    pub url: String,
+    /// Size, scale, full page and JavaScript settings.
+    #[serde(flatten)]
+    pub options: ScreenshotOptions,
+}
+
+/// Responds with `image/png`; metadata and timings are in an
+/// `x-feathr-screenshot` header as JSON.
+async fn screenshot(
+    State(browser): State<Browser>,
+    Json(req): Json<ScreenshotRequest>,
+) -> Result<Response, ApiError> {
+    let shot = browser.screenshot(&req.url, &req.options).await?;
+    let meta = serde_json::to_string(&shot).unwrap_or_default();
+    let mut response = (
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "image/png")],
+        shot.png,
+    )
+        .into_response();
+    if let Ok(value) = axum::http::HeaderValue::from_str(&meta) {
+        response.headers_mut().insert("x-feathr-screenshot", value);
+    }
+    Ok(response)
 }
 
 async fn store_plan(State(browser): State<Browser>, Json(req): Json<PlanRequest>) -> StatusCode {
@@ -314,6 +348,29 @@ mod tests {
         let (status, body) = call(&app(), "POST", "/v1/batch", json!({ "urls": urls })).await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(body["error"]["code"], "batch_too_large");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn screenshot_returns_png_with_metadata() {
+        let server = FixtureServer::start().await;
+        let request = Request::builder()
+            .method("POST")
+            .uri("/v1/screenshot")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "url": server.url("/article").as_str(), "width": 300, "height": 200 })
+                    .to_string(),
+            ))
+            .unwrap();
+        let response = app().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["content-type"], "image/png");
+        let meta: serde_json::Value =
+            serde_json::from_str(response.headers()["x-feathr-screenshot"].to_str().unwrap())
+                .unwrap();
+        assert_eq!(meta["width"], 300);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(&bytes[1..4], b"PNG");
     }
 
     #[tokio::test]

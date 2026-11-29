@@ -14,7 +14,9 @@ use tokio::task::JoinSet;
 use url::Url;
 
 use crate::Error;
-use crate::report::{Extract, PageReport, PlanMatch, Timings};
+use crate::report::{
+    Extract, PageReport, PlanMatch, ScreenshotOptions, ScreenshotResult, ScreenshotTimings, Timings,
+};
 
 /// Browser-wide settings.
 #[derive(Debug, Clone)]
@@ -52,6 +54,8 @@ struct Inner {
     /// JavaScript is CPU-bound: more engines than cores only adds memory
     /// and contention, so engines are limited to the core count.
     js_limiter: Semaphore,
+    /// Same reasoning for layout and painting.
+    render_limiter: Semaphore,
     plans: PlanCache<serde_json::Value>,
     plan_similarity: f32,
     javascript: bool,
@@ -142,9 +146,8 @@ impl Browser {
             inner: Arc::new(Inner {
                 fetcher: Fetcher::new(&config.fetch)?,
                 limiter: Semaphore::new(config.max_concurrency.max(1)),
-                js_limiter: Semaphore::new(
-                    std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get),
-                ),
+                js_limiter: Semaphore::new(cores()),
+                render_limiter: Semaphore::new(cores()),
                 plans: PlanCache::new(config.plan_cache_capacity),
                 plan_similarity: config.plan_similarity,
                 javascript: config.javascript,
@@ -261,6 +264,56 @@ impl Browser {
         results.into_iter().flatten().collect()
     }
 
+    /// Opens a page (running its JavaScript unless disabled) and renders it
+    /// to a PNG: the viewport, or the whole page with `full_page`.
+    pub async fn screenshot(
+        &self,
+        url: &str,
+        options: &ScreenshotOptions,
+    ) -> Result<ScreenshotResult, Error> {
+        let started = Instant::now();
+        let page = self
+            .open_with(url, options.js.unwrap_or(self.inner.javascript))
+            .await?;
+        let html = page.document.to_html();
+        let base = page.final_url.clone();
+        let render = options.render.clone();
+        let fetcher = BatchFetcher {
+            fetcher: self.inner.fetcher.clone(),
+            runtime: Handle::current(),
+        };
+
+        let _permit = self.inner.render_limiter.acquire().await.ok();
+        let shot = tokio::task::spawn_blocking(move || {
+            feathr_render::screenshot(&html, Some(&base), &fetcher, &render)
+        })
+        .await
+        .unwrap_or_else(|err| std::panic::resume_unwind(err.into_panic()))?;
+
+        Ok(ScreenshotResult {
+            url: page.url.clone(),
+            final_url: page.final_url.to_string(),
+            status: page.status,
+            title: page.document.title(),
+            width: shot.width,
+            height: shot.height,
+            resources_loaded: shot.resources_loaded,
+            resources_failed: shot.resources_failed,
+            bytes: shot.png.len(),
+            timings: ScreenshotTimings {
+                fetch_ms: ms(page.fetch_time),
+                parse_ms: ms(page.parse_time),
+                js_ms: ms(page.js_time),
+                resources_ms: shot.resources_ms,
+                layout_ms: shot.layout_ms,
+                paint_ms: shot.paint_ms,
+                encode_ms: shot.encode_ms,
+                total_ms: ms(started.elapsed()),
+            },
+            png: shot.png,
+        })
+    }
+
     fn build_report(&self, page: &Page, extract: &Extract) -> Result<PageReport, Error> {
         let started = Instant::now();
         let doc = &page.document;
@@ -299,6 +352,38 @@ impl Browser {
                 extract_ms: ms(started.elapsed()),
                 total_ms: 0.0,
             },
+        })
+    }
+}
+
+fn cores() -> usize {
+    std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get)
+}
+
+/// Loads screenshot subresources concurrently from the rendering thread.
+struct BatchFetcher {
+    fetcher: Fetcher,
+    runtime: Handle,
+}
+
+impl feathr_render::ResourceFetcher for BatchFetcher {
+    fn fetch(&self, urls: &[Url]) -> Vec<Result<Vec<u8>, String>> {
+        self.runtime.block_on(async {
+            let mut tasks = JoinSet::new();
+            for (index, url) in urls.iter().cloned().enumerate() {
+                let fetcher = self.fetcher.clone();
+                tasks.spawn(async move { (index, fetcher.get_bytes(&url).await) });
+            }
+            let mut results: Vec<Result<Vec<u8>, String>> =
+                urls.iter().map(|_| Err("not loaded".to_owned())).collect();
+            while let Some(Ok((index, result))) = tasks.join_next().await {
+                results[index] = match result {
+                    Ok(r) if r.status < 400 => Ok(r.body),
+                    Ok(r) => Err(format!("HTTP {}", r.status)),
+                    Err(e) => Err(e.to_string()),
+                };
+            }
+            results
         })
     }
 }
@@ -465,6 +550,29 @@ mod tests {
         assert!(report.js.is_none());
         assert!(report.matches["li.item"].is_empty());
         assert_eq!(report.title.as_deref(), Some("Loading…"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn screenshots_render_javascript_output() {
+        let server = FixtureServer::start().await;
+        let options = ScreenshotOptions {
+            render: feathr_render::RenderOptions {
+                width: 320,
+                height: 240,
+                full_page: true,
+                ..Default::default()
+            },
+            js: None,
+        };
+        let shot = browser()
+            .screenshot(server.url("/spa").as_str(), &options)
+            .await
+            .unwrap();
+        assert_eq!(shot.title.as_deref(), Some("SPA ready"));
+        assert_eq!(shot.width, 320);
+        assert!(shot.height >= 240);
+        assert_eq!(&shot.png[1..4], b"PNG");
+        assert!(shot.timings.total_ms >= shot.timings.paint_ms);
     }
 
     #[tokio::test]

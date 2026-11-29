@@ -22,7 +22,10 @@ mod browser;
 mod report;
 
 pub use browser::{Browser, BrowserConfig, Page};
-pub use report::{Extract, PageReport, PlanMatch, Timings};
+pub use feathr_render::{RenderError, RenderOptions};
+pub use report::{
+    Extract, PageReport, PlanMatch, ScreenshotOptions, ScreenshotResult, ScreenshotTimings, Timings,
+};
 
 pub use feathr_dom::{Document, DomError, ElementData, Link, NodeId, Visit};
 pub use feathr_js::{ConsoleLine, JsConfig, JsReport};
@@ -46,6 +49,9 @@ pub enum Error {
     /// A DOM query failed (for example, an invalid selector).
     #[error(transparent)]
     Dom(#[from] DomError),
+    /// Rendering a screenshot failed.
+    #[error(transparent)]
+    Render(#[from] RenderError),
 }
 
 impl Error {
@@ -60,6 +66,8 @@ impl Error {
             Self::Fetch(FetchError::NotADocument(_)) => "not_a_document",
             Self::Fetch(FetchError::Http(_)) => "fetch_failed",
             Self::Fetch(FetchError::Tls(_)) => "tls_setup_failed",
+            Self::Render(RenderError::InvalidSize { .. }) => "invalid_size",
+            Self::Render(RenderError::Encode(_)) => "render_failed",
         }
     }
 }
