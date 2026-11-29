@@ -1,0 +1,4 @@
+# Drop dynamic libraries nothing calls (e.g. Apple's Security framework,
+# pulled in by an unused TLS verifier). Fewer libraries = faster process start.
+[target.'cfg(target_os = "macos")']
+rustflags = ["-C", "link-arg=-Wl,-dead_strip_dylibs"]

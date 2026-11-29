@@ -59,6 +59,7 @@ impl Error {
             Self::Fetch(FetchError::TooLarge { .. }) => "too_large",
             Self::Fetch(FetchError::NotADocument(_)) => "not_a_document",
             Self::Fetch(FetchError::Http(_)) => "fetch_failed",
+            Self::Fetch(FetchError::Tls(_)) => "tls_setup_failed",
         }
     }
 }

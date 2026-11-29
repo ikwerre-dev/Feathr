@@ -9,13 +9,22 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
-reqwest.workspace = true
+brotli-decompressor.workspace = true
+bytes.workspace = true
+flate2.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-rustls.workspace = true
+hyper-util.workspace = true
+rustls.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 url.workspace = true
+webpki-roots.workspace = true
 
 [dev-dependencies]
 feathr-testkit.workspace = true
-tokio.workspace = true
 
 [lints]
 workspace = true

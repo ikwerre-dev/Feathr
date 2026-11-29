@@ -1,12 +1,29 @@
 //! HTTP fetching for Feathr.
 //!
-//! [`Fetcher`] wraps a pooled HTTP/1.1 + HTTP/2 client and enforces the
-//! limits a headless browser needs when pointed at untrusted pages: only
-//! `http`/`https`, bounded redirects, a total timeout and a maximum body size
-//! that is checked while streaming (an oversized body is never buffered).
+//! [`Fetcher`] is a pooled HTTP/1.1 + HTTP/2 client built directly on hyper
+//! and rustls. It enforces the limits a headless browser needs when pointed
+//! at untrusted pages: only `http`/`https`, bounded redirects, connect and
+//! total timeouts, and a maximum body size that is checked while streaming
+//! and again while decompressing (so compression bombs are rejected).
+//!
+//! TLS uses the `ring` provider with Mozilla's bundled root certificates.
+//! Not touching the OS trust store keeps process start fast (no system
+//! security frameworks are loaded) and behaviour identical everywhere.
 
+use std::io::Read;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
+use http::header::{
+    ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, LOCATION, USER_AGENT,
+};
+use http::{HeaderValue, Request, StatusCode};
+use http_body_util::{BodyExt, Empty};
+use hyper_rustls::HttpsConnector;
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::TokioExecutor;
 use url::Url;
 
 /// Default `User-Agent` header.
@@ -15,16 +32,18 @@ pub const DEFAULT_USER_AGENT: &str = concat!("Feathr/", env!("CARGO_PKG_VERSION"
 /// Content types Feathr accepts as documents.
 const DOCUMENT_TYPES: &[&str] = &["text/html", "application/xhtml+xml", "text/plain"];
 
+const DOCUMENT_ACCEPT: &str = "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8";
+
 /// Limits and identity used for every request.
 #[derive(Debug, Clone)]
 pub struct FetchConfig {
     /// `User-Agent` header sent with every request.
     pub user_agent: String,
-    /// Total time allowed for one request, including the body.
+    /// Total time allowed for one request, including redirects and the body.
     pub timeout: Duration,
     /// Time allowed to establish a connection.
     pub connect_timeout: Duration,
-    /// Largest accepted response body, in bytes.
+    /// Largest accepted response body in bytes, before and after decompression.
     pub max_body_bytes: usize,
     /// Largest number of redirects followed.
     pub max_redirects: usize,
@@ -60,19 +79,12 @@ pub enum FetchError {
     /// The response is not an HTML (or plain-text) document.
     #[error("response is not a document (content-type `{0}`)")]
     NotADocument(String),
-    /// Connection, TLS, redirect or protocol failure.
+    /// The TLS configuration could not be built.
+    #[error("TLS setup failed: {0}")]
+    Tls(String),
+    /// Connection, TLS, redirect, decoding or protocol failure.
     #[error("request failed: {0}")]
-    Http(#[source] reqwest::Error),
-}
-
-impl From<reqwest::Error> for FetchError {
-    fn from(err: reqwest::Error) -> Self {
-        if err.is_timeout() {
-            Self::Timeout
-        } else {
-            Self::Http(err)
-        }
-    }
+    Http(String),
 }
 
 /// A fetched document.
@@ -86,31 +98,61 @@ pub struct Response {
     pub content_type: Option<String>,
     /// Body decoded as UTF-8 (invalid sequences replaced).
     pub body: String,
-    /// Body size in bytes as received (after content decoding).
+    /// Body size in bytes after content decoding.
     pub bytes: usize,
     /// Wall-clock time for the whole request.
     pub elapsed: Duration,
 }
 
 /// A reusable, connection-pooling HTTP client. Cheap to clone.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Fetcher {
-    client: reqwest::Client,
-    max_body_bytes: usize,
+    client: Client<HttpsConnector<HttpConnector>, Empty<Bytes>>,
+    user_agent: HeaderValue,
+    config: Arc<FetchConfig>,
+}
+
+impl std::fmt::Debug for Fetcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Fetcher")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+fn tls_config() -> Result<rustls::ClientConfig, FetchError> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    Ok(rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| FetchError::Tls(e.to_string()))?
+        .with_root_certificates(roots)
+        .with_no_client_auth())
 }
 
 impl Fetcher {
     /// Builds a fetcher with the given limits.
     pub fn new(config: &FetchConfig) -> Result<Self, FetchError> {
-        let client = reqwest::Client::builder()
-            .user_agent(&config.user_agent)
-            .timeout(config.timeout)
-            .connect_timeout(config.connect_timeout)
-            .redirect(reqwest::redirect::Policy::limited(config.max_redirects))
-            .build()?;
+        let mut http = HttpConnector::new();
+        http.enforce_http(false);
+        http.set_nodelay(true);
+        http.set_connect_timeout(Some(config.connect_timeout));
+        let https = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_tls_config(tls_config()?)
+            .https_or_http()
+            .enable_http1()
+            .enable_http2()
+            .wrap_connector(http);
+        let client = Client::builder(TokioExecutor::new())
+            .pool_idle_timeout(Duration::from_secs(30))
+            .build(https);
+        let user_agent = HeaderValue::from_str(&config.user_agent)
+            .map_err(|_| FetchError::Http("user agent contains invalid characters".into()))?;
         Ok(Self {
             client,
-            max_body_bytes: config.max_body_bytes,
+            user_agent,
+            config: Arc::new(config.clone()),
         })
     }
 
@@ -129,68 +171,156 @@ impl Fetcher {
     }
 
     async fn fetch(&self, url: &Url, document_only: bool) -> Result<Response, FetchError> {
-        if !matches!(url.scheme(), "http" | "https") {
-            return Err(FetchError::UnsupportedScheme(url.scheme().to_owned()));
-        }
         let started = Instant::now();
-        let mut response = self.client.get(url.clone()).send().await?;
-
-        let content_type = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
-        if document_only && let Some(ct) = &content_type {
-            let mime = ct
-                .split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            if !DOCUMENT_TYPES.contains(&mime.as_str()) {
-                return Err(FetchError::NotADocument(ct.clone()));
-            }
-        }
-        if response
-            .content_length()
-            .is_some_and(|len| len as usize > self.max_body_bytes)
+        match tokio::time::timeout(self.config.timeout, self.fetch_inner(url, document_only)).await
         {
-            return Err(FetchError::TooLarge {
-                limit: self.max_body_bytes,
+            Ok(result) => result.map(|mut r| {
+                r.elapsed = started.elapsed();
+                r
+            }),
+            Err(_) => Err(FetchError::Timeout),
+        }
+    }
+
+    async fn fetch_inner(&self, url: &Url, document_only: bool) -> Result<Response, FetchError> {
+        let limit = self.config.max_body_bytes;
+        let mut current = url.clone();
+        let mut redirects = 0usize;
+        loop {
+            if !matches!(current.scheme(), "http" | "https") {
+                return Err(FetchError::UnsupportedScheme(current.scheme().to_owned()));
+            }
+            let request = Request::get(current.as_str())
+                .header(USER_AGENT, self.user_agent.clone())
+                .header(
+                    ACCEPT,
+                    if document_only {
+                        DOCUMENT_ACCEPT
+                    } else {
+                        "*/*"
+                    },
+                )
+                .header(ACCEPT_ENCODING, "gzip, deflate, br")
+                .body(Empty::new())
+                .map_err(|e| FetchError::Http(e.to_string()))?;
+            let response = self
+                .client
+                .request(request)
+                .await
+                .map_err(|e| FetchError::Http(error_chain(&e)))?;
+            let status = response.status();
+
+            if status.is_redirection()
+                && status != StatusCode::NOT_MODIFIED
+                && let Some(location) = response
+                    .headers()
+                    .get(LOCATION)
+                    .and_then(|v| v.to_str().ok())
+            {
+                if redirects >= self.config.max_redirects {
+                    return Err(FetchError::Http(format!(
+                        "too many redirects (limit {})",
+                        self.config.max_redirects
+                    )));
+                }
+                redirects += 1;
+                current = current
+                    .join(location)
+                    .map_err(|e| FetchError::Http(format!("bad redirect: {e}")))?;
+                continue;
+            }
+
+            let headers = response.headers();
+            let content_type = headers
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            if document_only && let Some(ct) = &content_type {
+                let mime = ct
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if !DOCUMENT_TYPES.contains(&mime.as_str()) {
+                    return Err(FetchError::NotADocument(ct.clone()));
+                }
+            }
+            let declared = headers
+                .get(CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<usize>().ok());
+            if declared.is_some_and(|len| len > limit) {
+                return Err(FetchError::TooLarge { limit });
+            }
+            let encoding = headers
+                .get(CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v.trim().to_ascii_lowercase());
+
+            let mut raw = Vec::with_capacity(declared.unwrap_or(64 * 1024).min(limit));
+            let mut body = response.into_body();
+            while let Some(frame) = body.frame().await {
+                let frame = frame.map_err(|e| FetchError::Http(error_chain(&e)))?;
+                if let Ok(data) = frame.into_data() {
+                    if raw.len() + data.len() > limit {
+                        return Err(FetchError::TooLarge { limit });
+                    }
+                    raw.extend_from_slice(&data);
+                }
+            }
+
+            let decoded = decode(raw, encoding.as_deref(), limit)?;
+            let bytes = decoded.len();
+            let body = match String::from_utf8(decoded) {
+                Ok(text) => text,
+                Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+            };
+            return Ok(Response {
+                url: current,
+                status: status.as_u16(),
+                content_type,
+                body,
+                bytes,
+                elapsed: Duration::ZERO,
             });
         }
-
-        let status = response.status().as_u16();
-        let final_url = response.url().clone();
-        let mut body = Vec::with_capacity(
-            response
-                .content_length()
-                .map_or(64 * 1024, |l| l as usize)
-                .min(self.max_body_bytes),
-        );
-        while let Some(chunk) = response.chunk().await? {
-            if body.len() + chunk.len() > self.max_body_bytes {
-                return Err(FetchError::TooLarge {
-                    limit: self.max_body_bytes,
-                });
-            }
-            body.extend_from_slice(&chunk);
-        }
-
-        let bytes = body.len();
-        let body = match String::from_utf8(body) {
-            Ok(text) => text,
-            Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
-        };
-        Ok(Response {
-            url: final_url,
-            status,
-            content_type,
-            body,
-            bytes,
-            elapsed: started.elapsed(),
-        })
     }
+}
+
+/// Decompresses a body, refusing output larger than `limit`.
+fn decode(raw: Vec<u8>, encoding: Option<&str>, limit: usize) -> Result<Vec<u8>, FetchError> {
+    let reader: Box<dyn Read + '_> = match encoding {
+        None | Some("identity") | Some("") => return Ok(raw),
+        Some("gzip") | Some("x-gzip") => Box::new(flate2::read::MultiGzDecoder::new(&raw[..])),
+        Some("deflate") => Box::new(flate2::read::ZlibDecoder::new(&raw[..])),
+        Some("br") => Box::new(brotli_decompressor::Decompressor::new(&raw[..], 8192)),
+        Some(other) => {
+            return Err(FetchError::Http(format!(
+                "unsupported content-encoding `{other}`"
+            )));
+        }
+    };
+    let mut out = Vec::with_capacity(raw.len().saturating_mul(4).min(limit));
+    reader
+        .take(limit as u64 + 1)
+        .read_to_end(&mut out)
+        .map_err(|e| FetchError::Http(format!("decoding body: {e}")))?;
+    if out.len() > limit {
+        return Err(FetchError::TooLarge { limit });
+    }
+    Ok(out)
+}
+
+fn error_chain(err: &dyn std::error::Error) -> String {
+    let mut message = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        message.push_str(": ");
+        message.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    message
 }
 
 #[cfg(test)]
@@ -219,6 +349,18 @@ mod tests {
         let server = FixtureServer::start().await;
         let res = fetcher().get(&server.url("/redirect")).await.unwrap();
         assert_eq!(res.url.path(), "/article");
+    }
+
+    #[tokio::test]
+    async fn limits_redirects() {
+        let server = FixtureServer::start().await;
+        let strict = Fetcher::new(&FetchConfig {
+            max_redirects: 0,
+            ..Default::default()
+        })
+        .unwrap();
+        let err = strict.get(&server.url("/redirect")).await.unwrap_err();
+        assert!(err.to_string().contains("too many redirects"), "{err}");
     }
 
     #[tokio::test]
@@ -253,6 +395,31 @@ mod tests {
             .unwrap();
         assert_eq!(res.status, 200);
         assert_eq!(res.bytes, 4);
+    }
+
+    #[tokio::test]
+    async fn decodes_gzip_and_brotli() {
+        let server = FixtureServer::start().await;
+        for path in ["/gzip", "/brotli"] {
+            let res = fetcher().get(&server.url(path)).await.unwrap();
+            assert!(
+                res.body.contains("compressed fixture"),
+                "{path}: {}",
+                res.body
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_compression_bombs() {
+        let server = FixtureServer::start().await;
+        let small = Fetcher::new(&FetchConfig {
+            max_body_bytes: 64 * 1024,
+            ..Default::default()
+        })
+        .unwrap();
+        let err = small.get(&server.url("/gzip-bomb")).await.unwrap_err();
+        assert!(matches!(err, FetchError::TooLarge { .. }), "{err:?}");
     }
 
     #[tokio::test]

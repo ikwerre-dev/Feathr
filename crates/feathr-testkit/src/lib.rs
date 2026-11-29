@@ -78,6 +78,18 @@ fn routes() -> Router {
                 (status, html(format!("<title>{code}</title>")))
             }),
         )
+        .route(
+            "/gzip",
+            get(|| async { encoded("gzip", gzip(COMPRESSED_HTML.as_bytes())) }),
+        )
+        .route(
+            "/brotli",
+            get(|| async { encoded("br", brotli_bytes(COMPRESSED_HTML.as_bytes())) }),
+        )
+        .route(
+            "/gzip-bomb",
+            get(|| async { encoded("gzip", gzip(&vec![b' '; 8 * 1024 * 1024])) }),
+        )
         .route("/spa", get(|| async { html(SPA_HTML.to_owned()) }))
         .route(
             "/spa.js",
@@ -101,6 +113,35 @@ fn routes() -> Router {
                 )
             }),
         )
+}
+
+const COMPRESSED_HTML: &str = "<!doctype html><title>Compressed</title><p>compressed fixture</p>";
+
+fn encoded(encoding: &'static str, body: Vec<u8>) -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CONTENT_ENCODING, encoding),
+        ],
+        body,
+    )
+}
+
+fn gzip(data: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(data).expect("gzip");
+    enc.finish().expect("gzip")
+}
+
+fn brotli_bytes(data: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut out = Vec::new();
+    {
+        let mut w = brotli::CompressorWriter::new(&mut out, 4096, 5, 22);
+        w.write_all(data).expect("brotli");
+    }
+    out
 }
 
 fn html(body: String) -> impl IntoResponse {

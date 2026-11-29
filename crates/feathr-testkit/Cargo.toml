@@ -9,6 +9,8 @@ publish = false
 
 [dependencies]
 axum.workspace = true
+brotli.workspace = true
+flate2.workspace = true
 tokio.workspace = true
 url.workspace = true
 
