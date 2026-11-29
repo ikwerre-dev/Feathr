@@ -102,6 +102,11 @@ impl Document {
         }
     }
 
+    /// Serializes the whole document (including changes made by scripts).
+    pub fn to_html(&self) -> String {
+        self.html.html()
+    }
+
     /// The base URL links are resolved against, if any.
     pub fn base_url(&self) -> Option<&Url> {
         self.base_url.as_ref()

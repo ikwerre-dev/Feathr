@@ -104,6 +104,39 @@ pub struct Response {
     pub elapsed: Duration,
 }
 
+/// A fetched resource as raw bytes (images, fonts, binary data).
+#[derive(Debug, Clone)]
+pub struct RawResponse {
+    /// URL after redirects.
+    pub url: Url,
+    /// HTTP status code.
+    pub status: u16,
+    /// The `Content-Type` header, if any.
+    pub content_type: Option<String>,
+    /// Body after content decoding.
+    pub body: Vec<u8>,
+    /// Wall-clock time for the whole request.
+    pub elapsed: Duration,
+}
+
+impl RawResponse {
+    fn into_text(self) -> Response {
+        let bytes = self.body.len();
+        let body = match String::from_utf8(self.body) {
+            Ok(text) => text,
+            Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+        };
+        Response {
+            url: self.url,
+            status: self.status,
+            content_type: self.content_type,
+            body,
+            bytes,
+            elapsed: self.elapsed,
+        }
+    }
+}
+
 /// A reusable, connection-pooling HTTP client. Cheap to clone.
 #[derive(Clone)]
 pub struct Fetcher {
@@ -161,16 +194,21 @@ impl Fetcher {
     /// Non-2xx responses are returned (with their status) rather than treated
     /// as errors, like a browser would render an error page.
     pub async fn get(&self, url: &Url) -> Result<Response, FetchError> {
-        self.fetch(url, true).await
+        self.fetch(url, true).await.map(RawResponse::into_text)
     }
 
     /// Fetches a subresource (script, JSON, text) with `GET`. Same limits as
     /// [`Fetcher::get`], but any content type is accepted.
     pub async fn get_resource(&self, url: &Url) -> Result<Response, FetchError> {
+        self.fetch(url, false).await.map(RawResponse::into_text)
+    }
+
+    /// Fetches any resource and returns its body as bytes, unmodified.
+    pub async fn get_bytes(&self, url: &Url) -> Result<RawResponse, FetchError> {
         self.fetch(url, false).await
     }
 
-    async fn fetch(&self, url: &Url, document_only: bool) -> Result<Response, FetchError> {
+    async fn fetch(&self, url: &Url, document_only: bool) -> Result<RawResponse, FetchError> {
         let started = Instant::now();
         match tokio::time::timeout(self.config.timeout, self.fetch_inner(url, document_only)).await
         {
@@ -182,7 +220,7 @@ impl Fetcher {
         }
     }
 
-    async fn fetch_inner(&self, url: &Url, document_only: bool) -> Result<Response, FetchError> {
+    async fn fetch_inner(&self, url: &Url, document_only: bool) -> Result<RawResponse, FetchError> {
         let limit = self.config.max_body_bytes;
         let mut current = url.clone();
         let mut redirects = 0usize;
@@ -270,18 +308,12 @@ impl Fetcher {
                 }
             }
 
-            let decoded = decode(raw, encoding.as_deref(), limit)?;
-            let bytes = decoded.len();
-            let body = match String::from_utf8(decoded) {
-                Ok(text) => text,
-                Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
-            };
-            return Ok(Response {
+            let body = decode(raw, encoding.as_deref(), limit)?;
+            return Ok(RawResponse {
                 url: current,
                 status: status.as_u16(),
                 content_type,
                 body,
-                bytes,
                 elapsed: Duration::ZERO,
             });
         }
@@ -395,6 +427,16 @@ mod tests {
             .unwrap();
         assert_eq!(res.status, 200);
         assert_eq!(res.bytes, 4);
+    }
+
+    #[tokio::test]
+    async fn bytes_are_returned_unmodified() {
+        let server = FixtureServer::start().await;
+        let res = fetcher()
+            .get_bytes(&server.url("/image.png"))
+            .await
+            .unwrap();
+        assert_eq!(res.body, vec![0x89, b'P', b'N', b'G']);
     }
 
     #[tokio::test]
