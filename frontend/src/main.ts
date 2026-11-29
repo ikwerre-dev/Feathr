@@ -55,6 +55,7 @@ function timingBar(report: PageReport): HTMLElement {
       { class: "bar" },
       seg("fetch", t.fetch_ms, "fetch"),
       seg("parse", t.parse_ms, "parse"),
+      seg("js", t.js_ms, "js"),
       seg("extract", t.extract_ms, "extract"),
     ),
     h(
@@ -62,6 +63,7 @@ function timingBar(report: PageReport): HTMLElement {
       { class: "legend" },
       h("span", {}, h("i", { class: "fetch" }), `fetch ${ms(t.fetch_ms)}`),
       h("span", {}, h("i", { class: "parse" }), `parse + sign ${ms(t.parse_ms)}`),
+      t.js_ms > 0 ? h("span", {}, h("i", { class: "js" }), `javascript ${ms(t.js_ms)}`) : null,
       h("span", {}, h("i", { class: "extract" }), `extract ${ms(t.extract_ms)}`),
       h("strong", {}, `total ${ms(t.total_ms)}`),
     ),
@@ -116,6 +118,14 @@ function renderReport(report: PageReport): HTMLElement {
     ),
     plan,
     timingBar(report),
+    report.js
+      ? h(
+          "p",
+          { class: report.js.errors.length ? "js-note warn" : "js-note" },
+          `JavaScript: ${report.js.scripts_run} script(s), ${report.js.timers_run} timer(s), ${report.js.errors.length} error(s)`,
+          report.js.timed_out ? " · stopped at the time budget" : "",
+        )
+      : null,
     h(
       "dl",
       { class: "facts" },
@@ -149,6 +159,7 @@ $<HTMLFormElement>("#open-form").addEventListener("submit", async (event) => {
     selectors: splitList(String(form.get("selectors"))),
     links: form.get("links") === "on",
     text: form.get("text") === "on",
+    js: form.get("js") === "on",
   };
   out.replaceChildren(h("div", { class: "card muted" }, "Opening…"));
   try {
@@ -208,6 +219,50 @@ $<HTMLFormElement>("#batch-form").addEventListener("submit", async (event) => {
   out.replaceChildren(h("div", { class: "card muted" }, `Opening ${urls.length} pages concurrently…`));
   try {
     out.replaceChildren(renderBatch(await api.batch(urls, { selectors }), selectors));
+  } catch (err) {
+    out.replaceChildren(errorCard(err));
+  }
+});
+
+// ---- Screenshot ---------------------------------------------------------
+
+let lastImageUrl: string | null = null;
+
+$<HTMLFormElement>("#shot-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const form = new FormData(event.target as HTMLFormElement);
+  const out = $<HTMLDivElement>("#shot-result");
+  out.replaceChildren(h("div", { class: "card muted" }, "Rendering…"));
+  try {
+    const { image, meta } = await api.screenshot(String(form.get("url")), {
+      width: Number(form.get("width")),
+      height: Number(form.get("height")),
+      scale: Number(form.get("scale")),
+      full_page: form.get("full_page") === "on",
+      js: form.get("js") === "on",
+    });
+    if (lastImageUrl) URL.revokeObjectURL(lastImageUrl);
+    lastImageUrl = URL.createObjectURL(image);
+    const t = meta.timings;
+    out.replaceChildren(
+      h(
+        "div",
+        { class: "card result" },
+        h(
+          "div",
+          { class: "result-head" },
+          h("div", {}, h("h2", {}, meta.title ?? "(no title)"), h("span", { class: "muted" }, `${meta.width}×${meta.height} · ${kb(meta.bytes)} · ${meta.resources_loaded} resources`)),
+          h("a", { class: "pill ok", href: lastImageUrl, download: "feathr.png" }, "Download PNG"),
+        ),
+        h(
+          "div",
+          { class: "legend" },
+          ...["fetch_ms", "js_ms", "resources_ms", "layout_ms", "paint_ms", "encode_ms"].map((k) => h("span", {}, `${k.replace("_ms", "")} ${ms(t[k] ?? 0)}`)),
+          h("strong", {}, `total ${ms(t.total_ms ?? 0)}`),
+        ),
+        h("div", { class: "shot" }, h("img", { src: lastImageUrl, alt: `Screenshot of ${meta.final_url}` })),
+      ),
+    );
   } catch (err) {
     out.replaceChildren(errorCard(err));
   }

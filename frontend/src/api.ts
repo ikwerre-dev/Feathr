@@ -31,7 +31,39 @@ export interface PageReport {
   links?: { text: string; href: string }[];
   text?: string;
   plan?: PlanMatch;
-  timings: { fetch_ms: number; parse_ms: number; extract_ms: number; total_ms: number };
+  js?: JsReport;
+  timings: { fetch_ms: number; parse_ms: number; js_ms: number; extract_ms: number; total_ms: number };
+}
+
+export interface JsReport {
+  scripts_run: number;
+  scripts_skipped: number;
+  timers_run: number;
+  errors: string[];
+  console: { level: string; text: string }[];
+  timed_out: boolean;
+  elapsed_ms: number;
+}
+
+export interface ScreenshotMeta {
+  url: string;
+  final_url: string;
+  status: number;
+  title: string | null;
+  width: number;
+  height: number;
+  bytes: number;
+  resources_loaded: number;
+  resources_failed: number;
+  timings: Record<string, number>;
+}
+
+export interface ScreenshotRequest {
+  width: number;
+  height: number;
+  scale: number;
+  full_page: boolean;
+  js: boolean;
 }
 
 export interface ApiErrorBody {
@@ -50,6 +82,7 @@ export interface Extract {
   selectors: string[];
   links?: boolean;
   text?: boolean;
+  js?: boolean;
 }
 
 export class ApiError extends Error {
@@ -78,7 +111,27 @@ async function call<T>(method: string, path: string, body?: unknown): Promise<T>
   return data as T;
 }
 
+async function screenshot(url: string, options: ScreenshotRequest): Promise<{ image: Blob; meta: ScreenshotMeta }> {
+  let res: Response;
+  try {
+    res = await fetch("/api/v1/screenshot", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ url, ...options }),
+    });
+  } catch {
+    throw new ApiError("unreachable", "Cannot reach the Feathr API. Is `feathr serve` running?");
+  }
+  if (!res.ok) {
+    const data = await res.json().catch(() => null);
+    throw new ApiError(data?.error?.code ?? `http_${res.status}`, data?.error?.message ?? res.statusText);
+  }
+  const meta = JSON.parse(res.headers.get("x-feathr-screenshot") ?? "{}") as ScreenshotMeta;
+  return { image: await res.blob(), meta };
+}
+
 export const api = {
+  screenshot,
   health: () => call<{ status: string; version: string }>("GET", "/health"),
   open: (url: string, extract: Extract) => call<PageReport>("POST", "/v1/open", { url, ...extract }),
   batch: (urls: string[], extract: Extract) =>

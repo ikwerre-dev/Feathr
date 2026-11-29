@@ -21,6 +21,7 @@
       <nav class="tabs" role="tablist">
         <button role="tab" aria-selected="true" data-tab="open">Open a page</button>
         <button role="tab" aria-selected="false" data-tab="batch">Batch</button>
+        <button role="tab" aria-selected="false" data-tab="shot">Screenshot</button>
       </nav>
 
       <section id="tab-open" class="panel">
@@ -32,6 +33,7 @@
           <div class="row">
             <label class="check"><input name="links" type="checkbox" checked /> Links</label>
             <label class="check"><input name="text" type="checkbox" /> Visible text</label>
+            <label class="check"><input name="js" type="checkbox" checked /> Run JavaScript</label>
             <button type="submit">Open</button>
           </div>
         </form>
@@ -51,6 +53,22 @@ https://www.iana.org/help/example-domains</textarea>
           <div class="row"><button type="submit">Run batch</button></div>
         </form>
         <div id="batch-result"></div>
+      </section>
+      <section id="tab-shot" class="panel" hidden>
+        <form id="shot-form" class="card form">
+          <label>URL <input name="url" type="url" required value="https://news.ycombinator.com" /></label>
+          <div class="row">
+            <label>Width <input name="width" type="number" min="200" max="4000" value="1280" /></label>
+            <label>Height <input name="height" type="number" min="200" max="4000" value="800" /></label>
+            <label>Scale <input name="scale" type="number" min="0.5" max="3" step="0.5" value="1" /></label>
+          </div>
+          <div class="row">
+            <label class="check"><input name="full_page" type="checkbox" /> Full page</label>
+            <label class="check"><input name="js" type="checkbox" checked /> Run JavaScript</label>
+            <button type="submit">Capture</button>
+          </div>
+        </form>
+        <div id="shot-result"></div>
       </section>
     </main>
     <script type="module" src="/src/main.ts"></script>
