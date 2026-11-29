@@ -49,6 +49,9 @@ impl Default for BrowserConfig {
 struct Inner {
     fetcher: Fetcher,
     limiter: Semaphore,
+    /// JavaScript is CPU-bound: more engines than cores only adds memory
+    /// and contention, so engines are limited to the core count.
+    js_limiter: Semaphore,
     plans: PlanCache<serde_json::Value>,
     plan_similarity: f32,
     javascript: bool,
@@ -139,6 +142,9 @@ impl Browser {
             inner: Arc::new(Inner {
                 fetcher: Fetcher::new(&config.fetch)?,
                 limiter: Semaphore::new(config.max_concurrency.max(1)),
+                js_limiter: Semaphore::new(
+                    std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get),
+                ),
                 plans: PlanCache::new(config.plan_cache_capacity),
                 plan_similarity: config.plan_similarity,
                 javascript: config.javascript,
@@ -181,6 +187,7 @@ impl Browser {
         let mut js_report = None;
         let mut js_time = Duration::ZERO;
         if javascript && feathr_js::has_scripts(&document) {
+            let _js_permit = self.inner.js_limiter.acquire().await.ok();
             let js_started = Instant::now();
             let loader = NetLoader {
                 fetcher: self.inner.fetcher.clone(),
