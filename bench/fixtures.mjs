@@ -32,17 +32,47 @@ export function page(id) {
 <ul id="items">${items}</ul></main><footer>Feathr benchmark fixture</footer></body></html>`;
 }
 
+// The same list as `page()`, but rendered by JavaScript from embedded data,
+// like a hydrated single-page app. Nothing useful is in the HTML itself.
+export function spa(id) {
+  const items = Array.from({ length: 80 }, (_, i) => [sentence(i, 3), `/p/${id}-${i}`, `$${(i * 7) % 300}.99`]);
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Loading</title></head>
+<body><div id="root"></div><script>
+const data = ${JSON.stringify({ id, items })};
+const root = document.getElementById("root");
+const h1 = document.createElement("h1");
+h1.textContent = "Rendered page " + data.id;
+root.appendChild(h1);
+const ul = document.createElement("ul");
+ul.id = "items";
+for (const [name, href, price] of data.items) {
+  const li = document.createElement("li");
+  li.className = "item";
+  const a = document.createElement("a");
+  a.href = href;
+  a.textContent = name;
+  const span = document.createElement("span");
+  span.className = "price";
+  span.textContent = price;
+  li.append(a, span);
+  ul.appendChild(li);
+}
+root.appendChild(ul);
+document.title = "Rendered " + data.id;
+</script></body></html>`;
+}
+
 export function startServer() {
   const cache = new Map();
   const server = http.createServer((req, res) => {
-    const m = /^\/page\/(\d+)$/.exec(req.url ?? "");
+    const m = /^\/(page|spa)\/(\d+)$/.exec(req.url ?? "");
     if (!m) {
       res.writeHead(404).end();
       return;
     }
-    const id = Number(m[1]);
-    if (!cache.has(id)) cache.set(id, Buffer.from(page(id)));
-    const body = cache.get(id);
+    const key = req.url;
+    if (!cache.has(key)) cache.set(key, Buffer.from(m[1] === "spa" ? spa(Number(m[2])) : page(Number(m[2]))));
+    const body = cache.get(key);
     res.writeHead(200, { "content-type": "text/html; charset=utf-8", "content-length": body.length });
     res.end(body);
   });

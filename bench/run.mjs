@@ -1,15 +1,16 @@
-// Feathr vs headless Chromium on identical local fixture pages.
+// Feathr vs Lightpanda vs headless Chromium on identical local fixture pages.
 //
 //   node run.mjs [--runs 15] [--pages 500] [--concurrency 32]
 //
-// Scenarios
-//   1. Cold start: launch, load one page, extract, exit. Fresh process each run.
-//   2. Throughput: load N pages, extract the item list.
+// Two page kinds, each measured two ways:
+//   static  ~100 KB server-rendered HTML (no scripts)
+//   js      the same list rendered by an inline script (like a hydrated SPA)
 //
-// Contenders: Feathr, Lightpanda (nightly, its own CLI) and Chromium
-// (chrome-headless-shell). All browsers fetch the same bytes from the same local server. Feathr does
-// not run JavaScript or layout yet (see README); the fixtures contain neither
-// scripts nor subresources, so Chromium is not penalised for work Feathr skips.
+//   cold start  launch, load one page, extract, exit (fresh process per run)
+//   throughput  load N pages, extract the item list
+//
+// All browsers fetch the same bytes from the same local server and every
+// result is checked (80 rendered items per page) before it is counted.
 
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -33,6 +34,13 @@ const RUNS = arg("runs", 15);
 const PAGES = arg("pages", 500);
 const CONCURRENCY = arg("concurrency", 32);
 const FEATHR = path.resolve(here, "../target/release/feathr");
+const KINDS = {
+  static: { path: "page", marker: (id) => `Fixture page ${id}` },
+  js: { path: "spa", marker: (id) => `Rendered page ${id}` },
+};
+const ITEM_RE = /class="item"/g;
+
+// ---------------------------------------------------------------- browsers
 
 async function chromium() {
   const cacheDir = path.join(here, ".browsers");
@@ -77,49 +85,62 @@ const CHROME_FLAGS = [
   "--mute-audio",
 ];
 
-async function coldStart(base, chrome, lp) {
-  const url = `${base}/page/1`;
-  const results = { feathr: [], lightpanda: [], chromium: [] };
-  // Warm the OS file cache once for each binary so we measure the browser,
-  // not the disk.
-  await timeProcess(FEATHR, ["open", url, "--compact"]);
+// -------------------------------------------------------------- cold start
+
+async function coldStart(base, kind, chrome, lp) {
+  const { path: p, marker } = KINDS[kind];
+  const url = `${base}/${p}/1`;
+  const check = (name, r, items = (r.stdout.match(ITEM_RE) ?? []).length) => {
+    if (r.code !== 0 || !r.stdout.includes(marker(1)) || items < 80) {
+      throw new Error(`${name} (${kind}) produced wrong output: ${r.stderr.slice(-400)}`);
+    }
+  };
+  const runs = { feathr: [], lightpanda: [], chromium: [] };
+  await timeProcess(FEATHR, ["open", url, "--compact"]); // warm the OS file cache
   for (let i = 0; i < RUNS; i++) {
     const f = await timeProcess(FEATHR, ["open", url, "-s", "h1", "-s", "li.item", "--compact"]);
-    if (f.code !== 0 || !f.stdout.includes("Fixture page 1")) throw new Error(`feathr failed: ${f.stderr}`);
-    results.feathr.push(f);
+    let feathrItems = 0;
+    try {
+      feathrItems = JSON.parse(f.stdout).matches["li.item"].length;
+    } catch {}
+    check("feathr", f, feathrItems);
+    runs.feathr.push(f);
 
     if (lp) {
       const l = await timeProcess(lp.bin, ["fetch", "--dump", "html", url]);
-      if (l.code !== 0 || !l.stdout.includes("Fixture page 1")) throw new Error(`lightpanda failed: ${l.stderr.slice(-500)}`);
-      results.lightpanda.push(l);
+      check("lightpanda", l);
+      runs.lightpanda.push(l);
     }
 
     const profile = mkdtempSync(path.join(os.tmpdir(), "feathr-bench-"));
     const c = await timeProcess(chrome, [...CHROME_FLAGS, `--user-data-dir=${profile}`, "--dump-dom", url]);
     rmSync(profile, { recursive: true, force: true });
-    if (c.code !== 0 || !c.stdout.includes("Fixture page 1")) throw new Error(`chromium failed: ${c.stderr.slice(-500)}`);
-    results.chromium.push(c);
+    check("chromium", c);
+    runs.chromium.push(c);
   }
-  const summarize = (xs) => ({
-    medianMs: median(xs.map((x) => x.wallMs)),
-    minMs: Math.min(...xs.map((x) => x.wallMs)),
-    peakMb: median(xs.map((x) => mb(x.peakBytes))),
-  });
-  return {
-    feathr: summarize(results.feathr),
-    lightpanda: lp ? summarize(results.lightpanda) : null,
-    chromium: summarize(results.chromium),
-  };
+  const summarize = (xs) =>
+    xs.length
+      ? {
+          medianMs: median(xs.map((x) => x.wallMs)),
+          minMs: Math.min(...xs.map((x) => x.wallMs)),
+          peakMb: median(xs.map((x) => mb(x.peakBytes))),
+        }
+      : null;
+  return { feathr: summarize(runs.feathr), lightpanda: summarize(runs.lightpanda), chromium: summarize(runs.chromium) };
 }
 
-async function throughputFeathr(base) {
+// -------------------------------------------------------------- throughput
+
+const urlsFor = (base, kind) => Array.from({ length: PAGES }, (_, i) => `${base}/${KINDS[kind].path}/${i}`);
+
+async function throughputFeathr(base, kind) {
   const file = path.join(os.tmpdir(), `feathr-urls-${process.pid}.txt`);
-  writeFileSync(file, Array.from({ length: PAGES }, (_, i) => `${base}/page/${i}`).join("\n"));
+  writeFileSync(file, urlsFor(base, kind).join("\n"));
   const r = await timeProcess(FEATHR, ["batch", file, "-j", String(CONCURRENCY), "-s", "h1", "-s", "li.item"]);
   rmSync(file, { force: true });
   const lines = r.stdout.trim().split("\n").map((l) => JSON.parse(l));
   const ok = lines.filter((l) => l.matches?.["li.item"]?.length === 80).length;
-  if (ok !== PAGES) throw new Error(`feathr batch: only ${ok}/${PAGES} pages correct`);
+  if (ok !== PAGES) throw new Error(`feathr batch (${kind}): only ${ok}/${PAGES} pages correct`);
   return { wallMs: r.wallMs, peakMb: mb(r.peakBytes), pagesPerSec: PAGES / (r.wallMs / 1000) };
 }
 
@@ -127,8 +148,8 @@ async function throughputFeathr(base) {
 // URLs are split into chunks that run as parallel processes.
 const LIGHTPANDA_CHUNK = 125;
 
-async function throughputLightpanda(base, lp) {
-  const urls = Array.from({ length: PAGES }, (_, i) => `${base}/page/${i}`);
+async function throughputLightpanda(base, kind, lp) {
+  const urls = urlsFor(base, kind);
   const chunks = [];
   for (let i = 0; i < urls.length; i += LIGHTPANDA_CHUNK) chunks.push(urls.slice(i, i + LIGHTPANDA_CHUNK));
   const started = process.hrtime.bigint();
@@ -140,37 +161,30 @@ async function throughputLightpanda(base, lp) {
   for (const r of runs) {
     if (r.code !== 0) throw new Error(`lightpanda batch failed: ${r.stderr.slice(0, 300)}`);
     const { results } = JSON.parse(r.stdout);
-    ok += results.filter((x) => !x.error && (x.content.match(/class="item"/g) ?? []).length === 80).length;
+    ok += results.filter((x) => !x.error && (x.content.match(ITEM_RE) ?? []).length === 80).length;
   }
-  if (ok !== PAGES) throw new Error(`lightpanda: only ${ok}/${PAGES} pages correct`);
+  if (ok !== PAGES) throw new Error(`lightpanda (${kind}): only ${ok}/${PAGES} pages correct`);
   // Processes run at the same time, so their peaks add up (an upper bound).
   const peakBytes = runs.reduce((sum, r) => sum + r.peakBytes, 0);
   return { wallMs, peakMb: mb(peakBytes), pagesPerSec: PAGES / (wallMs / 1000), processes: chunks.length };
 }
 
-async function throughputChromium(base, chrome) {
+async function throughputChromium(base, kind, chrome) {
+  const urls = urlsFor(base, kind);
   const profile = mkdtempSync(path.join(os.tmpdir(), "feathr-bench-"));
   const started = process.hrtime.bigint();
-  const browser = await puppeteer.launch({
-    executablePath: chrome,
-    headless: "shell",
-    args: CHROME_FLAGS.slice(1),
-    userDataDir: profile,
-  });
-  const launchedMs = Number(process.hrtime.bigint() - started) / 1e6;
+  const browser = await puppeteer.launch({ executablePath: chrome, headless: "shell", args: CHROME_FLAGS.slice(1), userDataDir: profile });
+  const launchMs = Number(process.hrtime.bigint() - started) / 1e6;
   const sampler = peakSampler(browser.process().pid, 25);
   let next = 0;
   let ok = 0;
   const worker = async () => {
     const tab = await browser.newPage();
-    while (next < PAGES) {
-      const id = next++;
-      await tab.goto(`${base}/page/${id}`, { waitUntil: "load" });
-      const data = await tab.evaluate(() => ({
-        h1: document.querySelector("h1")?.textContent,
-        items: document.querySelectorAll("li.item").length,
-      }));
-      if (data.items === 80) ok++;
+    while (next < urls.length) {
+      const url = urls[next++];
+      await tab.goto(url, { waitUntil: "load" });
+      const items = await tab.evaluate(() => document.querySelectorAll("li.item").length);
+      if (items === 80) ok++;
     }
     await tab.close();
   };
@@ -179,82 +193,106 @@ async function throughputChromium(base, chrome) {
   const peak = await sampler.stop();
   await browser.close();
   rmSync(profile, { recursive: true, force: true });
-  if (ok !== PAGES) throw new Error(`chromium: only ${ok}/${PAGES} pages correct`);
-  return { wallMs, launchMs: launchedMs, peakMb: mb(peak), pagesPerSec: PAGES / (wallMs / 1000) };
+  if (ok !== PAGES) throw new Error(`chromium (${kind}): only ${ok}/${PAGES} pages correct`);
+  return { wallMs, launchMs, peakMb: mb(peak), pagesPerSec: PAGES / (wallMs / 1000) };
 }
 
-const x = (a, b) => `${(a / b).toFixed(1)}×`;
-const f1 = (n) => n.toFixed(1);
+// ------------------------------------------------------------------ report
+
+const ratio = (a, b) => `${(a / b).toFixed(1)}×`;
+const f1 = (n) => (n == null ? "n/a" : n.toFixed(1));
+
+function coldTable(cold) {
+  const { feathr: f, lightpanda: l, chromium: c } = cold;
+  const vs = (other, mine, word) => (other ? `${ratio(other, mine)} ${word}` : "n/a");
+  return `| | Feathr | Lightpanda | Chromium | vs Lightpanda | vs Chromium |
+|---|---:|---:|---:|---:|---:|
+| Wall time (median) | **${f1(f.medianMs)} ms** | ${f1(l?.medianMs)} ms | ${f1(c.medianMs)} ms | ${vs(l?.medianMs, f.medianMs, "faster")} | ${vs(c.medianMs, f.medianMs, "faster")} |
+| Wall time (best) | **${f1(f.minMs)} ms** | ${f1(l?.minMs)} ms | ${f1(c.minMs)} ms | ${vs(l?.minMs, f.minMs, "")} | ${vs(c.minMs, f.minMs, "")} |
+| Peak memory | **${f1(f.peakMb)} MB** | ${f1(l?.peakMb)} MB | ${f1(c.peakMb)} MB | ${vs(l?.peakMb, f.peakMb, "less")} | ${vs(c.peakMb, f.peakMb, "less")} |`;
+}
+
+function throughputTable(t) {
+  const { feathr: f, lightpanda: l, chromium: c } = t;
+  const vs = (other, mine, word) => (other ? `${ratio(other, mine)} ${word}` : "n/a");
+  return `| | Feathr | Lightpanda | Chromium | vs Lightpanda | vs Chromium |
+|---|---:|---:|---:|---:|---:|
+| Total time | **${f1(f.wallMs)} ms** | ${f1(l?.wallMs)} ms | ${f1(c.wallMs)} ms | ${vs(l?.wallMs, f.wallMs, "faster")} | ${vs(c.wallMs, f.wallMs, "faster")} |
+| Pages / second | **${f1(f.pagesPerSec)}** | ${f1(l?.pagesPerSec)} | ${f1(c.pagesPerSec)} | ${l ? ratio(f.pagesPerSec, l.pagesPerSec) : "n/a"} | ${ratio(f.pagesPerSec, c.pagesPerSec)} |
+| Peak memory | **${f1(f.peakMb)} MB** | ${f1(l?.peakMb)} MB | ${f1(c.peakMb)} MB | ${vs(l?.peakMb, f.peakMb, "less")} | ${vs(c.peakMb, f.peakMb, "less")} |`;
+}
 
 async function main() {
   console.log("Locating browsers (downloads on first run)…");
   const { executable: chrome, buildId } = await chromium();
   const lp = await lightpanda();
   const { server, base } = await startServer();
+  const results = {};
   try {
-    console.log(`Cold start (${RUNS} runs each)…`);
-    const cold = await coldStart(base, chrome, lp);
-    console.log(`Throughput (${PAGES} pages)…`);
-    const tf = await throughputFeathr(base);
-    const tl = lp ? await throughputLightpanda(base, lp) : null;
-    const tc = await throughputChromium(base, chrome);
+    for (const kind of Object.keys(KINDS)) {
+      console.log(`[${kind}] cold start (${RUNS} runs each)…`);
+      const cold = await coldStart(base, kind, chrome, lp);
+      console.log(`[${kind}] throughput (${PAGES} pages)…`);
+      const throughput = {
+        feathr: await throughputFeathr(base, kind),
+        lightpanda: lp ? await throughputLightpanda(base, kind, lp) : null,
+        chromium: await throughputChromium(base, kind, chrome),
+      };
+      results[kind] = { cold, throughput };
+    }
 
     const machine = `${os.cpus()[0].model}, ${os.cpus().length} cores, ${Math.round(os.totalmem() / 2 ** 30)} GB RAM, ${os.platform()} ${os.release()}`;
-    const na = "n/a";
-    const lpCell = (v, unit) => (v == null ? na : `${f1(v)} ${unit}`.trim());
     const md = `# Benchmark results
 
 Generated by \`make bench\` on ${new Date().toISOString().slice(0, 10)}.
 
 - **Machine:** ${machine}
-- **Feathr:** release build (\`target/release/feathr\`)
+- **Feathr:** release build (\`target/release/feathr\`), JavaScript enabled
 - **Lightpanda:** ${lp ? lp.version : "not available on this platform"} (official nightly, telemetry disabled)
 - **Chromium:** chrome-headless-shell ${buildId}
-- **Pages:** self-contained ~100 KB HTML fixtures (no scripts, no subresources) from a local server
 
-## Cold start: launch, load one page, extract, exit
+Every result is verified (the 80 list items must be present) before it counts.
+
+## Static pages (~100 KB server-rendered HTML)
+
+### Cold start: launch, load one page, extract, exit
 
 Median of ${RUNS} runs, each in a fresh process (fresh profile for Chromium).
 
-| | Feathr | Lightpanda | Chromium | vs Lightpanda | vs Chromium |
-|---|---:|---:|---:|---:|---:|
-| Wall time (median) | **${f1(cold.feathr.medianMs)} ms** | ${lpCell(cold.lightpanda?.medianMs, "ms")} | ${f1(cold.chromium.medianMs)} ms | ${cold.lightpanda ? x(cold.lightpanda.medianMs, cold.feathr.medianMs) + " faster" : na} | ${x(cold.chromium.medianMs, cold.feathr.medianMs)} faster |
-| Wall time (best) | **${f1(cold.feathr.minMs)} ms** | ${lpCell(cold.lightpanda?.minMs, "ms")} | ${f1(cold.chromium.minMs)} ms | ${cold.lightpanda ? x(cold.lightpanda.minMs, cold.feathr.minMs) : na} | ${x(cold.chromium.minMs, cold.feathr.minMs)} |
-| Peak memory | **${f1(cold.feathr.peakMb)} MB** | ${lpCell(cold.lightpanda?.peakMb, "MB")} | ${f1(cold.chromium.peakMb)} MB | ${cold.lightpanda ? x(cold.lightpanda.peakMb, cold.feathr.peakMb) + " less" : na} | ${x(cold.chromium.peakMb, cold.feathr.peakMb)} less |
+${coldTable(results.static.cold)}
 
-## Throughput: ${PAGES} pages
+### Throughput: ${PAGES} pages
 
-Includes process/browser launch for all three. Feathr: \`feathr batch -j ${CONCURRENCY}\`.
-Lightpanda: \`lightpanda fetch --json\` (its multi-page mode, at most ~128 URLs per process) as ${tl?.processes ?? 0} parallel processes of ${LIGHTPANDA_CHUNK} URLs; peak memory is the sum of their peaks.
-Chromium: puppeteer-core with ${CONCURRENCY} tabs.
+${throughputTable(results.static.throughput)}
 
-| | Feathr | Lightpanda | Chromium | vs Lightpanda | vs Chromium |
-|---|---:|---:|---:|---:|---:|
-| Total time | **${f1(tf.wallMs)} ms** | ${lpCell(tl?.wallMs, "ms")} | ${f1(tc.wallMs)} ms | ${tl ? x(tl.wallMs, tf.wallMs) + " faster" : na} | ${x(tc.wallMs, tf.wallMs)} faster |
-| Pages / second | **${f1(tf.pagesPerSec)}** | ${lpCell(tl?.pagesPerSec, "")} | ${f1(tc.pagesPerSec)} | ${tl ? x(tf.pagesPerSec, tl.pagesPerSec) : na} | ${x(tf.pagesPerSec, tc.pagesPerSec)} |
-| Peak memory | **${f1(tf.peakMb)} MB** | ${lpCell(tl?.peakMb, "MB")} | ${f1(tc.peakMb)} MB | ${tl ? x(tl.peakMb, tf.peakMb) + " less" : na} | ${x(tc.peakMb, tf.peakMb)} less |
+## JavaScript-rendered pages (content built by an inline script)
 
-## How to read this
+### Cold start
 
-- **Feathr 0.1 does not execute JavaScript, compute layout or paint.**
-  Lightpanda runs JavaScript (V8); Chromium runs JavaScript, layout and paint.
-  These numbers show what Feathr costs for the work it does today (fetch,
-  parse, query, sign), not a like-for-like comparison of full browsers.
-  They will be re-measured as JavaScript (0.2) and rendering (0.4) land.
-- Peak memory is the summed RSS of every process in the browser's process
-  tree, sampled every 15–25 ms plus the kernel's max RSS for the root
-  process. Summed RSS counts memory shared between Chromium's processes more
-  than once, so Chromium's figure is an upper bound.
+${coldTable(results.js.cold)}
+
+### Throughput: ${PAGES} pages
+
+${throughputTable(results.js.throughput)}
+
+## Method
+
+- Throughput includes process/browser launch for all three. Feathr runs
+  \`feathr batch -j ${CONCURRENCY}\`. Lightpanda runs \`lightpanda fetch --json\`
+  (its multi-page mode, at most ~128 URLs per process) as parallel processes
+  of ${LIGHTPANDA_CHUNK} URLs. Chromium is driven by puppeteer-core with ${CONCURRENCY} tabs.
+- Peak memory is the summed RSS of every process in a browser's process tree,
+  sampled every 15–25 ms plus the kernel's max RSS for the root process.
+  Summed RSS counts memory shared between processes more than once, so
+  multi-process figures (Chromium, parallel Lightpanda) are upper bounds.
+- Feathr does not compute layout or paint for these runs (no screenshot was
+  requested); Chromium always does. Lightpanda and Feathr both run JavaScript.
 `;
     writeFileSync(path.join(here, "RESULTS.md"), md);
     mkdirSync(path.join(here, "results"), { recursive: true });
     writeFileSync(
       path.join(here, "results", "latest.json"),
-      JSON.stringify(
-        { machine, chromium: buildId, lightpanda: lp?.version, runs: RUNS, pages: PAGES, concurrency: CONCURRENCY, cold, throughput: { feathr: tf, lightpanda: tl, chromium: tc } },
-        null,
-        2,
-      ),
+      JSON.stringify({ machine, chromium: buildId, lightpanda: lp?.version, runs: RUNS, pages: PAGES, concurrency: CONCURRENCY, results }, null, 2),
     );
     console.log(md);
   } finally {
