@@ -1,0 +1,267 @@
+//! Native functions exposed to the prelude as the `__feathr` object.
+//!
+//! Nodes cross the boundary as integer handles (0 means "none"). The prelude
+//! wraps handles in DOM objects; this file only does tree reads and writes.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use rquickjs::{Ctx, Exception, Function, Object, Result};
+use url::Url;
+
+use crate::State;
+
+type Shared = Rc<RefCell<State>>;
+
+pub(crate) fn install<'js>(ctx: &Ctx<'js>, state: Shared) -> Result<()> {
+    let api = Object::new(ctx.clone())?;
+
+    macro_rules! native {
+        ($name:literal, $state:ident, $f:expr) => {{
+            let $state = Rc::clone(&state);
+            api.set($name, Function::new(ctx.clone(), $f)?)?;
+        }};
+    }
+
+    native!("document", s, move || -> u32 {
+        let mut st = s.borrow_mut();
+        let id = st.doc.document_id();
+        st.handle(id)
+    });
+    native!("kind", s, move |h: u32| -> u32 {
+        let st = s.borrow();
+        st.node(h)
+            .and_then(|id| st.doc.node_kind(id))
+            .map_or(0, |k| k as u32)
+    });
+    native!("tag", s, move |h: u32| -> Option<String> {
+        let st = s.borrow();
+        st.node(h)
+            .and_then(|id| st.doc.tag_name(id))
+            .map(str::to_owned)
+    });
+    native!("parent", s, move |h: u32| -> u32 {
+        let mut st = s.borrow_mut();
+        match st.node(h).and_then(|id| st.doc.parent(id)) {
+            Some(p) => st.handle(p),
+            None => 0,
+        }
+    });
+    native!("children", s, move |h: u32| -> Vec<u32> {
+        let mut st = s.borrow_mut();
+        let Some(id) = st.node(h) else {
+            return Vec::new();
+        };
+        let kids = st.doc.children(id);
+        kids.into_iter().map(|k| st.handle(k)).collect()
+    });
+    native!("text", s, move |h: u32| -> String {
+        let st = s.borrow();
+        st.node(h)
+            .map(|id| st.doc.text_content(id))
+            .unwrap_or_default()
+    });
+    native!("setText", s, move |h: u32, text: String| {
+        let mut st = s.borrow_mut();
+        if let Some(id) = st.node(h) {
+            st.doc.set_text_content(id, &text);
+        }
+    });
+    native!("attr", s, move |h: u32, name: String| -> Option<String> {
+        let st = s.borrow();
+        st.node(h)
+            .and_then(|id| st.doc.attribute(id, &name.to_ascii_lowercase()))
+            .map(str::to_owned)
+    });
+    native!("attrNames", s, move |h: u32| -> Vec<String> {
+        let st = s.borrow();
+        st.node(h)
+            .map(|id| st.doc.attribute_names(id))
+            .unwrap_or_default()
+    });
+    native!("setAttr", s, move |h: u32, name: String, value: String| {
+        let mut st = s.borrow_mut();
+        if let Some(id) = st.node(h) {
+            st.doc.set_attribute(id, &name, &value);
+        }
+    });
+    native!("removeAttr", s, move |h: u32, name: String| {
+        let mut st = s.borrow_mut();
+        if let Some(id) = st.node(h) {
+            st.doc.remove_attribute(id, &name);
+        }
+    });
+    native!("create", s, move |tag: String| -> u32 {
+        let mut st = s.borrow_mut();
+        let id = st.doc.create_element(&tag);
+        st.handle(id)
+    });
+    native!("createText", s, move |text: String| -> u32 {
+        let mut st = s.borrow_mut();
+        let id = st.doc.create_text(&text);
+        st.handle(id)
+    });
+    native!("createComment", s, move |text: String| -> u32 {
+        let mut st = s.borrow_mut();
+        let id = st.doc.create_comment(&text);
+        st.handle(id)
+    });
+    native!("insert", s, move |parent: u32,
+                               child: u32,
+                               reference: u32|
+          -> bool {
+        let mut st = s.borrow_mut();
+        let (Some(p), Some(c)) = (st.node(parent), st.node(child)) else {
+            return false;
+        };
+        let r = st.node(reference);
+        let ok = st.doc.insert_before(p, c, r);
+        // Scripts inserted into the live document run after the current one.
+        if ok
+            && st.doc.tag_name(c) == Some("script")
+            && st.doc.is_inclusive_descendant(c, st.doc.document_id())
+        {
+            st.pending_scripts.push(c);
+        }
+        ok
+    });
+    native!("detach", s, move |h: u32| {
+        let mut st = s.borrow_mut();
+        if let Some(id) = st.node(h) {
+            st.doc.detach(id);
+        }
+    });
+    native!("clone", s, move |h: u32, deep: bool| -> u32 {
+        let mut st = s.borrow_mut();
+        match st.node(h).and_then(|id| st.doc.clone_node(id, deep)) {
+            Some(copy) => st.handle(copy),
+            None => 0,
+        }
+    });
+    native!("innerHTML", s, move |h: u32| -> String {
+        let st = s.borrow();
+        st.node(h)
+            .map(|id| st.doc.inner_html(id))
+            .unwrap_or_default()
+    });
+    native!("outerHTML", s, move |h: u32| -> String {
+        let st = s.borrow();
+        st.node(h)
+            .map(|id| st.doc.outer_html(id))
+            .unwrap_or_default()
+    });
+    native!("setInnerHTML", s, move |h: u32, html: String| {
+        let mut st = s.borrow_mut();
+        if let Some(id) = st.node(h) {
+            st.doc.set_inner_html(id, &html);
+        }
+    });
+    native!("query", s, move |ctx: Ctx<'js>,
+                              root: u32,
+                              css: String,
+                              first: bool|
+          -> Result<Vec<u32>> {
+        let mut st = s.borrow_mut();
+        let Some(root) = st.node(root) else {
+            return Ok(Vec::new());
+        };
+        match st.doc.query(root, &css, first) {
+            Ok(ids) => Ok(ids.into_iter().map(|id| st.handle(id)).collect()),
+            Err(err) => Err(Exception::throw_syntax(&ctx, &err.to_string())),
+        }
+    });
+    native!("matches", s, move |ctx: Ctx<'js>,
+                                h: u32,
+                                css: String|
+          -> Result<bool> {
+        let st = s.borrow();
+        let Some(id) = st.node(h) else {
+            return Ok(false);
+        };
+        st.doc
+            .matches(id, &css)
+            .map_err(|err| Exception::throw_syntax(&ctx, &err.to_string()))
+    });
+    native!("byId", s, move |wanted: String| -> u32 {
+        let mut st = s.borrow_mut();
+        match st.doc.element_by_id(&wanted) {
+            Some(id) => st.handle(id),
+            None => 0,
+        }
+    });
+    native!("special", s, move |tag: String| -> u32 {
+        let mut st = s.borrow_mut();
+        match st.doc.special_element(&tag) {
+            Some(id) => st.handle(id),
+            None => 0,
+        }
+    });
+    native!("console", s, move |level: String, text: String| {
+        s.borrow_mut().console(&level, &text);
+    });
+    native!("baseUrl", s, move || -> String {
+        s.borrow()
+            .doc
+            .base_url()
+            .map_or_else(|| "about:blank".to_owned(), Url::to_string)
+    });
+    native!("userAgent", s, move || -> String {
+        s.borrow().user_agent.clone()
+    });
+    native!("elapsed", s, move || -> f64 {
+        s.borrow().started.elapsed().as_secs_f64() * 1000.0
+    });
+    native!("resolve", s, move |input: String,
+                                base: Option<String>|
+          -> Option<String> {
+        let base = match base {
+            Some(b) => Url::parse(&b).ok(),
+            None => s.borrow().doc.base_url().cloned(),
+        };
+        match base {
+            Some(b) => b.join(&input).ok().map(String::from),
+            None => Url::parse(&input).ok().map(String::from),
+        }
+    });
+    native!("urlParts", s, move |href: String| -> Option<Vec<String>> {
+        let _ = &s;
+        let u = Url::parse(&href).ok()?;
+        let host = match (u.host_str(), u.port()) {
+            (Some(h), Some(p)) => format!("{h}:{p}"),
+            (Some(h), None) => h.to_owned(),
+            _ => String::new(),
+        };
+        Some(vec![
+            u.as_str().to_owned(),
+            format!("{}:", u.scheme()),
+            host,
+            u.host_str().unwrap_or("").to_owned(),
+            u.port().map(|p| p.to_string()).unwrap_or_default(),
+            u.path().to_owned(),
+            u.query().map(|q| format!("?{q}")).unwrap_or_default(),
+            u.fragment().map(|f| format!("#{f}")).unwrap_or_default(),
+            u.origin().ascii_serialization(),
+            u.username().to_owned(),
+            u.password().unwrap_or("").to_owned(),
+        ])
+    });
+    // Returns [status, body] or null when the request failed.
+    native!("fetch", s, move |url: String| -> Option<Vec<String>> {
+        let mut st = s.borrow_mut();
+        let resolved = st
+            .doc
+            .base_url()
+            .and_then(|b| b.join(&url).ok())
+            .or_else(|| Url::parse(&url).ok())?;
+        match st.load(&resolved) {
+            Ok((status, body)) => Some(vec![status.to_string(), body]),
+            Err(err) => {
+                st.console("warn", &format!("fetch {resolved} failed: {err}"));
+                None
+            }
+        }
+    });
+
+    ctx.globals().set("__feathr", api)?;
+    Ok(())
+}
