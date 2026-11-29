@@ -53,16 +53,19 @@ const CANDIDATES: &[(GenericFamily, &[&str])] = &[
             "C:\\Windows\\Fonts\\consola.ttf",
         ],
     ),
-    (
-        GenericFamily::SystemUi,
-        &[
-            "/System/Library/Fonts/SFNS.ttf",
-            "/System/Library/Fonts/Helvetica.ttc",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "C:\\Windows\\Fonts\\segoeui.ttf",
-        ],
-    ),
 ];
+
+/// The platform UI font, loaded only for pages that ask for it
+/// (`system-ui`, `-apple-system`, `BlinkMacSystemFont`): on macOS it is
+/// 7.8 MB, more than all other base fonts together.
+const SYSTEM_UI: &[&str] = &[
+    "/System/Library/Fonts/SFNS.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "C:\\Windows\\Fonts\\segoeui.ttf",
+];
+const SYSTEM_UI_HINTS: &[&str] = &["system-ui", "-apple-system", "BlinkMacSystemFont"];
+
+static SYSTEM_UI_DATA: OnceLock<Option<Blob<u8>>> = OnceLock::new();
 
 /// Per-script fallback fonts, loaded only when a page contains that script
 /// (several are 20+ MB). Each entry: ISO 15924 script tags, Unicode ranges
@@ -151,6 +154,22 @@ static FALLBACK_DATA: OnceLock<Vec<OnceLock<Vec<Blob<u8>>>>> = OnceLock::new();
 /// that appear in `text` (the page source is a good enough sample).
 pub(crate) fn context(text: &str) -> FontContext {
     let mut collection = COLLECTION.get_or_init(build).clone();
+    if SYSTEM_UI_HINTS.iter().any(|hint| text.contains(hint))
+        && let Some(blob) = SYSTEM_UI_DATA.get_or_init(|| {
+            SYSTEM_UI
+                .iter()
+                .map(Path::new)
+                .find(|p| p.exists())
+                .and_then(read_blob)
+        })
+    {
+        let families: Vec<FamilyId> = collection
+            .register_fonts(blob.clone(), None)
+            .into_iter()
+            .map(|(f, _)| f)
+            .collect();
+        collection.set_generic_families(GenericFamily::SystemUi, families.into_iter());
+    }
     let needed = scripts_in(text);
     if needed.iter().any(|n| *n) {
         let cache = FALLBACK_DATA

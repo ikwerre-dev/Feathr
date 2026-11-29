@@ -241,7 +241,9 @@ pub fn screenshot(
     let paint_ms = ms(paint_started.elapsed());
 
     let encode_started = Instant::now();
+    drop(renderer);
     let png = encode_png_on_white(&rgba, width, height)?;
+    drop(rgba);
     let encode_ms = ms(encode_started.elapsed());
     let _ = started;
 
@@ -259,27 +261,31 @@ pub fn screenshot(
 }
 
 /// Flattens premultiplied RGBA onto a white background (like a browser's
-/// default canvas) and encodes an RGB PNG with fast compression.
+/// default canvas) and encodes an RGB PNG. Rows are converted and streamed
+/// one at a time, so no second full-size image buffer is allocated.
 fn encode_png_on_white(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, RenderError> {
-    let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
-    for px in rgba.chunks_exact(4) {
-        let inv = 255 - px[3] as u16;
-        for c in &px[..3] {
-            rgb.push((*c as u16 + inv).min(255) as u8);
-        }
-    }
-    let mut out = Vec::with_capacity(rgb.len() / 8);
+    use std::io::Write;
+    let err = |e: &dyn std::fmt::Display| RenderError::Encode(e.to_string());
+    let mut out = Vec::with_capacity(rgba.len() / 8);
     {
         let mut encoder = png::Encoder::new(&mut out, width, height);
         encoder.set_color(png::ColorType::Rgb);
         encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_compression(png::Compression::Fast);
-        let mut writer = encoder
-            .write_header()
-            .map_err(|e| RenderError::Encode(e.to_string()))?;
-        writer
-            .write_image_data(&rgb)
-            .map_err(|e| RenderError::Encode(e.to_string()))?;
+        encoder.set_compression(png::Compression::Fastest);
+        encoder.set_filter(png::Filter::Sub);
+        let mut writer = encoder.write_header().map_err(|e| err(&e))?;
+        let mut stream = writer.stream_writer().map_err(|e| err(&e))?;
+        let mut row = vec![0u8; width as usize * 3];
+        for source in rgba.chunks_exact(width as usize * 4) {
+            for (dst, px) in row.chunks_exact_mut(3).zip(source.chunks_exact(4)) {
+                let inv = 255 - px[3] as u16;
+                dst[0] = (px[0] as u16 + inv).min(255) as u8;
+                dst[1] = (px[1] as u16 + inv).min(255) as u8;
+                dst[2] = (px[2] as u16 + inv).min(255) as u8;
+            }
+            stream.write_all(&row).map_err(|e| err(&e))?;
+        }
+        stream.finish().map_err(|e| err(&e))?;
     }
     Ok(out)
 }
