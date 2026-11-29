@@ -54,7 +54,8 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 url = "2.5.9"
 
 [workspace.lints.rust]
-unsafe_code = "forbid"
+# Denied everywhere; the single audited exception is feathr-js/src/prelude_cache.rs.
+unsafe_code = "deny"
 missing_docs = "warn"
 rust_2018_idioms = { level = "warn", priority = -1 }
 

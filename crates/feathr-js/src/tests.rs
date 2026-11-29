@@ -206,3 +206,15 @@ fn invalid_selector_throws_syntax_error() {
     </script>"##);
     assert_eq!(report.console[0].text, "true");
 }
+
+#[test]
+fn prelude_bytecode_is_reused_across_pages() {
+    // The second run loads cached bytecode; both must behave identically.
+    for _ in 0..2 {
+        let (doc, report) = run(
+            "<p id=x></p><script>document.getElementById('x').textContent = typeof document.querySelector</script>",
+        );
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(doc.select_first("#x").unwrap().unwrap().text, "function");
+    }
+}

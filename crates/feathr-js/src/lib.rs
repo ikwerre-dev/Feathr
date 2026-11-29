@@ -18,6 +18,7 @@
 //! ES modules are not executed yet and are reported as skipped.
 
 mod bindings;
+mod prelude_cache;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -296,9 +297,7 @@ fn execute(state: &Rc<RefCell<State>>, config: &JsConfig, started: Instant) -> R
     context.with(|ctx| -> Result<(), String> {
         bindings::install(&ctx, Rc::clone(state))
             .map_err(|e| format!("installing bindings: {e}"))?;
-        if let Err(err) = ctx.eval::<(), _>(PRELUDE).catch(&ctx) {
-            return Err(format!("prelude failed: {err}"));
-        }
+        prelude_cache::evaluate(&ctx)?;
 
         let budget_left = || Instant::now() < deadline;
 
