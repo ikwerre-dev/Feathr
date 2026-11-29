@@ -197,29 +197,96 @@ async function throughputChromium(base, kind, chrome) {
   return { wallMs, launchMs, peakMb: mb(peak), pagesPerSec: PAGES / (wallMs / 1000) };
 }
 
+// ------------------------------------------------------------- screenshots
+
+const isPng = (buf) => buf.length > 8 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+
+async function screenshots(base, chrome, lp) {
+  const url = `${base}/page/1`;
+  const out = path.join(os.tmpdir(), `feathr-shot-${process.pid}.png`);
+  const { readFileSync } = await import("node:fs");
+  const runs = { viewport: { feathr: [], lightpanda: [], chromium: [] }, full: { feathr: [], lightpanda: [], chromium: [] } };
+  const checkFile = (name) => {
+    if (!isPng(readFileSync(out))) throw new Error(`${name} did not write a PNG`);
+    rmSync(out, { force: true });
+  };
+  for (let i = 0; i < RUNS; i++) {
+    for (const [mode, extra] of [["viewport", []], ["full", ["--full-page"]]]) {
+      const f = await timeProcess(FEATHR, ["screenshot", url, "-o", out, "--width", "1280", "--height", "800", ...extra]);
+      if (f.code !== 0) throw new Error(`feathr screenshot failed: ${f.stderr.slice(-300)}`);
+      checkFile("feathr");
+      runs[mode].feathr.push(f);
+    }
+    if (lp) {
+      // Lightpanda draws its layout of the whole page (no separate viewport mode).
+      const l = await timeProcess(lp.bin, ["fetch", "--dump", "png", url]);
+      if (l.code !== 0) throw new Error(`lightpanda png failed: ${l.stderr.slice(-300)}`);
+      runs.full.lightpanda.push(l);
+    }
+    const profile = mkdtempSync(path.join(os.tmpdir(), "feathr-bench-"));
+    const c = await timeProcess(chrome, [...CHROME_FLAGS, `--user-data-dir=${profile}`, "--window-size=1280,800", `--screenshot=${out}`, url]);
+    rmSync(profile, { recursive: true, force: true });
+    if (c.code !== 0) throw new Error(`chromium screenshot failed: ${c.stderr.slice(-300)}`);
+    checkFile("chromium");
+    runs.viewport.chromium.push(c);
+
+    // Chromium's CLI cannot capture a full page, so drive it with puppeteer:
+    // launch, load, screenshot, close (all included).
+    const fullProfile = mkdtempSync(path.join(os.tmpdir(), "feathr-bench-"));
+    const started = process.hrtime.bigint();
+    const browser = await puppeteer.launch({ executablePath: chrome, headless: "shell", args: CHROME_FLAGS.slice(1), userDataDir: fullProfile });
+    const sampler = peakSampler(browser.process().pid, 10);
+    const tab = await browser.newPage();
+    await tab.setViewport({ width: 1280, height: 800 });
+    await tab.goto(url, { waitUntil: "load" });
+    const png = await tab.screenshot({ fullPage: true, type: "png" });
+    await browser.close();
+    const wallMs = Number(process.hrtime.bigint() - started) / 1e6;
+    const peakBytes = await sampler.stop();
+    rmSync(fullProfile, { recursive: true, force: true });
+    if (!isPng(Buffer.from(png))) throw new Error("chromium full-page screenshot is not a PNG");
+    runs.full.chromium.push({ wallMs, peakBytes });
+  }
+  const summarize = (xs) =>
+    xs.length ? { medianMs: median(xs.map((x) => x.wallMs)), minMs: Math.min(...xs.map((x) => x.wallMs)), peakMb: median(xs.map((x) => mb(x.peakBytes))) } : null;
+  const pick = (m) => ({ feathr: summarize(m.feathr), lightpanda: summarize(m.lightpanda), chromium: summarize(m.chromium) });
+  return { viewport: pick(runs.viewport), full: pick(runs.full) };
+}
+
 // ------------------------------------------------------------------ report
 
 const ratio = (a, b) => `${(a / b).toFixed(1)}×`;
 const f1 = (n) => (n == null ? "n/a" : n.toFixed(1));
+const cell = (n, unit) => (n == null ? "n/a" : `${n.toFixed(1)} ${unit}`);
 
 function coldTable(cold) {
   const { feathr: f, lightpanda: l, chromium: c } = cold;
-  const vs = (other, mine, word) => (other ? `${ratio(other, mine)} ${word}` : "n/a");
+  const vs = (other, mine, word) => {
+    if (!other) return "n/a";
+    if (word === "less" && other < mine) return `${ratio(mine, other)} more`;
+    if (word === "faster" && other < mine) return `${ratio(mine, other)} slower`;
+    return `${ratio(other, mine)} ${word}`.trim();
+  };
   return `| | Feathr | Lightpanda | Chromium | vs Lightpanda | vs Chromium |
 |---|---:|---:|---:|---:|---:|
-| Wall time (median) | **${f1(f.medianMs)} ms** | ${f1(l?.medianMs)} ms | ${f1(c.medianMs)} ms | ${vs(l?.medianMs, f.medianMs, "faster")} | ${vs(c.medianMs, f.medianMs, "faster")} |
-| Wall time (best) | **${f1(f.minMs)} ms** | ${f1(l?.minMs)} ms | ${f1(c.minMs)} ms | ${vs(l?.minMs, f.minMs, "")} | ${vs(c.minMs, f.minMs, "")} |
-| Peak memory | **${f1(f.peakMb)} MB** | ${f1(l?.peakMb)} MB | ${f1(c.peakMb)} MB | ${vs(l?.peakMb, f.peakMb, "less")} | ${vs(c.peakMb, f.peakMb, "less")} |`;
+| Wall time (median) | **${f1(f.medianMs)} ms** | ${cell(l?.medianMs, "ms")} | ${cell(c?.medianMs, "ms")} | ${vs(l?.medianMs, f.medianMs, "faster")} | ${vs(c.medianMs, f.medianMs, "faster")} |
+| Wall time (best) | **${f1(f.minMs)} ms** | ${cell(l?.minMs, "ms")} | ${cell(c?.minMs, "ms")} | ${vs(l?.minMs, f.minMs, "")} | ${vs(c.minMs, f.minMs, "")} |
+| Peak memory | **${f1(f.peakMb)} MB** | ${cell(l?.peakMb, "MB")} | ${cell(c?.peakMb, "MB")} | ${vs(l?.peakMb, f.peakMb, "less")} | ${vs(c.peakMb, f.peakMb, "less")} |`;
 }
 
 function throughputTable(t) {
   const { feathr: f, lightpanda: l, chromium: c } = t;
-  const vs = (other, mine, word) => (other ? `${ratio(other, mine)} ${word}` : "n/a");
+  const vs = (other, mine, word) => {
+    if (!other) return "n/a";
+    if (word === "less" && other < mine) return `${ratio(mine, other)} more`;
+    if (word === "faster" && other < mine) return `${ratio(mine, other)} slower`;
+    return `${ratio(other, mine)} ${word}`.trim();
+  };
   return `| | Feathr | Lightpanda | Chromium | vs Lightpanda | vs Chromium |
 |---|---:|---:|---:|---:|---:|
-| Total time | **${f1(f.wallMs)} ms** | ${f1(l?.wallMs)} ms | ${f1(c.wallMs)} ms | ${vs(l?.wallMs, f.wallMs, "faster")} | ${vs(c.wallMs, f.wallMs, "faster")} |
+| Total time | **${f1(f.wallMs)} ms** | ${cell(l?.wallMs, "ms")} | ${cell(c?.wallMs, "ms")} | ${vs(l?.wallMs, f.wallMs, "faster")} | ${vs(c.wallMs, f.wallMs, "faster")} |
 | Pages / second | **${f1(f.pagesPerSec)}** | ${f1(l?.pagesPerSec)} | ${f1(c.pagesPerSec)} | ${l ? ratio(f.pagesPerSec, l.pagesPerSec) : "n/a"} | ${ratio(f.pagesPerSec, c.pagesPerSec)} |
-| Peak memory | **${f1(f.peakMb)} MB** | ${f1(l?.peakMb)} MB | ${f1(c.peakMb)} MB | ${vs(l?.peakMb, f.peakMb, "less")} | ${vs(c.peakMb, f.peakMb, "less")} |`;
+| Peak memory | **${f1(f.peakMb)} MB** | ${cell(l?.peakMb, "MB")} | ${cell(c?.peakMb, "MB")} | ${vs(l?.peakMb, f.peakMb, "less")} | ${vs(c.peakMb, f.peakMb, "less")} |`;
 }
 
 async function main() {
@@ -240,6 +307,8 @@ async function main() {
       };
       results[kind] = { cold, throughput };
     }
+    console.log(`[screenshots] ${RUNS} runs each…`);
+    results.screenshots = await screenshots(base, chrome, lp);
 
     const machine = `${os.cpus()[0].model}, ${os.cpus().length} cores, ${Math.round(os.totalmem() / 2 ** 30)} GB RAM, ${os.platform()} ${os.release()}`;
     const md = `# Benchmark results
@@ -274,6 +343,24 @@ ${coldTable(results.js.cold)}
 ### Throughput: ${PAGES} pages
 
 ${throughputTable(results.js.throughput)}
+
+## Screenshots (static page, 1280 px wide)
+
+Launch, load, render, write a PNG, exit. Median of ${RUNS} runs.
+
+### Viewport (1280×800)
+
+${coldTable(results.screenshots.viewport)}
+
+### Full page
+
+${coldTable(results.screenshots.full)}
+
+Lightpanda has no viewport mode, so it only appears in the full-page
+table. Its PNG output is a layout preview (it skips most CSS painting, such
+as backgrounds and table layout), while Feathr and Chromium paint the
+styled page. Chromium's full-page numbers include puppeteer's launch and
+connection, since its command line cannot capture a full page.
 
 ## Method
 

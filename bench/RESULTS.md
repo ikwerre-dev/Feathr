@@ -17,17 +17,17 @@ Median of 15 runs, each in a fresh process (fresh profile for Chromium).
 
 | | Feathr | Lightpanda | Chromium | vs Lightpanda | vs Chromium |
 |---|---:|---:|---:|---:|---:|
-| Wall time (median) | **5.7 ms** | 17.2 ms | 135.1 ms | 3.0× faster | 23.8× faster |
-| Wall time (best) | **5.4 ms** | 17.0 ms | 133.4 ms | 3.2×  | 24.8×  |
-| Peak memory | **6.2 MB** | 23.8 MB | 331.0 MB | 3.8× less | 53.2× less |
+| Wall time (median) | **6.0 ms** | 17.2 ms | 142.0 ms | 2.9× faster | 23.9× faster |
+| Wall time (best) | **5.7 ms** | 16.9 ms | 133.2 ms | 2.9× | 23.2× |
+| Peak memory | **6.9 MB** | 23.7 MB | 327.7 MB | 3.5× less | 47.8× less |
 
 ### Throughput: 500 pages
 
 | | Feathr | Lightpanda | Chromium | vs Lightpanda | vs Chromium |
 |---|---:|---:|---:|---:|---:|
-| Total time | **78.3 ms** | 218.7 ms | 2019.5 ms | 2.8× faster | 25.8× faster |
-| Pages / second | **6386.1** | 2286.5 | 247.6 | 2.8× | 25.8× |
-| Peak memory | **55.2 MB** | 404.7 MB | 4418.0 MB | 7.3× less | 80.0× less |
+| Total time | **76.5 ms** | 217.4 ms | 2039.3 ms | 2.8× faster | 26.7× faster |
+| Pages / second | **6536.4** | 2299.5 | 245.2 | 2.8× | 26.7× |
+| Peak memory | **57.0 MB** | 404.4 MB | 4284.0 MB | 7.1× less | 75.2× less |
 
 ## JavaScript-rendered pages (content built by an inline script)
 
@@ -35,17 +35,43 @@ Median of 15 runs, each in a fresh process (fresh profile for Chromium).
 
 | | Feathr | Lightpanda | Chromium | vs Lightpanda | vs Chromium |
 |---|---:|---:|---:|---:|---:|
-| Wall time (median) | **8.6 ms** | 17.5 ms | 132.5 ms | 2.0× faster | 15.4× faster |
-| Wall time (best) | **8.3 ms** | 17.0 ms | 128.9 ms | 2.1×  | 15.6×  |
-| Peak memory | **9.2 MB** | 25.8 MB | 333.0 MB | 2.8× less | 36.1× less |
+| Wall time (median) | **8.8 ms** | 17.7 ms | 138.0 ms | 2.0× faster | 15.6× faster |
+| Wall time (best) | **8.6 ms** | 17.2 ms | 132.5 ms | 2.0× | 15.3× |
+| Peak memory | **10.0 MB** | 25.8 MB | 326.4 MB | 2.6× less | 32.7× less |
 
 ### Throughput: 500 pages
 
 | | Feathr | Lightpanda | Chromium | vs Lightpanda | vs Chromium |
 |---|---:|---:|---:|---:|---:|
-| Total time | **115.2 ms** | 184.1 ms | 1634.9 ms | 1.6× faster | 14.2× faster |
-| Pages / second | **4340.6** | 2715.6 | 305.8 | 1.6× | 14.2× |
-| Peak memory | **90.5 MB** | 415.8 MB | 4102.1 MB | 4.6× less | 45.4× less |
+| Total time | **132.2 ms** | 294.7 ms | 3458.4 ms | 2.2× faster | 26.2× faster |
+| Pages / second | **3781.1** | 1696.9 | 144.6 | 2.2× | 26.2× |
+| Peak memory | **66.7 MB** | 415.3 MB | 4030.4 MB | 6.2× less | 60.4× less |
+
+## Screenshots (static page, 1280 px wide)
+
+Launch, load, render, write a PNG, exit. Median of 15 runs.
+
+### Viewport (1280×800)
+
+| | Feathr | Lightpanda | Chromium | vs Lightpanda | vs Chromium |
+|---|---:|---:|---:|---:|---:|
+| Wall time (median) | **23.2 ms** | n/a | 263.8 ms | n/a | 11.4× faster |
+| Wall time (best) | **21.1 ms** | n/a | 228.7 ms | n/a | 10.8× |
+| Peak memory | **34.0 MB** | n/a | 370.9 MB | n/a | 10.9× less |
+
+### Full page
+
+| | Feathr | Lightpanda | Chromium | vs Lightpanda | vs Chromium |
+|---|---:|---:|---:|---:|---:|
+| Wall time (median) | **55.1 ms** | 218.2 ms | 501.4 ms | 4.0× faster | 9.1× faster |
+| Wall time (best) | **49.5 ms** | 197.2 ms | 444.2 ms | 4.0× | 9.0× |
+| Peak memory | **75.6 MB** | 30.5 MB | 499.0 MB | 2.5× more | 6.6× less |
+
+Lightpanda has no viewport mode, so it only appears in the full-page
+table. Its PNG output is a layout preview (it skips most CSS painting, such
+as backgrounds and table layout), while Feathr and Chromium paint the
+styled page. Chromium's full-page numbers include puppeteer's launch and
+connection, since its command line cannot capture a full page.
 
 ## Method
 
