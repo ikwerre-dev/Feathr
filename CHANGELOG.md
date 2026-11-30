@@ -21,6 +21,13 @@ All notable changes to this project are documented here. The format follows
 - Benchmarks for JavaScript-rendered pages and screenshots.
 
 ### Changed
+- `feathr-dom` tokenizes HTML with its own byte-oriented tokenizer: whole-input
+  look-ahead and `memchr` scans over text, attribute values and comments
+  instead of a character-at-a-time state machine. html5ever's tree builder
+  still builds the tree. Differential tests check the trees match html5ever's
+  on hand-picked edge cases and thousands of generated malformed documents.
+  Parsing a 46 KB page takes 48% fewer instructions; a batch of 500 static
+  pages takes 31% fewer.
 - `feathr-dom` now uses Feathr's own DOM instead of `scraper`/`ego-tree`:
   nodes in one flat array linked by `u32` indexes, parser text and
   attribute values in one shared buffer, script-written values owned. No
