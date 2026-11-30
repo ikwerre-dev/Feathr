@@ -283,7 +283,7 @@ dependencies = [
  "percent-encoding",
  "png",
  "rayon",
- "selectors 0.43.0",
+ "selectors",
  "skrifa",
  "slotmap",
  "smallvec",
@@ -806,7 +806,7 @@ dependencies = [
  "html5ever",
  "memchr",
  "precomputed-hash",
- "selectors 0.41.0",
+ "selectors",
  "serde",
  "thiserror",
  "url",
@@ -2304,23 +2304,6 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "selectors"
-version = "0.41.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8322aebea94a6cc288ff884e8a49bdbceef60206c400c6c46d22e62fc4fd91a6"
-dependencies = [
- "bitflags",
- "cssparser",
- "derive_more",
- "log",
- "new_debug_unreachable",
- "precomputed-hash",
- "rustc-hash",
- "servo_arc 0.5.0",
- "smallvec",
-]
-
-[[package]]
-name = "selectors"
 version = "0.43.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "474a2075f58859e8482495e1a2ae9634754ee383ad09a3c4093b8d9a51910fa3"
@@ -2333,7 +2316,7 @@ dependencies = [
  "new_debug_unreachable",
  "precomputed-hash",
  "rustc-hash",
- "servo_arc 0.6.0",
+ "servo_arc",
  "smallvec",
  "to_shmem",
  "to_shmem_derive",
@@ -2418,15 +2401,6 @@ dependencies = [
  "itoa",
  "ryu",
  "serde",
-]
-
-[[package]]
-name = "servo_arc"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b4eceb519ec34d8290aaf6e46f435102f2bfa63f22b05a144fb16ab266d3b198"
-dependencies = [
- "stable_deref_trait",
 ]
 
 [[package]]
@@ -2639,9 +2613,9 @@ dependencies = [
  "rayon",
  "rayon-core",
  "rustc-hash",
- "selectors 0.43.0",
+ "selectors",
  "serde",
- "servo_arc 0.6.0",
+ "servo_arc",
  "smallbitvec",
  "smallvec",
  "static_assertions",
@@ -2708,8 +2682,8 @@ dependencies = [
  "euclid",
  "hashbrown",
  "parking_lot",
- "selectors 0.43.0",
- "servo_arc 0.6.0",
+ "selectors",
+ "servo_arc",
  "smallbitvec",
  "smallvec",
  "string_cache",
@@ -2749,9 +2723,9 @@ dependencies = [
  "cssparser",
  "euclid",
  "malloc_size_of_derive",
- "selectors 0.43.0",
+ "selectors",
  "serde",
- "servo_arc 0.6.0",
+ "servo_arc",
  "stylo_atoms",
  "stylo_malloc_size_of",
  "thin-vec",
@@ -2929,7 +2903,7 @@ checksum = "c542ebb3b1d82d6567b3bc827a826d415c5c9565dec5bc985b9879bf2572567c"
 dependencies = [
  "cssparser",
  "hashbrown",
- "servo_arc 0.6.0",
+ "servo_arc",
  "smallbitvec",
  "smallvec",
  "string_cache",
