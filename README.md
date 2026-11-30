@@ -24,32 +24,42 @@ kilobytes and microseconds instead of megabytes and hundreds of milliseconds.
 ## How fast?
 
 Measured with [`make bench`](bench/) on an Apple M4 (16 GB) against identical
-pages served locally. Every result is checked before it counts. Full method
-and caveats: [bench/RESULTS.md](bench/RESULTS.md).
+pages served locally. Every result is checked before it counts. Full method,
+caveats and the machine's load average: [bench/RESULTS.md](bench/RESULTS.md).
+The latest run happened under load (load average ~8–11), which slows all three
+browsers alike; on a quiet machine Feathr's cold start is about 6 ms.
 
 **Cold start**: launch, load one page, extract, exit (median of 15 runs):
 
 | | Feathr | Lightpanda | Chromium (headless shell) |
 |---|---:|---:|---:|
-| Static page | **6.0 ms** · 6.9 MB | 17.2 ms · 23.7 MB | 142 ms · 328 MB |
-| JavaScript-rendered page | **8.8 ms** · 10 MB | 17.7 ms · 25.8 MB | 138 ms · 326 MB |
+| Static page | **6.5 ms** · 6.8 MB | 18.4 ms · 23.7 MB | 171 ms · 318 MB |
+| JavaScript-rendered page | **13.1 ms** · 10 MB | 25.1 ms · 25.8 MB | 201 ms · 308 MB |
 
 **Throughput**: 500 pages, including launch:
 
 | | Feathr | Lightpanda | Chromium (headless shell) |
 |---|---:|---:|---:|
-| Static pages | **76 ms** · 57 MB | 217 ms · 404 MB | 2,039 ms · 4.3 GB |
-| JavaScript-rendered pages | **132 ms** · 67 MB | 295 ms · 415 MB | 3,458 ms · 4.0 GB |
+| Static pages | **119 ms** · 55 MB | 397 ms · 406 MB | 3,961 ms · 4.7 GB |
+| JavaScript-rendered pages | **171 ms** · 67 MB | 330 ms · 414 MB | 3,203 ms · 4.0 GB |
 
 **Screenshots**: launch, load, render, write a PNG, exit (1280 px wide):
 
 | | Feathr | Lightpanda | Chromium (headless shell) |
 |---|---:|---:|---:|
-| Viewport (1280×800) | **23 ms** · 34 MB | (no viewport mode) | 264 ms · 371 MB |
-| Full page | **55 ms** · 76 MB | 218 ms · 31 MB¹ | 501 ms · 499 MB |
+| Viewport (1280×800) | **21 ms** · 33 MB | (no viewport mode) | 242 ms · 371 MB |
+| Full page | **45 ms** · 41 MB | 192 ms · 31 MB¹ | 460 ms · 497 MB |
 
 ¹ Lightpanda's PNG is a layout preview without most CSS painting
 (backgrounds, table layout), so it does less work than Feathr or Chromium.
+
+**Repeat visits** through `feathr serve`, when the pages have not changed:
+
+| | First visit | Repeat visit |
+|---|---:|---:|
+| Open one JS-rendered page | 9.9 ms | **1.9 ms** (5×) |
+| Batch of 500 JS-rendered pages | 154 ms | **40 ms** (4×) |
+| Full-page screenshot | 50 ms | **4.9 ms** (10×) |
 
 Chromium is still the reference for compatibility: it runs everything, and
 Feathr does not compute layout unless you ask for a screenshot. Memory figures
@@ -65,9 +75,15 @@ for multi-process browsers add up every process and are upper bounds.
   Memory, time and network limits apply to every page.
 - **Screenshots.** Native layout and painting (Stylo CSS, Taffy layout,
   Vello CPU rasterizer): viewport or full page, any scale, with no browser
-  process and no GPU.
+  process and no GPU. Pages are painted and encoded in strips, so memory
+  stays flat however tall the page is.
 - **One process, many pages.** Concurrent loading with a configurable limit.
   JavaScript and rendering are capped at the core count.
+- **Remembers what it has done.** In `feathr serve`, an HTTP cache (ETag /
+  `max-age` revalidation), a page cache keyed by a hash of the downloaded
+  HTML (skips parsing and JavaScript) and a screenshot cache keyed by a hash
+  of the final HTML (skips layout and paint) make repeat visits 4–10× faster.
+  Each has a 32 MB budget; `--no-cache` turns them off.
 - **Page signatures.** Every page gets a structural hash, a content hash and a
   similarity hash. Pages built from the same template are recognised.
 - **Plan cache.** Store what an agent learned about a page type

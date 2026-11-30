@@ -83,6 +83,27 @@ the binary links no platform frameworks and startup stays fast. Fallback
 fonts for other scripts (Arabic, CJK, Hebrew, Thai, …) load only when the
 page uses them.
 
+## Caches
+
+Three bounded caches let an agent revisit pages cheaply. They live in the
+`Browser`, so they help long-lived processes (`feathr serve`, the Rust
+library); one-shot CLI commands keep only the HTTP cache.
+
+| Cache | Key | Skips | Budget |
+|---|---|---|---|
+| HTTP (`feathr-net`) | request URL | the download (`max-age`) or the body (`304` after `ETag`/`Last-Modified` revalidation) | 32 MB |
+| Page (`feathr`) | BLAKE3 of final URL + HTML + JS flag | parsing and JavaScript | 32 MB (estimated DOM size) |
+| Screenshot (`feathr`) | BLAKE3 of final URL + post-JS HTML, plus render options | layout, paint, PNG encoding | 32 MB of PNG |
+
+Correctness rules: `no-store` responses are never stored and `no-cache` ones
+are always revalidated; pages whose scripts made network requests or hit the
+time budget are not page-cached (their DOM may differ next time); the
+screenshot key covers the full HTML, not just the text, so style changes are
+misses. External stylesheets that change behind an unchanged URL are not
+detected by the screenshot cache.
+
+All caches evict oldest-first when over budget.
+
 ## `unsafe`
 
 `unsafe` is denied workspace-wide. The single exception is
