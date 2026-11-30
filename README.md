@@ -26,29 +26,29 @@ kilobytes and microseconds instead of megabytes and hundreds of milliseconds.
 Measured with [`make bench`](bench/) on an Apple M4 (16 GB) against identical
 pages served locally. Every result is checked before it counts. Full method,
 caveats and the machine's load average: [bench/RESULTS.md](bench/RESULTS.md).
-The latest run happened under heavy load (load average ~11–42), which slows
-all three browsers alike.
+The latest run happened under load (load average ~7–16), which slows all
+three browsers alike; the ratios are the stable part.
 
 **Cold start**: launch, load one page, extract, exit (median of 15 runs):
 
 | | Feathr | Lightpanda | Chromium (headless shell) |
 |---|---:|---:|---:|
-| Static page | **5.7 ms** · 6.9 MB | 17.6 ms · 23.5 MB | 144 ms · 286 MB |
-| JavaScript-rendered page | **9.4 ms** · 9.8 MB | 19.1 ms · 25.7 MB | 145 ms · 283 MB |
+| Static page | **9.2 ms** · 6.7 MB | 29.5 ms · 23.5 MB | 220 ms · 297 MB |
+| JavaScript-rendered page | **13.7 ms** · 9.6 MB | 27.3 ms · 25.6 MB | 203 ms · 325 MB |
 
 **Throughput**: 500 pages, including launch:
 
 | | Feathr | Lightpanda | Chromium (headless shell) |
 |---|---:|---:|---:|
-| Static pages | **73 ms** · 56 MB | 209 ms · 403 MB | 2,020 ms · 4.9 GB |
-| JavaScript-rendered pages | **152 ms** · 66 MB | 327 ms · 414 MB | 2,764 ms · 4.0 GB |
+| Static pages | **127 ms** · 48 MB | 409 ms · 405 MB | 3,353 ms · 4.3 GB |
+| JavaScript-rendered pages | **175 ms** · 65 MB | 326 ms · 413 MB | 2,733 ms · 4.0 GB |
 
 **Screenshots**: launch, load, render, write a PNG, exit (1280 px wide):
 
 | | Feathr | Lightpanda | Chromium (headless shell) |
 |---|---:|---:|---:|
-| Viewport (1280×800) | **20 ms** · 33 MB | (no viewport mode) | 231 ms · 370 MB |
-| Full page | **42 ms** · 41 MB | 186 ms · 30 MB¹ | 442 ms · 499 MB |
+| Viewport (1280×800) | **20 ms** · 33 MB | (no viewport mode) | 227 ms · 370 MB |
+| Full page | **42 ms** · 41 MB | 183 ms · 30 MB¹ | 422 ms · 499 MB |
 
 ¹ Lightpanda's PNG is a layout preview without most CSS painting
 (backgrounds, table layout), so it does less work than Feathr or Chromium.
@@ -57,9 +57,9 @@ all three browsers alike.
 
 | | First visit | Repeat visit |
 |---|---:|---:|
-| Open one JS-rendered page | 9.5 ms | **1.8 ms** (5×) |
-| Batch of 500 JS-rendered pages | 147 ms | **42 ms** (3.5×) |
-| Full-page screenshot | 50 ms | **5.3 ms** (9.5×) |
+| Open one JS-rendered page | 8.5 ms | **1.9 ms** (4.4×) |
+| Batch of 500 JS-rendered pages | 131 ms | **39 ms** (3.4×) |
+| Full-page screenshot | 45 ms | **4.7 ms** (9.7×) |
 
 Chromium is still the reference for compatibility: it runs everything, and
 Feathr does not compute layout unless you ask for a screenshot. Memory figures
