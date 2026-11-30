@@ -27,13 +27,36 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::select::Selector;
-use crate::tree::{Data, Edge, Tree};
+use crate::tree::{Data, Edge, Element, Tree};
 
 pub use mutate::NodeKind;
 pub use tree::NodeId;
 
 /// Elements whose text content is never visible to a user.
-const INVISIBLE_TAGS: &[&str] = &["script", "style", "noscript", "template", "head"];
+/// Elements whose text is never visible.
+fn is_invisible(el: &Element) -> bool {
+    matches!(
+        el.name.local,
+        local_name!("script")
+            | local_name!("style")
+            | local_name!("noscript")
+            | local_name!("template")
+            | local_name!("head")
+    )
+}
+
+/// `text.trim().is_empty()`, with a fast path for ASCII.
+fn is_blank(text: &str) -> bool {
+    for (i, b) in text.bytes().enumerate() {
+        match b {
+            b'\t' | b'\n' | 0x0b | 0x0c | b'\r' | b' ' => {}
+            0..=0x7f => return false,
+            // `i` is the first non-ASCII byte, so a character boundary.
+            _ => return text[i..].trim_start().is_empty(),
+        }
+    }
+    true
+}
 
 /// Errors produced by DOM queries.
 #[derive(Debug, thiserror::Error)]
@@ -167,7 +190,7 @@ impl Document {
             .descendant_elements(NodeId::ROOT)
             .filter(|(_, el)| el.is(&local_name!("a")))
             .filter_map(|(id, el)| {
-                let raw = self.tree.attr(el, "href")?.trim();
+                let raw = self.tree.attr_named(el, &local_name!("href"))?.trim();
                 if raw.is_empty() || raw.starts_with("javascript:") {
                     return None;
                 }
@@ -221,20 +244,19 @@ impl Document {
                 Edge::Open(id) => match tree.data(id) {
                     Some(Data::Element(el)) => {
                         depth += 1;
-                        let tag = el.local();
-                        if hidden_from.is_none() && INVISIBLE_TAGS.contains(&tag) {
+                        if hidden_from.is_none() && is_invisible(el) {
                             hidden_from = Some(depth);
                         }
                         visit(Visit::Element {
-                            tag,
+                            tag: el.local(),
                             depth,
-                            id: tree.attr(el, "id"),
-                            role: tree.attr(el, "role"),
+                            id: tree.attr_named(el, &local_name!("id")),
+                            role: tree.attr_named(el, &local_name!("role")),
                         });
                     }
                     Some(Data::Text(s)) if hidden_from.is_none() => {
                         let text = tree.str(s);
-                        if !text.trim().is_empty() {
+                        if !is_blank(text) {
                             visit(Visit::Text {
                                 text,
                                 depth: depth + 1,
@@ -285,13 +307,55 @@ fn parse_selector(css: &str) -> Result<Selector, DomError> {
 /// Joins text fragments, collapsing every run of whitespace into one space.
 fn collapse_whitespace<'a>(parts: impl Iterator<Item = &'a str>) -> String {
     let mut out = String::new();
-    for word in parts.flat_map(str::split_whitespace) {
+    for part in parts {
+        push_words(&mut out, part);
+    }
+    out
+}
+
+/// Appends the whitespace-separated words of `text` to `out`, each preceded
+/// by a space unless `out` is empty: the same result as joining
+/// `str::split_whitespace` with spaces, but ASCII text is copied in whole
+/// stretches of single-spaced words (usually one copy per text node).
+pub fn push_words(out: &mut String, text: &str) {
+    if !text.is_ascii() {
+        for word in text.split_whitespace() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(word);
+        }
+        return;
+    }
+    // The ASCII characters with Unicode's White_Space property.
+    let is_space = |b: u8| matches!(b, b'\t'..=b'\r' | b' ');
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    loop {
+        while i < bytes.len() && is_space(bytes[i]) {
+            i += 1;
+        }
+        if i == bytes.len() {
+            return;
+        }
+        let start = i;
+        loop {
+            while i < bytes.len() && !is_space(bytes[i]) {
+                i += 1;
+            }
+            // A single space followed by a word stays inside the stretch.
+            if bytes.get(i) == Some(&b' ') && bytes.get(i + 1).is_some_and(|&b| !is_space(b)) {
+                i += 1;
+            } else {
+                break;
+            }
+        }
         if !out.is_empty() {
             out.push(' ');
         }
-        out.push_str(word);
+        // `text` is ASCII, so every index is a character boundary.
+        out.push_str(&text[start..i]);
     }
-    out
 }
 
 #[cfg(test)]
@@ -323,6 +387,34 @@ mod tests {
     #[test]
     fn title_is_trimmed_and_collapsed() {
         assert_eq!(doc().title().as_deref(), Some("Feathr test"));
+    }
+
+    #[test]
+    fn push_words_matches_split_whitespace() {
+        let texts = [
+            "",
+            " ",
+            "a",
+            " a ",
+            "one two  three\tfour\n\nfive\u{b}six\x0csev\ren ",
+            "  lead and trail  ",
+            "x \u{a0}y\u{2003}z é",
+            "\u{1c}not\u{1f}space",
+        ];
+        for prefix in ["", "existing"] {
+            for text in texts {
+                let mut fast = prefix.to_owned();
+                push_words(&mut fast, text);
+                let mut slow = prefix.to_owned();
+                for word in text.split_whitespace() {
+                    if !slow.is_empty() {
+                        slow.push(' ');
+                    }
+                    slow.push_str(word);
+                }
+                assert_eq!(fast, slow, "{text:?} after {prefix:?}");
+            }
+        }
     }
 
     #[test]

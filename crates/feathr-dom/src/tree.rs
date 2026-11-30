@@ -385,6 +385,15 @@ impl Tree {
             })
     }
 
+    /// Value of an attribute on an element, by interned local name. Cheaper
+    /// than [`Tree::attr`]: names compare as integers.
+    pub(crate) fn attr_named<'a>(&'a self, el: &'a Element, name: &LocalName) -> Option<&'a str> {
+        el.attrs
+            .iter()
+            .find(|a| a.name.local == *name)
+            .map(|a| self.str(&a.value))
+    }
+
     /// Value of an attribute (by local name) on an element.
     pub(crate) fn attr<'a>(&'a self, el: &'a Element, name: &str) -> Option<&'a str> {
         el.attrs

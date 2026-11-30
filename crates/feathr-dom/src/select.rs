@@ -3,7 +3,7 @@
 use std::fmt;
 
 use cssparser::ToCss;
-use html5ever::{LocalName, Namespace, ns};
+use html5ever::{LocalName, Namespace, local_name, ns};
 use precomputed_hash::PrecomputedHash;
 use selectors::attr::{AttrSelectorOperation, CaseSensitivity, NamespaceConstraint};
 use selectors::bloom::BloomFilter;
@@ -312,13 +312,13 @@ impl SelectorsElement for El<'_> {
 
     fn has_id(&self, id: &CssLocalName, case_sensitivity: CaseSensitivity) -> bool {
         self.element()
-            .and_then(|el| self.tree.attr(el, "id"))
+            .and_then(|el| self.tree.attr_named(el, &local_name!("id")))
             .is_some_and(|value| case_sensitivity.eq(id.0.as_bytes(), value.as_bytes()))
     }
 
     fn has_class(&self, name: &CssLocalName, case_sensitivity: CaseSensitivity) -> bool {
         self.element()
-            .and_then(|el| self.tree.attr(el, "class"))
+            .and_then(|el| self.tree.attr_named(el, &local_name!("class")))
             .is_some_and(|classes| {
                 classes
                     .split_ascii_whitespace()

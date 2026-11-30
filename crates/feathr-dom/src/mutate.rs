@@ -300,8 +300,19 @@ impl Document {
     pub fn element_by_id(&self, wanted: &str) -> Option<NodeId> {
         self.tree
             .descendant_elements(NodeId::ROOT)
-            .find(|(_, el)| self.tree.attr(el, "id") == Some(wanted))
+            .find(|(_, el)| self.tree.attr_named(el, &local_name!("id")) == Some(wanted))
             .map(|(id, _)| id)
+    }
+
+    /// Every attached element whose tag name is `tag`, in document order.
+    /// Much cheaper than [`Document::query`] with a type selector.
+    pub fn elements_by_tag(&self, tag: &str) -> Vec<NodeId> {
+        let local = LocalName::from(tag);
+        self.tree
+            .descendant_elements(NodeId::ROOT)
+            .filter(|(_, el)| el.is(&local))
+            .map(|(id, _)| id)
+            .collect()
     }
 
     /// The `<head>`, `<body>` or `<html>` element.
