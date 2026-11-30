@@ -776,6 +776,7 @@ dependencies = [
 name = "feathr"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "feathr-dom",
  "feathr-js",
  "feathr-net",

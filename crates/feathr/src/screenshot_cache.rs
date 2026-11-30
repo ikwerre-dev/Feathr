@@ -19,22 +19,28 @@ use crate::report::ScreenshotResult;
 pub(crate) struct ScreenshotCache {
     inner: Mutex<Inner>,
     capacity: usize,
+    /// PNG bytes held at most; full-page PNGs can be several MB each, so an
+    /// entry count alone does not bound memory.
+    max_bytes: usize,
 }
 
 struct Inner {
     /// Cache key → (insertion sequence, value).
     entries: HashMap<String, (u64, Arc<ScreenshotResult>)>,
     seq: u64,
+    bytes: usize,
 }
 
 impl ScreenshotCache {
-    pub(crate) fn new(capacity: usize) -> Self {
+    pub(crate) fn new(capacity: usize, max_bytes: usize) -> Self {
         Self {
             inner: Mutex::new(Inner {
                 entries: HashMap::with_capacity(capacity.min(64)),
                 seq: 0,
+                bytes: 0,
             }),
-            capacity,
+            capacity: if max_bytes == 0 { 0 } else { capacity },
+            max_bytes,
         }
     }
 
@@ -55,7 +61,7 @@ impl ScreenshotCache {
     }
 
     pub(crate) fn insert(&self, key: String, value: Arc<ScreenshotResult>) {
-        if self.capacity == 0 {
+        if self.capacity == 0 || value.png.len() > self.max_bytes / 4 {
             return;
         }
         let Ok(mut guard) = self.inner.lock() else {
@@ -63,8 +69,11 @@ impl ScreenshotCache {
         };
         guard.seq = guard.seq.wrapping_add(1);
         let seq = guard.seq;
-        guard.entries.insert(key, (seq, value));
-        while guard.entries.len() > self.capacity {
+        guard.bytes += value.png.len();
+        if let Some((_, old)) = guard.entries.insert(key, (seq, value)) {
+            guard.bytes -= old.png.len();
+        }
+        while guard.entries.len() > self.capacity || guard.bytes > self.max_bytes {
             // Evict the oldest-inserted entry. For the expected capacity
             // (a few hundred) a linear scan is faster than maintaining a
             // separate ordering structure.
@@ -76,7 +85,9 @@ impl ScreenshotCache {
             else {
                 break;
             };
-            guard.entries.remove(&oldest_key);
+            if let Some((_, old)) = guard.entries.remove(&oldest_key) {
+                guard.bytes -= old.png.len();
+            }
         }
     }
 }
@@ -96,6 +107,8 @@ pub(crate) fn key_for(content: &str, options: &crate::report::ScreenshotOptions)
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
     use crate::report::{ScreenshotResult, ScreenshotTimings};
 
@@ -118,14 +131,14 @@ mod tests {
 
     #[test]
     fn disabled_cache_never_hits() {
-        let c = ScreenshotCache::new(0);
+        let c = ScreenshotCache::new(0, 1 << 20);
         c.insert("x".into(), result());
         assert!(c.get("x").is_none());
     }
 
     #[test]
     fn hit_returns_shared_value() {
-        let c = ScreenshotCache::new(4);
+        let c = ScreenshotCache::new(4, 1 << 20);
         c.insert("k".into(), result());
         let a = c.get("k").unwrap();
         let b = c.get("k").unwrap();
@@ -134,7 +147,7 @@ mod tests {
 
     #[test]
     fn evicts_oldest_at_capacity() {
-        let c = ScreenshotCache::new(2);
+        let c = ScreenshotCache::new(2, 1 << 20);
         c.insert("a".into(), result());
         c.insert("b".into(), result());
         c.insert("c".into(), result());
@@ -142,5 +155,41 @@ mod tests {
         assert!(c.get("a").is_none());
         assert!(c.get("b").is_some());
         assert!(c.get("c").is_some());
+    }
+
+    #[test]
+    fn evicts_by_bytes() {
+        let c = ScreenshotCache::new(100, 1000);
+        for i in 0..5 {
+            let shot = ScreenshotResult {
+                png: vec![0; 200],
+                ..Default::default()
+            };
+            c.insert(format!("k{i}"), Arc::new(shot));
+        }
+        assert_eq!(c.len(), 5);
+        let big = ScreenshotResult {
+            png: vec![0; 240],
+            ..Default::default()
+        };
+        c.insert("k5".into(), Arc::new(big));
+        assert!(
+            c.len() <= 5,
+            "oldest entries are evicted to stay under the byte budget"
+        );
+        assert!(c.get("k0").is_none());
+    }
+
+    #[test]
+    fn skips_entries_larger_than_a_quarter_of_the_budget() {
+        let c = ScreenshotCache::new(100, 1000);
+        c.insert(
+            "huge".into(),
+            Arc::new(ScreenshotResult {
+                png: vec![0; 300],
+                ..Default::default()
+            }),
+        );
+        assert_eq!(c.len(), 0);
     }
 }

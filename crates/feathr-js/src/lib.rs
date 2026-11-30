@@ -123,6 +123,9 @@ pub struct JsReport {
     pub console: Vec<ConsoleLine>,
     /// True when the wall-clock budget stopped execution.
     pub timed_out: bool,
+    /// Network loads made by scripts (external scripts, `fetch`, XHR).
+    #[serde(default)]
+    pub network_loads: usize,
     /// Wall-clock time spent, in milliseconds.
     pub elapsed_ms: f64,
 }
@@ -223,6 +226,7 @@ impl State {
             return Err("load limit reached".into());
         }
         self.loads_left -= 1;
+        self.report.network_loads += 1;
         self.loader.load(url)
     }
 }

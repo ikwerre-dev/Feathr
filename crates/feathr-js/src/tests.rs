@@ -230,3 +230,66 @@ fn classic_scripts_run_in_sloppy_mode() {
     assert_eq!(doc.select("p[lang=en]").unwrap().len(), 1);
     assert_eq!(doc.select("body[data-ok='1']").unwrap().len(), 1);
 }
+
+#[test]
+#[ignore = "timing probe, run manually"]
+#[allow(clippy::print_stderr)]
+fn probe_js_setup() {
+    use std::time::Instant;
+    let html = "<p>x</p><script>1</script>";
+    let _ = run(html); // warm the bytecode cache
+    let mut times = Vec::new();
+    for _ in 0..50 {
+        let t = Instant::now();
+        let _ = run(html);
+        times.push(t.elapsed().as_micros());
+    }
+    times.sort_unstable();
+    let t = Instant::now();
+    for _ in 0..50 {
+        let rt = Runtime::new().unwrap();
+        let _ctx = Context::full(&rt).unwrap();
+    }
+    eprintln!(
+        "run_page median {}us | runtime+context {}us each",
+        times[25],
+        t.elapsed().as_micros() / 50
+    );
+}
+
+#[test]
+#[ignore = "timing probe, run manually"]
+#[allow(clippy::print_stderr)]
+fn probe_prelude_eval() {
+    use std::time::Instant;
+    let _ = run("<script>1</script>");
+    let mut install = Vec::new();
+    let mut prelude = Vec::new();
+    for _ in 0..50 {
+        let state = Rc::new(RefCell::new(State {
+            doc: Document::parse("<p>x</p>", None),
+            handles: Vec::new(),
+            ids: HashMap::new(),
+            report: JsReport::default(),
+            loader: Box::new(NoNetwork),
+            loads_left: 0,
+            pending_scripts: Vec::new(),
+            executed: std::collections::HashSet::new(),
+            started: std::time::Instant::now(),
+            user_agent: String::new(),
+        }));
+        let rt = Runtime::new().unwrap();
+        let ctx = Context::full(&rt).unwrap();
+        ctx.with(|ctx| {
+            let t = Instant::now();
+            bindings::install(&ctx, Rc::clone(&state)).unwrap();
+            install.push(t.elapsed().as_micros());
+            let t = Instant::now();
+            prelude_cache::evaluate(&ctx).unwrap();
+            prelude.push(t.elapsed().as_micros());
+        });
+    }
+    install.sort_unstable();
+    prelude.sort_unstable();
+    eprintln!("install {}us prelude {}us", install[25], prelude[25]);
+}

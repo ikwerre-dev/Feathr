@@ -13,6 +13,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+blake3.workspace = true
 feathr-dom.workspace = true
 feathr-js.workspace = true
 feathr-net.workspace = true

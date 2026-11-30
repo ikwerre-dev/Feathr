@@ -14,6 +14,7 @@ use tokio::task::JoinSet;
 use url::Url;
 
 use crate::Error;
+use crate::page_cache::PageContent;
 use crate::report::{
     Extract, PageReport, PlanMatch, ScreenshotOptions, ScreenshotResult, ScreenshotTimings, Timings,
 };
@@ -37,6 +38,12 @@ pub struct BrowserConfig {
     /// A hit returns the stored PNG without running layout, paint or PNG
     /// encode again — fetch, parse and JavaScript still run.
     pub screenshot_cache_capacity: usize,
+    /// Memory budget for cached PNGs in bytes (0 disables the cache).
+    pub screenshot_cache_bytes: usize,
+    /// Memory budget (approximate bytes) for reusing processed pages whose
+    /// HTML has not changed; 0 disables it. A hit skips parsing and
+    /// JavaScript. Pages whose scripts touched the network are not cached.
+    pub page_cache_bytes: usize,
 }
 
 impl Default for BrowserConfig {
@@ -49,6 +56,8 @@ impl Default for BrowserConfig {
             plan_cache_capacity: 1024,
             plan_similarity: 0.9,
             screenshot_cache_capacity: 256,
+            screenshot_cache_bytes: 32 * 1024 * 1024,
+            page_cache_bytes: 32 * 1024 * 1024,
         }
     }
 }
@@ -66,6 +75,7 @@ struct Inner {
     javascript: bool,
     js: JsConfig,
     screenshots: crate::screenshot_cache::ScreenshotCache,
+    pages: crate::page_cache::PageCache,
 }
 
 /// A headless browser. Cheap to clone; clones share connections, the
@@ -92,9 +102,9 @@ pub struct Page {
     final_url: Url,
     status: u16,
     bytes: usize,
-    document: Document,
-    signature: Signature,
-    js: Option<JsReport>,
+    content: PageContent,
+    cached: bool,
+    from_http_cache: bool,
     fetch_time: Duration,
     parse_time: Duration,
     js_time: Duration,
@@ -115,15 +125,20 @@ impl Page {
     }
     /// The parsed (and, if JavaScript ran, mutated) document.
     pub fn document(&self) -> &Document {
-        &self.document
+        &self.content.document
     }
     /// The page signature, computed after JavaScript ran.
     pub fn signature(&self) -> &Signature {
-        &self.signature
+        &self.content.signature
     }
     /// What the page's JavaScript did, if any ran.
     pub fn js(&self) -> Option<&JsReport> {
-        self.js.as_ref()
+        self.content.js.as_ref()
+    }
+    /// True when parsing and JavaScript were skipped because an identical
+    /// download was processed before.
+    pub fn cached(&self) -> bool {
+        self.cached
     }
 }
 
@@ -160,9 +175,21 @@ impl Browser {
                 js,
                 screenshots: crate::screenshot_cache::ScreenshotCache::new(
                     config.screenshot_cache_capacity,
+                    config.screenshot_cache_bytes,
                 ),
+                pages: crate::page_cache::PageCache::new(config.page_cache_bytes),
             }),
         })
+    }
+
+    /// Number of processed pages currently in the page cache.
+    pub fn page_cache_len(&self) -> usize {
+        self.inner.pages.len()
+    }
+
+    /// Number of responses currently in the HTTP cache.
+    pub fn http_cache_len(&self) -> usize {
+        self.inner.fetcher.cached_responses()
     }
 
     /// Number of screenshots currently in the result cache.
@@ -197,6 +224,26 @@ impl Browser {
         let _permit = self.inner.limiter.acquire().await.ok();
         let response = self.inner.fetcher.get(&parsed).await?;
 
+        let cache_key = self
+            .inner
+            .pages
+            .enabled()
+            .then(|| crate::page_cache::key(response.url.as_str(), &response.body, javascript));
+        if let Some(content) = cache_key.as_ref().and_then(|k| self.inner.pages.get(k)) {
+            return Ok(Page {
+                url: url.to_owned(),
+                final_url: response.url,
+                status: response.status,
+                bytes: response.bytes,
+                content,
+                cached: true,
+                from_http_cache: response.from_cache,
+                fetch_time: response.elapsed,
+                parse_time: Duration::ZERO,
+                js_time: Duration::ZERO,
+            });
+        }
+
         let parse_started = Instant::now();
         let mut document = Document::parse(&response.body, Some(&response.url));
         let mut parse_time = parse_started.elapsed();
@@ -224,14 +271,32 @@ impl Browser {
         let sign_started = Instant::now();
         let signature = Signature::of(&document);
         parse_time += sign_started.elapsed();
+
+        // Only deterministic results are reusable: scripts that hit the
+        // network or the time budget may produce a different DOM next time.
+        let deterministic = js_report
+            .as_ref()
+            .is_none_or(|r| r.network_loads == 0 && !r.timed_out);
+        let content = PageContent {
+            document,
+            signature,
+            js: js_report,
+        };
+        if let Some(key) = cache_key
+            && deterministic
+        {
+            self.inner
+                .pages
+                .insert(key, content.clone(), response.bytes);
+        }
         Ok(Page {
             url: url.to_owned(),
             final_url: response.url,
             status: response.status,
             bytes: response.bytes,
-            document,
-            signature,
-            js: js_report,
+            content,
+            cached: false,
+            from_http_cache: response.from_cache,
             fetch_time: response.elapsed,
             parse_time,
             js_time,
@@ -298,9 +363,17 @@ impl Browser {
         // Cache lookup: the key combines the post-JS content hash (the
         // visible-text signature) and the options. A match means the user
         // would see the same pixels, so we can skip the render.
+        // The key hashes the exact post-JavaScript HTML and final URL, so any
+        // change to markup, inline styles or stylesheet links is a miss.
+        // (Visible text alone is not enough: CSS changes alter pixels.)
+        let html = page.content.document.to_html();
         let cache_key = if self.inner.screenshots.enabled() {
+            let mut digest = blake3::Hasher::new();
+            digest.update(page.final_url.as_str().as_bytes());
+            digest.update(&[0]);
+            digest.update(html.as_bytes());
             Some(crate::screenshot_cache::key_for(
-                &page.signature.content,
+                &digest.finalize().to_hex(),
                 options,
             ))
         } else {
@@ -314,7 +387,7 @@ impl Browser {
                 result.url = page.url.clone();
                 result.final_url = page.final_url.to_string();
                 result.status = page.status;
-                result.title = page.document.title();
+                result.title = page.content.document.title();
                 result.timings.fetch_ms = ms(page.fetch_time);
                 result.timings.parse_ms = ms(page.parse_time);
                 result.timings.js_ms = ms(page.js_time);
@@ -328,7 +401,6 @@ impl Browser {
             }
         }
 
-        let html = page.document.to_html();
         let base = page.final_url.clone();
         let render = options.render.clone();
         let fetcher = BatchFetcher {
@@ -347,7 +419,7 @@ impl Browser {
             url: page.url.clone(),
             final_url: page.final_url.to_string(),
             status: page.status,
-            title: page.document.title(),
+            title: page.content.document.title(),
             width: shot.width,
             height: shot.height,
             resources_loaded: shot.resources_loaded,
@@ -378,7 +450,7 @@ impl Browser {
 
     fn build_report(&self, page: &Page, extract: &Extract) -> Result<PageReport, Error> {
         let started = Instant::now();
-        let doc = &page.document;
+        let doc = &page.content.document;
         let mut matches = BTreeMap::new();
         for selector in &extract.selectors {
             matches.insert(selector.clone(), doc.select(selector)?);
@@ -386,7 +458,7 @@ impl Browser {
         let plan = self
             .inner
             .plans
-            .find(&page.signature, self.inner.plan_similarity)
+            .find(&page.content.signature, self.inner.plan_similarity)
             .map(|hit| PlanMatch {
                 structure: hit.structure,
                 similarity: hit.similarity,
@@ -399,14 +471,16 @@ impl Browser {
             final_url: page.final_url.to_string(),
             status: page.status,
             title: doc.title(),
-            signature: page.signature.clone(),
+            signature: page.content.signature.clone(),
             element_count: doc.element_count(),
             bytes: page.bytes,
             matches,
             links: extract.links.then(|| doc.links()),
             text: extract.text.then(|| doc.text()),
             plan,
-            js: page.js.clone(),
+            js: page.content.js.clone(),
+            cached: page.cached,
+            http_cached: page.from_http_cache,
             timings: Timings {
                 fetch_ms: ms(page.fetch_time),
                 parse_ms: ms(page.parse_time),
@@ -686,9 +760,11 @@ mod tests {
     #[tokio::test]
     async fn screenshot_cache_can_be_disabled() {
         let server = FixtureServer::start().await;
-        let mut config = BrowserConfig::default();
-        config.screenshot_cache_capacity = 0;
-        let browser = Browser::new(config).unwrap();
+        let browser = Browser::new(BrowserConfig {
+            screenshot_cache_bytes: 0,
+            ..Default::default()
+        })
+        .unwrap();
         let options = ScreenshotOptions {
             render: feathr_render::RenderOptions {
                 width: 320,
@@ -709,6 +785,68 @@ mod tests {
         assert!(!first.cached);
         assert!(!second.cached);
         assert_eq!(browser.screenshot_cache_len(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unchanged_pages_skip_parsing_and_javascript() {
+        let server = FixtureServer::start().await;
+        let b = browser();
+        let extract = Extract {
+            selectors: vec!["li.item".into()],
+            ..Default::default()
+        };
+        let first = b
+            .report(server.url("/inline-js").as_str(), &extract)
+            .await
+            .unwrap();
+        let second = b
+            .report(server.url("/inline-js").as_str(), &extract)
+            .await
+            .unwrap();
+        assert!(!first.cached);
+        assert!(second.cached);
+        assert_eq!(second.timings.js_ms, 0.0);
+        assert_eq!(
+            second.matches["li.item"].len(),
+            2,
+            "cached DOM includes script output"
+        );
+        assert_eq!(first.signature, second.signature);
+        assert_eq!(b.page_cache_len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pages_whose_scripts_use_the_network_are_not_cached() {
+        let server = FixtureServer::start().await;
+        let b = browser();
+        b.report(server.url("/spa").as_str(), &Extract::default())
+            .await
+            .unwrap();
+        let again = b
+            .report(server.url("/spa").as_str(), &Extract::default())
+            .await
+            .unwrap();
+        assert!(!again.cached);
+        assert!(again.js.unwrap().network_loads > 0);
+    }
+
+    #[tokio::test]
+    async fn page_cache_can_be_disabled() {
+        let server = FixtureServer::start().await;
+        let b = Browser::new(BrowserConfig {
+            page_cache_bytes: 0,
+            ..Default::default()
+        })
+        .unwrap();
+        b.report(server.url("/article").as_str(), &Extract::default())
+            .await
+            .unwrap();
+        let again = b
+            .report(server.url("/article").as_str(), &Extract::default())
+            .await
+            .unwrap();
+        assert!(!again.cached);
+        assert_eq!(b.page_cache_len(), 0);
     }
 
     #[tokio::test]

@@ -81,6 +81,13 @@ pub struct PageReport {
     /// What the page's JavaScript did, when it ran.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub js: Option<JsReport>,
+    /// True when parsing and JavaScript were skipped because the same HTML
+    /// was processed before (the page cache).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cached: bool,
+    /// True when the document itself came from the HTTP cache.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub http_cached: bool,
     /// Timing breakdown.
     pub timings: Timings,
 }
