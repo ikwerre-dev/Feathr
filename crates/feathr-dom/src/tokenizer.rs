@@ -139,8 +139,10 @@ pub(crate) fn tokenize<S: TokenSink>(sink: &S, input: &str, start: Start) {
             Start::ScriptData => State::ScriptData,
             Start::Plaintext => State::Plaintext,
         },
-        text: String::new(),
-        span: (0, 0),
+        whole: u32::try_from(input.len())
+            .is_ok()
+            .then(|| StrTendril::from_slice(&input)),
+        text: Pending::default(),
         tag_kind: TagKind::StartTag,
         tag_name: String::new(),
         self_closing: false,
@@ -148,7 +150,7 @@ pub(crate) fn tokenize<S: TokenSink>(sink: &S, input: &str, start: Start) {
         had_duplicate_attributes: false,
         in_attr: false,
         attr_name: String::new(),
-        attr_value: String::new(),
+        attr_value: Pending::default(),
         last_start_tag: None,
         comment: String::new(),
         doctype_name: None,
@@ -156,6 +158,7 @@ pub(crate) fn tokenize<S: TokenSink>(sink: &S, input: &str, start: Start) {
         system_id: None,
         force_quirks: false,
         temp: String::new(),
+        names: NameCache::default(),
     };
     tokenizer.run();
     sink.end();
@@ -166,10 +169,9 @@ struct Tokenizer<'a, S: TokenSink> {
     input: &'a str,
     pos: usize,
     state: State,
-    /// Pending character data that is not one contiguous slice of input.
-    text: String,
-    /// Pending character data that is a slice of input (`text` is empty).
-    span: (usize, usize),
+    /// The input as one tendril that token data can share.
+    whole: Option<StrTendril>,
+    text: Pending,
     tag_kind: TagKind,
     tag_name: String,
     self_closing: bool,
@@ -177,7 +179,7 @@ struct Tokenizer<'a, S: TokenSink> {
     had_duplicate_attributes: bool,
     in_attr: bool,
     attr_name: String,
-    attr_value: String,
+    attr_value: Pending,
     last_start_tag: Option<LocalName>,
     comment: String,
     doctype_name: Option<String>,
@@ -186,6 +188,105 @@ struct Tokenizer<'a, S: TokenSink> {
     force_quirks: bool,
     /// The temporary buffer of the script double-escape states.
     temp: String,
+    names: NameCache,
+}
+
+/// Recently seen tag and attribute names. Interning a name hashes it and
+/// probes the atom table; most names on a page repeat, and a hit here costs
+/// a short comparison.
+struct NameCache([Option<LocalName>; 64]);
+
+impl Default for NameCache {
+    fn default() -> Self {
+        Self(std::array::from_fn(|_| None))
+    }
+}
+
+impl NameCache {
+    fn get(&mut self, name: &str) -> LocalName {
+        let bytes = name.as_bytes();
+        let (Some(&first), Some(&last)) = (bytes.first(), bytes.last()) else {
+            return LocalName::from(name);
+        };
+        let slot = (bytes.len() * 7 + usize::from(first) * 3 + usize::from(last)) % self.0.len();
+        if let Some(atom) = &self.0[slot]
+            && &**atom == name
+        {
+            return atom.clone();
+        }
+        let atom = LocalName::from(name);
+        self.0[slot] = Some(atom.clone());
+        atom
+    }
+}
+
+/// Character data being collected for a token: a slice of the input while
+/// it is contiguous, an owned string once it is not.
+#[derive(Default)]
+struct Pending {
+    owned: String,
+    /// Used while `owned` is empty; `start == end` means nothing pending.
+    span: (usize, usize),
+}
+
+impl Pending {
+    fn is_empty(&self) -> bool {
+        self.owned.is_empty() && self.span.0 == self.span.1
+    }
+
+    fn clear(&mut self) {
+        self.owned.clear();
+        self.span = (0, 0);
+    }
+
+    fn push_span(&mut self, input: &str, start: usize, end: usize) {
+        if start == end {
+            return;
+        }
+        if self.owned.is_empty() {
+            if self.span.0 == self.span.1 {
+                self.span = (start, end);
+                return;
+            }
+            if self.span.1 == start {
+                self.span.1 = end;
+                return;
+            }
+            self.materialize(input);
+        }
+        self.owned.push_str(&input[start..end]);
+    }
+
+    fn materialize(&mut self, input: &str) {
+        if self.span.0 != self.span.1 {
+            self.owned.push_str(&input[self.span.0..self.span.1]);
+            self.span = (0, 0);
+        }
+    }
+
+    fn push_char(&mut self, input: &str, c: char) {
+        self.materialize(input);
+        self.owned.push(c);
+    }
+
+    /// Takes the pending data as a tendril. A slice of the input shares
+    /// `whole`'s buffer instead of being copied.
+    fn take(&mut self, input: &str, whole: Option<&StrTendril>) -> StrTendril {
+        let tendril = if !self.owned.is_empty() {
+            StrTendril::from_slice(&self.owned)
+        } else {
+            let (start, end) = self.span;
+            whole
+                .and_then(|w| {
+                    let offset = u32::try_from(start).ok()?;
+                    let len = u32::try_from(end - start).ok()?;
+                    w.try_subtendril(offset, len).ok()
+                })
+                .unwrap_or_else(|| StrTendril::from_slice(&input[start..end]))
+        };
+        self.clear();
+        tendril
+    }
 }
 
 /// Appends `s` to `buf`, lowercasing ASCII letters.
@@ -214,48 +315,18 @@ impl<S: TokenSink> Tokenizer<'_, S> {
     // ---- character data -------------------------------------------------
 
     fn push_text(&mut self, start: usize, end: usize) {
-        if start == end {
-            return;
-        }
-        if self.text.is_empty() {
-            if self.span.0 == self.span.1 {
-                self.span = (start, end);
-                return;
-            }
-            if self.span.1 == start {
-                self.span.1 = end;
-                return;
-            }
-            self.materialize();
-        }
-        self.text.push_str(&self.input[start..end]);
+        self.text.push_span(self.input, start, end);
     }
 
     fn push_text_char(&mut self, c: char) {
-        self.materialize();
-        self.text.push(c);
-    }
-
-    fn materialize(&mut self) {
-        if self.span.0 != self.span.1 {
-            let (start, end) = self.span;
-            self.text.push_str(&self.input[start..end]);
-            self.span = (0, 0);
-        }
+        self.text.push_char(self.input, c);
     }
 
     fn flush_text(&mut self) {
-        let chars = if !self.text.is_empty() {
-            let t = StrTendril::from_slice(&self.text);
-            self.text.clear();
-            t
-        } else if self.span.0 != self.span.1 {
-            let t = StrTendril::from_slice(&self.input[self.span.0..self.span.1]);
-            self.span = (0, 0);
-            t
-        } else {
+        if self.text.is_empty() {
             return;
-        };
+        }
+        let chars = self.text.take(self.input, self.whole.as_ref());
         self.send(Token::CharacterTokens(chars));
     }
 
@@ -297,20 +368,20 @@ impl<S: TokenSink> Tokenizer<'_, S> {
             return;
         }
         self.in_attr = false;
-        let name = self.attr_name.as_str();
-        if self.attrs.iter().any(|a| &*a.name.local == name) {
+        let name = self.names.get(&self.attr_name);
+        if self.attrs.iter().any(|a| a.name.local == name) {
             self.had_duplicate_attributes = true;
             return;
         }
         self.attrs.push(Attribute {
-            name: QualName::new(None, ns!(), LocalName::from(name)),
-            value: StrTendril::from_slice(&self.attr_value),
+            name: QualName::new(None, ns!(), name),
+            value: self.attr_value.take(self.input, self.whole.as_ref()),
         });
     }
 
     fn emit_tag(&mut self) {
         self.finish_attr();
-        let name = LocalName::from(self.tag_name.as_str());
+        let name = self.names.get(&self.tag_name);
         if self.tag_kind == TagKind::StartTag {
             self.last_start_tag = Some(name.clone());
         }
@@ -478,7 +549,7 @@ impl<S: TokenSink> Tokenizer<'_, S> {
             Some((len, first, second)) => {
                 self.push_text_char(first);
                 if let Some(c) = second {
-                    self.text.push(c);
+                    self.push_text_char(c);
                 }
                 self.pos += len;
             }
@@ -492,14 +563,15 @@ impl<S: TokenSink> Tokenizer<'_, S> {
     fn attr_char_ref(&mut self) {
         match self.char_ref(true) {
             Some((len, first, second)) => {
-                self.attr_value.push(first);
+                self.attr_value.push_char(self.input, first);
                 if let Some(c) = second {
-                    self.attr_value.push(c);
+                    self.attr_value.push_char(self.input, c);
                 }
                 self.pos += len;
             }
             None => {
-                self.attr_value.push('&');
+                self.attr_value
+                    .push_span(self.input, self.pos, self.pos + 1);
                 self.pos += 1;
             }
         }
@@ -744,7 +816,7 @@ impl<S: TokenSink> Tokenizer<'_, S> {
                 let n = memchr::memchr3(quote, b'&', 0, rest).unwrap_or(rest.len());
                 if n > 0 {
                     self.attr_value
-                        .push_str(&self.input[self.pos..self.pos + n]);
+                        .push_span(self.input, self.pos, self.pos + n);
                     self.pos += n;
                     return;
                 }
@@ -752,7 +824,7 @@ impl<S: TokenSink> Tokenizer<'_, S> {
                     b'&' => self.attr_char_ref(),
                     0 => {
                         self.pos += 1;
-                        self.attr_value.push(REPLACEMENT);
+                        self.attr_value.push_char(self.input, REPLACEMENT);
                     }
                     _ => {
                         self.pos += 1;
@@ -763,7 +835,7 @@ impl<S: TokenSink> Tokenizer<'_, S> {
             State::AttrValueUnquoted => {
                 let end = self.run_until(|b| is_space(b) || matches!(b, b'&' | b'>' | 0));
                 if end > self.pos {
-                    self.attr_value.push_str(&self.input[self.pos..end]);
+                    self.attr_value.push_span(self.input, self.pos, end);
                     self.pos = end;
                     return;
                 }
@@ -775,7 +847,7 @@ impl<S: TokenSink> Tokenizer<'_, S> {
                     }
                     0 => {
                         self.pos += 1;
-                        self.attr_value.push(REPLACEMENT);
+                        self.attr_value.push_char(self.input, REPLACEMENT);
                     }
                     _ => {
                         self.pos += 1;
