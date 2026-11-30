@@ -69,10 +69,21 @@ for multi-process browsers add up every process and are upper bounds.
 
 - **Fast cold start.** About 6 ms from launch to an answer. The binary links
   only the system C library, so there is nothing else to load.
-- **JavaScript.** QuickJS with a browser-like DOM: events, timers, `fetch`,
-  XHR, `classList`, `dataset`, `style`, forms, `URL`, storage. Timers run on
-  a virtual clock, so a page waiting 5 seconds settles in milliseconds.
-  Memory, time and network limits apply to every page.
+- **JavaScript.** QuickJS with a browser-like DOM: classic scripts and ES
+  modules (`<script type="module">`, `import`, `import()`), events, timers,
+  `fetch`, XHR, `classList`, `dataset`, `style`, forms, `URL`, storage.
+  Timers run on a virtual clock, so a page waiting 5 seconds settles in
+  milliseconds. Memory, time and network limits apply to every page.
+- **Wait for what you need.** `wait_for` keeps a page running until a
+  selector appears and stops the moment it does; `wait_until: load` skips
+  timers entirely; `wait_ms` lets slow pages run longer (in virtual time).
+- **Automation.** Drive a live page step by step: `click`, `type`, `fill`,
+  `select`, `check`, `press`, `submit`, `wait`, `eval`, `extract`,
+  `snapshot`, `screenshot`, `back`. Links and forms (GET and POST) navigate,
+  with cookies kept for the session. Find elements by CSS or by visible text
+  (`text=Sign in`).
+- **Agents.** `feathr mcp` serves the same steps as MCP tools, so Claude,
+  Cursor and other agents can browse with Feathr.
 - **Screenshots.** Native layout and painting (Stylo CSS, Taffy layout,
   Vello CPU rasterizer): viewport or full page, any scale, with no browser
   process and no GPU. Pages are painted and encoded in strips, so memory
@@ -109,7 +120,52 @@ cargo build --release
 feathr open <url> [-s <css>]... [--links] [--text] [--no-js]     # one page → JSON
 feathr batch urls.txt -j 64 -s h1                                 # many pages → JSON lines
 feathr screenshot <url> -o page.png [--full-page] [--scale 2]     # render to PNG
+feathr run <url> '[{"action":"click","selector":"text=Next"}]'    # drive a page
 feathr serve --addr 127.0.0.1:7070                                # HTTP API
+feathr mcp                                                        # tools for AI agents
+```
+
+`open`, `batch` and `screenshot` take `--wait-for <css>`,
+`--wait-until load|idle` and `--wait-ms <ms>`.
+
+### Automation
+
+Steps are JSON objects tagged by `action`. Elements are found by CSS or by
+visible text, a label or a placeholder (`text=…`). A step that fails stops the
+run and says why (`element_not_found`, `wait_timeout`, …).
+
+```bash
+feathr run https://quotes.toscrape.com/login '[
+  {"action": "fill",  "selector": "#username", "text": "ada"},
+  {"action": "fill",  "selector": "#password", "text": "secret"},
+  {"action": "click", "selector": "text=Login"},
+  {"action": "wait",  "wait_for": ".quote"},
+  {"action": "extract", "selectors": [".quote .text"]},
+  {"action": "screenshot", "path": "quotes.png", "full_page": true}
+]'
+```
+
+| Action | Fields | Does |
+|---|---|---|
+| `goto` | `url`, `wait_for?`, `wait_until?`, `wait_ms?` | Load a page |
+| `click` / `hover` | `selector` | Click (follows links, submits forms, toggles checkboxes) or hover |
+| `type` / `fill` | `selector`, `text` | Type after the value / replace it; `\n` presses Enter |
+| `select` | `selector`, `value` | Choose an option by value or text |
+| `check` / `uncheck` | `selector` | Set a checkbox or radio |
+| `press` | `key`, `selector?` | `Enter`, `Escape`, `ArrowDown`, … |
+| `submit` | `selector` | Submit the form an element is in |
+| `scroll` | | Fire `scroll` events |
+| `wait` | `wait_for?`, `wait_ms?` | Keep the page running |
+| `eval` | `script` | Run JavaScript, return its value as JSON |
+| `extract` | `selectors?`, `links?`, `text?` | Read data |
+| `snapshot` | | List links, buttons and fields with selectors |
+| `screenshot` | `width?`, `height?`, `full_page?`, `scale?`, `path?` | Render a PNG |
+| `back` | | Previous page |
+
+To let an agent browse, register the MCP server, for example with Claude Code:
+
+```bash
+claude mcp add feathr -- /path/to/feathr mcp
 ```
 
 ### HTTP API
@@ -127,6 +183,13 @@ curl -s localhost:7070/v1/open -H 'content-type: application/json' \
 | POST | `/v1/plans` | `{signature, plan}`: remember a page type |
 | GET | `/v1/plans/{structure}` | Read a stored plan |
 | POST | `/v1/screenshot` | `{url, width?, height?, full_page?, scale?, js?}` → `image/png` |
+| POST | `/v1/run` | `{url, steps[], wait_for?, …}` → one result per step; screenshots as `png_base64` |
+| POST | `/v1/sessions` | `{url?, wait_for?, …}` → `{id}`: a live page (max 16, ended after 10 idle minutes) |
+| POST | `/v1/sessions/{id}/steps` | One step → its result |
+| DELETE | `/v1/sessions/{id}` | End a session |
+
+`/v1/open`, `/v1/batch` and `/v1/screenshot` also take `wait_for`,
+`wait_until` (`load` or `idle`) and `wait_ms`.
 
 Errors are JSON with a stable `code` (`invalid_url`, `invalid_selector`,
 `timeout`, `too_large`, `not_a_document`, …).
@@ -134,7 +197,7 @@ Errors are JSON with a stable `code` (`invalid_url`, `invalid_selector`,
 ### Rust
 
 ```rust
-use feathr::{Browser, BrowserConfig, Extract, RenderOptions, ScreenshotOptions};
+use feathr::{Browser, BrowserConfig, Extract, RenderOptions, ScreenshotOptions, Step, Wait};
 
 let browser = Browser::new(BrowserConfig::default())?;
 let page = browser.open("https://example.com").await?;
@@ -145,10 +208,16 @@ let reports = browser.report_many(urls, extract).await;
 
 let options = ScreenshotOptions {
     render: RenderOptions { full_page: true, ..Default::default() },
-    js: None,
+    ..Default::default()
 };
 let shot = browser.screenshot("https://example.com", &options).await?;
 std::fs::write("page.png", &shot.png)?;
+
+// Drive a live page.
+let session = browser.session()?;
+session.step(Step::Goto { url: "https://example.com".into(), wait: Wait::default() }).await;
+let clicked = session.step(Step::Click { selector: "text=More information".into() }).await;
+println!("{} {}", clicked.ok, clicked.url);
 ```
 
 ### Demo UI
@@ -165,8 +234,8 @@ make frontend   # terminal 2: http://localhost:5173
 | **0.1** ✅ | Fetch, parse, query, signatures, plan cache, concurrency, API, CLI |
 | **0.2** ✅ | JavaScript (QuickJS), DOM bindings, virtual-time event loop |
 | **0.3** ✅ | Native rendering and full-page screenshots |
-| 0.4 | Interaction: click, type, forms, cookies, navigation |
-| 0.5 | ES modules, more Web APIs, images in more formats |
+| **0.4** ✅ | Interaction: click, type, forms, cookies, navigation, sessions, MCP |
+| 0.5 | Import maps, more Web APIs, images in more formats |
 | 0.6 | CDP compatibility so Puppeteer/Playwright scripts can connect |
 | 0.7 | Official TypeScript and Python SDKs |
 

@@ -7,6 +7,28 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- ES module scripts: `<script type="module">` (inline and external), static
+  `import` and dynamic `import()`, loaded through the page's loader and
+  counted against its load limit. `nomodule` scripts are now skipped, and
+  `defer` scripts run after parsing. Bare specifiers (import maps) are not
+  supported yet.
+- Wait options for `open`, `batch`, `screenshot` and the API: `wait_for`
+  (run until a selector appears, stopping as soon as it does),
+  `wait_until: load` (skip timers) and `wait_ms` (a longer virtual horizon).
+  Reports say whether the selector appeared (`js.wait_for_found`).
+- Automation: `Browser::session` and `Browser::run` drive a live page with
+  steps (`goto`, `click`, `hover`, `type`, `fill`, `select`, `check`,
+  `uncheck`, `press`, `submit`, `scroll`, `wait`, `eval`, `extract`,
+  `snapshot`, `screenshot`, `back`). Links, GET and POST forms and
+  `location` changes navigate; cookies persist per session. Elements are
+  found by CSS or by `text=` (visible text, label, placeholder).
+- `feathr run` (steps as JSON), `POST /v1/run`, `/v1/sessions` endpoints and
+  `feathr mcp`, an MCP server exposing the steps as tools for AI agents.
+- `feathr-net`: `Fetcher::navigate` (form posts, `Referer`/`Origin`,
+  cookies across redirects) and a bounded `CookieJar`.
+- Inline event handler attributes (`onclick="…"`), `KeyboardEvent.keyCode`,
+  `InputEvent.data`, `SVGElement`, `AbortController`, `FormData`,
+  `TextEncoder`/`TextDecoder` (the last four load on first use).
 - HTTP cache in the fetcher: `max-age` freshness and `ETag` / `Last-Modified`
   revalidation, `no-store` respected, 32 MB budget (`FetchConfig::cache_bytes`).
 - Page cache keyed by a hash of the downloaded HTML: unchanged pages skip

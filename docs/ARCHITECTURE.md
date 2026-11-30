@@ -31,7 +31,7 @@ feathr-cli ──► feathr-server ──► feathr ──┬──► feathr-do
 | `feathr-signature` | Structural hash, content hash and simhash per page; bounded `PlanCache`. |
 | `feathr`           | `Browser`: shared fetcher, concurrency semaphore, plan cache; `open`, `report`, `report_many`. |
 | `feathr-server`    | JSON API over HTTP (axum). |
-| `feathr-cli`       | The `feathr` binary: `open`, `batch`, `serve`. |
+| `feathr-cli`       | The `feathr` binary: `open`, `batch`, `screenshot`, `run`, `serve`, `mcp`. |
 | `feathr-testkit`   | Local fixture server for tests (not published). |
 
 ## Life of a page
@@ -69,6 +69,40 @@ immediately and the clock jumps forward, so pages that wait settle without
 waiting. Microtasks are drained after every task. Limits: heap, stack,
 wall-clock budget (an interrupt handler stops runaway loops), timer count,
 virtual horizon and number of loads.
+
+Module scripts and `defer` scripts run after the parser-inserted ones, in
+document order. Module names are absolute URLs, so `import "./x.js"` resolves
+like in a browser; sources come through the same loader as classic scripts.
+
+How long a page runs is the caller's choice (`Wait`): `idle` (the default)
+runs timers until none are due within the horizon, `load` stops after the
+`load` event, and `wait_for` stops as soon as a selector matches, which is
+often well before the page is idle.
+
+Code most pages never run lives outside the prelude, in `automation.js`
+(clicks, typing, form submission) and `webapis.js` (`FormData`,
+`AbortController`, …). Each is compiled to bytecode once per process and
+loaded into a page only when the page first needs it, because loading
+bytecode costs time in proportion to its size.
+
+## Sessions
+
+`feathr_js::JsPage` keeps a page's interpreter alive between calls. A
+`Session` owns one on a dedicated thread (QuickJS is single-threaded) and
+runs steps sent over a channel: `click` dispatches the pointer events and
+then does what a browser would (follow a link, submit a form, toggle a
+checkbox); `type` sends key events and sets values through the prototype
+setter, so frameworks that track values (React) see the change. After every
+action the page settles on the virtual clock.
+
+The page never navigates itself: link clicks, form submissions and
+`location` changes are recorded, and the session loads the next document
+through `Fetcher::navigate`, which posts forms, sends `Referer`/`Origin` and
+keeps cookies in the session's `CookieJar`. Navigations bypass the shared
+HTTP cache because their responses may be personal.
+
+`feathr run`, `POST /v1/run`, the `/v1/sessions` endpoints and the MCP server
+(`feathr mcp`) are thin layers over `Session`.
 
 ## Rendering
 
@@ -132,7 +166,7 @@ with that plan attached, so the agent can skip discovery.
 | **0.1** ✅ | Fetch, parse, query, signatures, plan cache, concurrency, API, CLI |
 | **0.2** ✅ | JavaScript: QuickJS runtime, DOM bindings, virtual-time event loop, `fetch` |
 | **0.3** ✅ | Rendering: style → layout → paint (Stylo, Taffy, Vello) and full-page screenshots |
-| 0.4 | Interaction: click, type, forms, navigation history, cookies |
-| 0.5 | ES modules, more Web APIs, broader image format support |
+| **0.4** ✅ | Interaction: click, type, forms, navigation history, cookies, sessions, MCP |
+| 0.5 | Import maps, more Web APIs, broader image format support |
 | 0.6 | CDP compatibility layer so existing Puppeteer/Playwright scripts can connect |
 | 0.7 | Official SDKs (TypeScript, Python) over the native API |
