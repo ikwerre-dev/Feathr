@@ -16,19 +16,16 @@ __feathr_withInternals((I) => {
   }
   function setChecked(el, on) {
     el.checked = on;
-    el.toggleAttribute("checked", on);
   }
   // Sets a control's value through the prototype setter, the way browsers
   // do, so frameworks that track `value` on the instance (React) see a
-  // change. The attribute is updated too so screenshots show the text.
+  // change.
   function setValue(el, v) {
     let proto = Object.getPrototypeOf(el);
     let d;
     while (proto && !(d = Object.getOwnPropertyDescriptor(proto, "value"))) proto = Object.getPrototypeOf(proto);
     if (d?.set) d.set.call(el, v);
     else el.value = v;
-    if (el.localName === "textarea") el.textContent = v;
-    else if (el.localName === "input") el.setAttribute("value", v);
   }
   function followLink(a) {
     const raw = (a.getAttribute("href") ?? "").trim();

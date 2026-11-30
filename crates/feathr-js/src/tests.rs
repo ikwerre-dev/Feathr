@@ -417,6 +417,36 @@ fn typing_fires_input_events_frameworks_can_see() {
 }
 
 #[test]
+fn the_dom_shows_values_scripts_set() {
+    let mut page = live(
+        r##"<input id=a value=old><textarea id=t>x</textarea><input id=c type=checkbox checked>
+        <script>document.getElementById("a").value = "loaded";</script>"##,
+    );
+    let attr = |page: &JsPage, css: &str, name: &str| {
+        page.document()
+            .select_first(css)
+            .unwrap()
+            .unwrap()
+            .attrs
+            .get(name)
+            .cloned()
+    };
+    assert_eq!(attr(&page, "#a", "value").as_deref(), Some("loaded"));
+    page.eval(
+        "document.getElementById('a').value = ''; document.getElementById('t').value = 'note';
+         document.getElementById('c').checked = false;",
+    )
+    .unwrap();
+    assert_eq!(
+        attr(&page, "#a", "value"),
+        None,
+        "empty shows the placeholder"
+    );
+    assert_eq!(text_of(&page, "#t"), "note");
+    assert_eq!(attr(&page, "#c", "checked"), None);
+}
+
+#[test]
 fn forms_submit_as_get_or_post() {
     let mut page = live(
         r##"<form action="/search"><input name=q><select name=sort><option>new</option><option value=low>Cheapest</option></select>

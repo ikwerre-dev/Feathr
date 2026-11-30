@@ -817,12 +817,17 @@
   // Form controls keep their current value as a property, like browsers;
   // the attribute is only the default.
   const values = new WeakMap();
+  // Controls whose value or checked state changed since the DOM last
+  // showed it; `__feathr_syncForms` copies them into attributes.
+  let dirtyControls = null;
+  const touch = (el) => (dirtyControls ??= new Set()).add(el);
   class HTMLInputElement extends HTMLElement {
     get value() {
       return values.has(this) ? values.get(this) : (this.getAttribute("value") ?? "");
     }
     set value(v) {
       values.set(this, String(v));
+      touch(this);
     }
     get defaultValue() {
       return this.getAttribute("value") ?? "";
@@ -834,6 +839,7 @@
     set checked(v) {
       cached(this, "x", () => 0);
       attrCache.get(this).checked = !!v;
+      touch(this);
     }
     get form() {
       return this.closest("form");
@@ -849,6 +855,7 @@
     }
     set value(v) {
       values.set(this, String(v));
+      touch(this);
     }
     get form() {
       return this.closest("form");
@@ -1792,6 +1799,21 @@
     return nav ? [nav.url, nav.body === null ? "GET" : "POST", nav.body ?? ""] : null;
   };
   globalThis.__feathr_vnow = () => vnow;
+  // Screenshots, snapshots and extracts read the DOM, where a form control
+  // shows its attribute, not the value a script or the user set. Called by
+  // Rust after the page loads and after every action.
+  globalThis.__feathr_syncForms = () => {
+    if (!dirtyControls) return;
+    for (const el of dirtyControls) {
+      if (el.localName === "textarea") {
+        if (el.textContent !== el.value) el.textContent = el.value;
+      } else if (/^(checkbox|radio)$/i.test(el.getAttribute("type") ?? "")) {
+        if (el.hasAttribute("checked") !== el.checked) el.toggleAttribute("checked", el.checked);
+      } else if (el.value === "") el.removeAttribute("value"); // shows the placeholder
+      else if (el.getAttribute("value") !== el.value) el.setAttribute("value", el.value);
+    }
+    dirtyControls = null;
+  };
 
   // Hooks called from Rust.
   globalThis.__feathr_currentScript = (h) => {

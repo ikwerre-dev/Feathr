@@ -480,6 +480,7 @@ impl JsPage {
             }
             let found = self.settle(&ctx, wait);
             self.state.borrow_mut().report.wait_for_found = found;
+            call_hook(&ctx, &self.state, "__feathr_syncForms", ());
         });
         self.note_timeout();
     }
@@ -607,6 +608,7 @@ impl JsPage {
             drain(&ctx, &self.state);
             run_pending(&ctx, &self.state, self.deadline.get());
             self.settle(&ctx, &Wait::default());
+            call_hook(&ctx, &self.state, "__feathr_syncForms", ());
             result
         });
         self.note_timeout();
@@ -617,7 +619,11 @@ impl JsPage {
     /// `wait_ms` of virtual time). Returns whether `wait_for` matched.
     pub fn wait(&mut self, wait: &Wait) -> Option<bool> {
         self.renew_budget();
-        let found = self.context.with(|ctx| self.settle(&ctx, wait));
+        let found = self.context.with(|ctx| {
+            let found = self.settle(&ctx, wait);
+            call_hook(&ctx, &self.state, "__feathr_syncForms", ());
+            found
+        });
         self.note_timeout();
         found
     }
@@ -641,6 +647,7 @@ impl JsPage {
                 .map_err(|e| ActError::Script(e.to_string()));
             drain(&ctx, &self.state);
             run_pending(&ctx, &self.state, self.deadline.get());
+            call_hook(&ctx, &self.state, "__feathr_syncForms", ());
             let mut value = value?;
             if let Some(promise) = value.as_promise().cloned() {
                 if promise.state() == rquickjs::promise::PromiseState::Pending {
