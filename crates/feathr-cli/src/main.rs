@@ -112,6 +112,9 @@ struct NetArgs {
     /// User-Agent header.
     #[arg(long)]
     user_agent: Option<String>,
+    /// Disable the HTTP, page and screenshot caches.
+    #[arg(long)]
+    no_cache: bool,
 }
 
 impl From<ExtractArgs> for Extract {
@@ -125,7 +128,10 @@ impl From<ExtractArgs> for Extract {
     }
 }
 
-fn browser(net: &NetArgs, concurrency: usize) -> Result<Browser> {
+/// `long_lived` is true for `serve`: only a process that sees the same pages
+/// again benefits from the page and screenshot caches. One-shot commands keep
+/// just the HTTP cache, which still dedupes shared scripts and stylesheets.
+fn browser(net: &NetArgs, concurrency: usize, long_lived: bool) -> Result<Browser> {
     let mut fetch = FetchConfig {
         timeout: Duration::from_secs(net.timeout),
         ..Default::default()
@@ -133,11 +139,19 @@ fn browser(net: &NetArgs, concurrency: usize) -> Result<Browser> {
     if let Some(ua) = &net.user_agent {
         fetch.user_agent = ua.clone();
     }
-    Ok(Browser::new(BrowserConfig {
-        fetch,
+    let mut config = BrowserConfig {
         max_concurrency: concurrency,
         ..Default::default()
-    })?)
+    };
+    if net.no_cache {
+        fetch.cache_bytes = 0;
+    }
+    if net.no_cache || !long_lived {
+        config.page_cache_bytes = 0;
+        config.screenshot_cache_bytes = 0;
+    }
+    config.fetch = fetch;
+    Ok(Browser::new(config)?)
 }
 
 fn main() -> Result<()> {
@@ -167,7 +181,7 @@ fn main() -> Result<()> {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
-            let browser = browser(&net, 1)?;
+            let browser = browser(&net, 1, false)?;
             let report = rt.block_on(browser.report(&url, &extract.into()))?;
             let mut out = io::stdout().lock();
             if compact {
@@ -191,7 +205,7 @@ fn main() -> Result<()> {
                 .enable_all()
                 .build()?;
             let results =
-                rt.block_on(browser(&net, concurrency)?.report_many(urls.clone(), extract.into()));
+                rt.block_on(browser(&net, concurrency, false)?.report_many(urls.clone(), extract.into()));
             let mut out = io::BufWriter::new(io::stdout().lock());
             let mut failed = 0usize;
             for (url, result) in urls.iter().zip(results) {
@@ -226,7 +240,7 @@ fn main() -> Result<()> {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
-            let browser = browser(&net, 1)?;
+            let browser = browser(&net, 1, false)?;
             let options = ScreenshotOptions {
                 render: RenderOptions {
                     width,
@@ -255,7 +269,7 @@ fn main() -> Result<()> {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
-            rt.block_on(feathr_server::serve(addr, browser(&net, concurrency)?))
+            rt.block_on(feathr_server::serve(addr, browser(&net, concurrency, true)?))
                 .with_context(|| format!("serving on {addr}"))?;
         }
     }
