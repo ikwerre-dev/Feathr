@@ -5,12 +5,14 @@
 
 #![allow(clippy::expect_used, missing_docs)]
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::Path;
-use axum::http::{StatusCode, header};
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Redirect};
 use axum::routing::get;
 use tokio::task::JoinHandle;
@@ -20,6 +22,19 @@ use url::Url;
 pub struct FixtureServer {
     addr: SocketAddr,
     handle: JoinHandle<()>,
+    hits: Arc<Hits>,
+}
+
+/// Request counters for the `/cache/*` routes.
+#[derive(Default)]
+struct Hits(Mutex<HashMap<&'static str, usize>>);
+
+impl Hits {
+    fn bump(&self, name: &'static str) {
+        if let Ok(mut map) = self.0.lock() {
+            *map.entry(name).or_default() += 1;
+        }
+    }
 }
 
 impl FixtureServer {
@@ -29,12 +44,14 @@ impl FixtureServer {
             .await
             .expect("bind fixture server");
         let addr = listener.local_addr().expect("local addr");
+        let hits = Arc::new(Hits::default());
+        let server_hits = Arc::clone(&hits);
         let handle = tokio::spawn(async move {
-            axum::serve(listener, routes())
+            axum::serve(listener, routes().merge(cache_routes(server_hits)))
                 .await
                 .expect("fixture server");
         });
-        Self { addr, handle }
+        Self { addr, handle, hits }
     }
 
     /// Absolute URL for a path on this server, e.g. `url("/article")`.
@@ -47,6 +64,75 @@ impl Drop for FixtureServer {
     fn drop(&mut self) {
         self.handle.abort();
     }
+}
+
+impl FixtureServer {
+    /// How many times a `/cache/*` route was requested: `fresh`, `etag`,
+    /// `etag-304` (revalidations answered with 304) or `no-store`.
+    pub fn hits(&self, name: &str) -> usize {
+        self.hits
+            .0
+            .lock()
+            .map(|m| m.get(name).copied().unwrap_or(0))
+            .unwrap_or(0)
+    }
+}
+
+fn cache_routes(hits: Arc<Hits>) -> Router {
+    Router::new()
+        .route(
+            "/cache/fresh",
+            get(|State(h): State<Arc<Hits>>| async move {
+                h.bump("fresh");
+                (
+                    [
+                        (header::CONTENT_TYPE, "text/html"),
+                        (header::CACHE_CONTROL, "max-age=60"),
+                    ],
+                    "<title>fresh</title><p>fresh fixture</p>",
+                )
+            }),
+        )
+        .route(
+            "/cache/etag",
+            get(
+                |State(h): State<Arc<Hits>>, headers: HeaderMap| async move {
+                    h.bump("etag");
+                    if headers
+                        .get(header::IF_NONE_MATCH)
+                        .and_then(|v| v.to_str().ok())
+                        == Some("\"v1\"")
+                    {
+                        h.bump("etag-304");
+                        return (StatusCode::NOT_MODIFIED, [(header::ETAG, "\"v1\"")])
+                            .into_response();
+                    }
+                    (
+                        [
+                            (header::CONTENT_TYPE, "text/html"),
+                            (header::ETAG, "\"v1\""),
+                            (header::CACHE_CONTROL, "no-cache"),
+                        ],
+                        "<title>etag</title><p>etag fixture</p>",
+                    )
+                        .into_response()
+                },
+            ),
+        )
+        .route(
+            "/cache/no-store",
+            get(|State(h): State<Arc<Hits>>| async move {
+                h.bump("no-store");
+                (
+                    [
+                        (header::CONTENT_TYPE, "text/html"),
+                        (header::CACHE_CONTROL, "no-store"),
+                    ],
+                    "<p>secret</p>",
+                )
+            }),
+        )
+        .with_state(hits)
 }
 
 fn routes() -> Router {
@@ -89,6 +175,16 @@ fn routes() -> Router {
         .route(
             "/gzip-bomb",
             get(|| async { encoded("gzip", gzip(&vec![b' '; 8 * 1024 * 1024])) }),
+        )
+        .route(
+            "/inline-js",
+            get(|| async {
+                html(r#"<title>Inline</title><ul id=out></ul><script>
+                  for (const n of ["one", "two"]) {
+                    const li = document.createElement("li"); li.className = "item"; li.textContent = n;
+                    document.getElementById("out").appendChild(li);
+                  }</script>"#.to_owned())
+            }),
         )
         .route("/spa", get(|| async { html(SPA_HTML.to_owned()) }))
         .route(

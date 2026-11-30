@@ -10,13 +10,16 @@
 //! Not touching the OS trust store keeps process start fast (no system
 //! security frameworks are loaded) and behaviour identical everywhere.
 
+mod cache;
+
 use std::io::Read;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::header::{
-    ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, LOCATION, USER_AGENT,
+    ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, IF_MODIFIED_SINCE,
+    IF_NONE_MATCH, LOCATION, USER_AGENT,
 };
 use http::{HeaderValue, Request, StatusCode};
 use http_body_util::{BodyExt, Empty};
@@ -47,6 +50,8 @@ pub struct FetchConfig {
     pub max_body_bytes: usize,
     /// Largest number of redirects followed.
     pub max_redirects: usize,
+    /// In-memory HTTP cache budget in bytes; 0 disables caching.
+    pub cache_bytes: usize,
 }
 
 impl Default for FetchConfig {
@@ -57,6 +62,7 @@ impl Default for FetchConfig {
             connect_timeout: Duration::from_secs(10),
             max_body_bytes: 10 * 1024 * 1024,
             max_redirects: 10,
+            cache_bytes: 32 * 1024 * 1024,
         }
     }
 }
@@ -102,6 +108,8 @@ pub struct Response {
     pub bytes: usize,
     /// Wall-clock time for the whole request.
     pub elapsed: Duration,
+    /// True when served from the HTTP cache (fresh or revalidated with a 304).
+    pub from_cache: bool,
 }
 
 /// A fetched resource as raw bytes (images, fonts, binary data).
@@ -117,6 +125,8 @@ pub struct RawResponse {
     pub body: Vec<u8>,
     /// Wall-clock time for the whole request.
     pub elapsed: Duration,
+    /// True when served from the HTTP cache (fresh or revalidated with a 304).
+    pub from_cache: bool,
 }
 
 impl RawResponse {
@@ -133,6 +143,7 @@ impl RawResponse {
             body,
             bytes,
             elapsed: self.elapsed,
+            from_cache: self.from_cache,
         }
     }
 }
@@ -143,6 +154,7 @@ pub struct Fetcher {
     client: Client<HttpsConnector<HttpConnector>, Empty<Bytes>>,
     user_agent: HeaderValue,
     config: Arc<FetchConfig>,
+    cache: Option<Arc<cache::HttpCache>>,
 }
 
 impl std::fmt::Debug for Fetcher {
@@ -186,6 +198,8 @@ impl Fetcher {
             client,
             user_agent,
             config: Arc::new(config.clone()),
+            cache: (config.cache_bytes > 0)
+                .then(|| Arc::new(cache::HttpCache::new(config.cache_bytes))),
         })
     }
 
@@ -208,19 +222,62 @@ impl Fetcher {
         self.fetch(url, false).await
     }
 
+    /// Number of responses currently held in the HTTP cache.
+    pub fn cached_responses(&self) -> usize {
+        self.cache.as_ref().map_or(0, |c| c.len())
+    }
+
     async fn fetch(&self, url: &Url, document_only: bool) -> Result<RawResponse, FetchError> {
         let started = Instant::now();
-        match tokio::time::timeout(self.config.timeout, self.fetch_inner(url, document_only)).await
+        let key = url.as_str();
+        let cached = self.cache.as_ref().and_then(|c| c.get(key));
+
+        if let Some(entry) = cached.as_ref().filter(|e| e.is_fresh()) {
+            check_document(document_only, entry.content_type.as_deref())?;
+            return Ok(from_entry(entry, started));
+        }
+        let validators = cached
+            .as_ref()
+            .map(|e| (e.etag.clone(), e.last_modified.clone()));
+
+        let result = match tokio::time::timeout(
+            self.config.timeout,
+            self.fetch_inner(url, document_only, validators),
+        )
+        .await
         {
-            Ok(result) => result.map(|mut r| {
-                r.elapsed = started.elapsed();
-                r
-            }),
-            Err(_) => Err(FetchError::Timeout),
+            Ok(result) => result?,
+            Err(_) => return Err(FetchError::Timeout),
+        };
+        match result {
+            Fetched::NotModified(meta) => match (&self.cache, cached) {
+                (Some(cache), Some(entry)) => {
+                    cache.revalidated(key, &meta);
+                    check_document(document_only, entry.content_type.as_deref())?;
+                    Ok(from_entry(&entry, started))
+                }
+                // A 304 without a cached copy: the server ignored our (absent)
+                // validators. Treat as an empty response.
+                _ => Err(FetchError::Http("unexpected 304 Not Modified".into())),
+            },
+            Fetched::Full(mut raw, meta) => {
+                if raw.status == 200
+                    && let Some(cache) = &self.cache
+                {
+                    cache.store(key, &raw.url, raw.content_type.clone(), &raw.body, &meta);
+                }
+                raw.elapsed = started.elapsed();
+                Ok(raw)
+            }
         }
     }
 
-    async fn fetch_inner(&self, url: &Url, document_only: bool) -> Result<RawResponse, FetchError> {
+    async fn fetch_inner(
+        &self,
+        url: &Url,
+        document_only: bool,
+        validators: Option<(Option<String>, Option<String>)>,
+    ) -> Result<Fetched, FetchError> {
         let limit = self.config.max_body_bytes;
         let mut current = url.clone();
         let mut redirects = 0usize;
@@ -228,7 +285,18 @@ impl Fetcher {
             if !matches!(current.scheme(), "http" | "https") {
                 return Err(FetchError::UnsupportedScheme(current.scheme().to_owned()));
             }
-            let request = Request::get(current.as_str())
+            let mut builder = Request::get(current.as_str());
+            if redirects == 0
+                && let Some((etag, modified)) = &validators
+            {
+                if let Some(etag) = etag {
+                    builder = builder.header(IF_NONE_MATCH, etag.as_str());
+                }
+                if let Some(modified) = modified {
+                    builder = builder.header(IF_MODIFIED_SINCE, modified.as_str());
+                }
+            }
+            let request = builder
                 .header(USER_AGENT, self.user_agent.clone())
                 .header(
                     ACCEPT,
@@ -247,6 +315,11 @@ impl Fetcher {
                 .await
                 .map_err(|e| FetchError::Http(error_chain(&e)))?;
             let status = response.status();
+            if status == StatusCode::NOT_MODIFIED {
+                return Ok(Fetched::NotModified(cache::CacheMeta::from_headers(
+                    response.headers(),
+                )));
+            }
 
             if status.is_redirection()
                 && status != StatusCode::NOT_MODIFIED
@@ -269,21 +342,12 @@ impl Fetcher {
             }
 
             let headers = response.headers();
+            let meta = cache::CacheMeta::from_headers(headers);
             let content_type = headers
                 .get(CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_owned);
-            if document_only && let Some(ct) = &content_type {
-                let mime = ct
-                    .split(';')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_ascii_lowercase();
-                if !DOCUMENT_TYPES.contains(&mime.as_str()) {
-                    return Err(FetchError::NotADocument(ct.clone()));
-                }
-            }
+            check_document(document_only, content_type.as_deref())?;
             let declared = headers
                 .get(CONTENT_LENGTH)
                 .and_then(|v| v.to_str().ok())
@@ -309,14 +373,49 @@ impl Fetcher {
             }
 
             let body = decode(raw, encoding.as_deref(), limit)?;
-            return Ok(RawResponse {
-                url: current,
-                status: status.as_u16(),
-                content_type,
-                body,
-                elapsed: Duration::ZERO,
-            });
+            return Ok(Fetched::Full(
+                RawResponse {
+                    url: current,
+                    status: status.as_u16(),
+                    content_type,
+                    body,
+                    elapsed: Duration::ZERO,
+                    from_cache: false,
+                },
+                meta,
+            ));
         }
+    }
+}
+
+enum Fetched {
+    Full(RawResponse, cache::CacheMeta),
+    NotModified(cache::CacheMeta),
+}
+
+fn check_document(document_only: bool, content_type: Option<&str>) -> Result<(), FetchError> {
+    if document_only && let Some(ct) = content_type {
+        let mime = ct
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !DOCUMENT_TYPES.contains(&mime.as_str()) {
+            return Err(FetchError::NotADocument(ct.to_owned()));
+        }
+    }
+    Ok(())
+}
+
+fn from_entry(entry: &cache::Entry, started: Instant) -> RawResponse {
+    RawResponse {
+        url: entry.url.clone(),
+        status: 200,
+        content_type: entry.content_type.clone(),
+        body: entry.body.as_ref().clone(),
+        elapsed: started.elapsed(),
+        from_cache: true,
     }
 }
 
@@ -427,6 +526,54 @@ mod tests {
             .unwrap();
         assert_eq!(res.status, 200);
         assert_eq!(res.bytes, 4);
+    }
+
+    #[tokio::test]
+    async fn fresh_responses_are_served_from_cache() {
+        let server = FixtureServer::start().await;
+        let f = fetcher();
+        let first = f.get(&server.url("/cache/fresh")).await.unwrap();
+        let second = f.get(&server.url("/cache/fresh")).await.unwrap();
+        assert!(!first.from_cache);
+        assert!(second.from_cache);
+        assert_eq!(first.body, second.body);
+        assert_eq!(server.hits("fresh"), 1);
+    }
+
+    #[tokio::test]
+    async fn stale_responses_are_revalidated_with_etag() {
+        let server = FixtureServer::start().await;
+        let f = fetcher();
+        f.get(&server.url("/cache/etag")).await.unwrap();
+        let again = f.get(&server.url("/cache/etag")).await.unwrap();
+        assert!(again.from_cache, "a 304 reuses the stored body");
+        assert!(again.body.contains("etag fixture"));
+        assert_eq!(server.hits("etag"), 2);
+        assert_eq!(server.hits("etag-304"), 1);
+    }
+
+    #[tokio::test]
+    async fn no_store_is_never_cached() {
+        let server = FixtureServer::start().await;
+        let f = fetcher();
+        f.get(&server.url("/cache/no-store")).await.unwrap();
+        let again = f.get(&server.url("/cache/no-store")).await.unwrap();
+        assert!(!again.from_cache);
+        assert_eq!(server.hits("no-store"), 2);
+        assert_eq!(f.cached_responses(), 0);
+    }
+
+    #[tokio::test]
+    async fn caching_can_be_disabled() {
+        let server = FixtureServer::start().await;
+        let f = Fetcher::new(&FetchConfig {
+            cache_bytes: 0,
+            ..Default::default()
+        })
+        .unwrap();
+        f.get(&server.url("/cache/fresh")).await.unwrap();
+        f.get(&server.url("/cache/fresh")).await.unwrap();
+        assert_eq!(server.hits("fresh"), 2);
     }
 
     #[tokio::test]
