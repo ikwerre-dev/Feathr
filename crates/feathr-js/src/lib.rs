@@ -271,6 +271,12 @@ fn unreachable_state() -> ! {
 fn execute(state: &Rc<RefCell<State>>, config: &JsConfig, started: Instant) -> Result<(), String> {
     let runtime = Runtime::new().map_err(|e| e.to_string())?;
     runtime.set_memory_limit(config.memory_limit);
+    // QuickJS frees objects by reference counting; its collector only finds
+    // cycles. The default trigger (every 256 KB allocated) runs several
+    // collections on every page just while the prelude sets up. Collect when
+    // a quarter of the memory limit is in use instead, which still leaves a
+    // page plenty of room for cyclic garbage before it reaches the limit.
+    runtime.set_gc_threshold((config.memory_limit / 4).clamp(256 * 1024, 32 * 1024 * 1024));
     runtime.set_max_stack_size(config.max_stack);
     let deadline = started + config.time_budget;
     let interrupted = Rc::new(Cell::new(false));
@@ -289,9 +295,7 @@ fn execute(state: &Rc<RefCell<State>>, config: &JsConfig, started: Instant) -> R
     // Initial scripts, in document order.
     let initial: Vec<NodeId> = {
         let st = state.borrow();
-        st.doc
-            .query(st.doc.document_id(), "script", false)
-            .unwrap_or_default()
+        st.doc.elements_by_tag("script")
     };
 
     context.with(|ctx| -> Result<(), String> {
