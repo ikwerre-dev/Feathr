@@ -4,10 +4,13 @@ use std::borrow::Cow;
 use std::cell::{Ref, RefCell};
 use std::sync::LazyLock;
 
-use html5ever::tendril::{StrTendril, TendrilSink};
-use html5ever::tree_builder::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
-use html5ever::{Attribute, ParseOpts, QualName, expanded_name, local_name, ns};
+use html5ever::tendril::StrTendril;
+use html5ever::tree_builder::{
+    ElementFlags, NodeOrText, QuirksMode, TreeBuilder, TreeBuilderOpts, TreeSink, create_element,
+};
+use html5ever::{Attribute, QualName, expanded_name, local_name, ns};
 
+use crate::tokenizer::{self, Start};
 use crate::tree::{Attr, Data, Element, NodeId, Tree};
 
 /// Returned by `elem_name` for a non-element; the tree builder never asks.
@@ -23,20 +26,20 @@ impl Sink {
 
 /// Parses a complete document.
 pub(crate) fn parse_document(html: &str) -> Tree {
-    html5ever::parse_document(Sink::new(html.len()), ParseOpts::default()).one(html)
+    let builder = TreeBuilder::new(Sink::new(html.len()), TreeBuilderOpts::default());
+    tokenizer::tokenize(&builder, html, Start::Data);
+    builder.sink.finish()
 }
 
 /// Parses `html` as the children of an element named `context`. Returns the
 /// tree and the node holding the parsed children.
 pub(crate) fn parse_fragment(html: &str, context: QualName) -> (Tree, Option<NodeId>) {
-    let tree = html5ever::parse_fragment(
-        Sink::new(html.len()),
-        ParseOpts::default(),
-        context,
-        Vec::new(),
-        false,
-    )
-    .one(html);
+    let sink = Sink::new(html.len());
+    let context = create_element(&sink, context, Vec::new());
+    let builder = TreeBuilder::new_for_fragment(sink, context, None, TreeBuilderOpts::default());
+    let start = Start::from_html5ever(builder.tokenizer_state_for_context_elem(false));
+    tokenizer::tokenize(&builder, html, start);
+    let tree = builder.sink.finish();
     // The fragment parser puts its results under an `html` element at the root.
     let holder = tree.first_child(NodeId::ROOT);
     (tree, holder)
@@ -204,5 +207,33 @@ impl TreeSink for Sink {
 
     fn reparent_children(&self, node: &NodeId, new_parent: &NodeId) {
         self.0.borrow_mut().reparent_children(*node, *new_parent);
+    }
+}
+
+/// html5ever's own tokenizer, kept as the reference the tests compare
+/// Feathr's tokenizer against.
+#[cfg(test)]
+pub(crate) mod reference {
+    use html5ever::tendril::TendrilSink;
+    use html5ever::{ParseOpts, QualName};
+
+    use super::Sink;
+    use crate::tree::{NodeId, Tree};
+
+    pub(crate) fn parse_document(html: &str) -> Tree {
+        html5ever::parse_document(Sink::new(html.len()), ParseOpts::default()).one(html)
+    }
+
+    pub(crate) fn parse_fragment(html: &str, context: QualName) -> (Tree, Option<NodeId>) {
+        let tree = html5ever::parse_fragment(
+            Sink::new(html.len()),
+            ParseOpts::default(),
+            context,
+            Vec::new(),
+            false,
+        )
+        .one(html);
+        let holder = tree.first_child(NodeId::ROOT);
+        (tree, holder)
     }
 }

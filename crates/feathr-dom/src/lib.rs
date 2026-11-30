@@ -16,6 +16,7 @@ mod mutate;
 mod select;
 mod serialize;
 mod sink;
+mod tokenizer;
 mod tree;
 
 use std::collections::BTreeMap;

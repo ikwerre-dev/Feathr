@@ -11,6 +11,7 @@ authors.workspace = true
 [dependencies]
 cssparser.workspace = true
 html5ever.workspace = true
+memchr.workspace = true
 precomputed-hash.workspace = true
 selectors.workspace = true
 serde.workspace = true
