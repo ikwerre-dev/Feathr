@@ -19,6 +19,9 @@ mod cache;
 
 pub use cache::{CacheHit, PlanCache};
 
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
 use feathr_dom::{Document, Visit};
 use serde::{Deserialize, Serialize};
 
@@ -36,12 +39,19 @@ pub struct Signature {
 
 impl Signature {
     /// Computes the signature of a parsed document in a single tree walk.
+    ///
+    /// The structure and content streams are collected into buffers and
+    /// hashed once each (one BLAKE3 call instead of thousands of tiny
+    /// updates). Similarity features use a fast non-cryptographic hash and
+    /// are deduplicated before weighting, so a page with thousands of
+    /// elements but a few hundred distinct shapes costs a few hundred
+    /// 64-bit weight updates.
     pub fn of(doc: &Document) -> Self {
-        let mut structure = blake3::Hasher::new();
-        let mut content = blake3::Hasher::new();
-        let mut weights = [0i32; 64];
+        let mut structure: Vec<u8> = Vec::with_capacity(16 * 1024);
+        let mut content: Vec<u8> = Vec::with_capacity(32 * 1024);
+        let mut features: HashMap<u64, i32, BuildHasherDefault<PrehashedHasher>> =
+            HashMap::default();
         let mut path: Vec<&str> = Vec::with_capacity(32);
-        let mut wrote_text = false;
 
         doc.walk(|visit| match visit {
             Visit::Element {
@@ -52,32 +62,40 @@ impl Signature {
                 path.push(tag);
 
                 // Exact structure: depth + tag + role.
-                structure.update(&(depth as u32).to_le_bytes());
-                structure.update(tag.as_bytes());
-                structure.update(b"\0");
+                structure.extend_from_slice(&(depth as u32).to_le_bytes());
+                structure.extend_from_slice(tag.as_bytes());
+                structure.push(0);
                 if let Some(role) = role {
-                    structure.update(role.as_bytes());
+                    structure.extend_from_slice(role.as_bytes());
                 }
-                structure.update(b"\x1f");
+                structure.push(0x1f);
 
                 // Similarity features: the element itself and its parent edge.
-                add_feature(
-                    &mut weights,
-                    &[tag.as_bytes(), b"@", &[depth.min(255) as u8]],
-                );
-                add_feature(&mut weights, &[parent.as_bytes(), b">", tag.as_bytes()]);
+                let own = feature_hash(&[tag.as_bytes(), b"@", &[depth.min(255) as u8]]);
+                let edge = feature_hash(&[parent.as_bytes(), b">", tag.as_bytes()]);
+                *features.entry(own).or_default() += 1;
+                *features.entry(edge).or_default() += 1;
             }
             Visit::Text { text, .. } => {
                 for word in text.split_whitespace() {
-                    if wrote_text {
-                        content.update(b" ");
+                    if !content.is_empty() {
+                        content.push(b' ');
                     }
-                    content.update(word.as_bytes());
-                    wrote_text = true;
+                    content.extend_from_slice(word.as_bytes());
                 }
             }
         });
 
+        let mut weights = [0i32; 64];
+        for (hash, count) in features {
+            for (bit, weight) in weights.iter_mut().enumerate() {
+                *weight += if hash & (1 << bit) != 0 {
+                    count
+                } else {
+                    -count
+                };
+            }
+        }
         let simhash =
             weights.iter().enumerate().fold(
                 0u64,
@@ -85,8 +103,8 @@ impl Signature {
             );
 
         Self {
-            structure: short_hex(&structure.finalize()),
-            content: short_hex(&content.finalize()),
+            structure: short_hex(&blake3::hash(&structure)),
+            content: short_hex(&blake3::hash(&content)),
             simhash: format!("{simhash:016x}"),
         }
     }
@@ -108,17 +126,39 @@ impl Signature {
     }
 }
 
-fn add_feature(weights: &mut [i32; 64], parts: &[&[u8]]) {
-    let mut hasher = blake3::Hasher::new();
+/// FNV-1a over the parts, finished with a SplitMix64 mix so every output
+/// bit depends on every input bit (simhash needs well-spread bits). Stable
+/// across runs and platforms.
+fn feature_hash(parts: &[&[u8]]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for part in parts {
-        hasher.update(part);
+        for byte in *part {
+            h ^= u64::from(*byte);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    let bytes = hasher.finalize();
-    let mut first = [0u8; 8];
-    first.copy_from_slice(&bytes.as_bytes()[..8]);
-    let h = u64::from_le_bytes(first);
-    for (bit, weight) in weights.iter_mut().enumerate() {
-        *weight += if h & (1 << bit) != 0 { 1 } else { -1 };
+    h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
+/// Keys are already well-mixed hashes, so the map can use them directly.
+#[derive(Default)]
+struct PrehashedHasher(u64);
+
+impl Hasher for PrehashedHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.0 = (self.0 << 8) | u64::from(*b);
+        }
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = n;
     }
 }
 
