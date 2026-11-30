@@ -789,6 +789,7 @@ name = "feathr-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "clap",
  "feathr",
  "feathr-server",
@@ -819,6 +820,8 @@ dependencies = [
  "feathr-dom",
  "rquickjs",
  "serde",
+ "serde_json",
+ "thiserror",
  "url",
 ]
 
@@ -832,6 +835,7 @@ dependencies = [
  "flate2",
  "http",
  "http-body-util",
+ "httpdate",
  "hyper",
  "hyper-rustls",
  "hyper-util",
@@ -865,6 +869,7 @@ name = "feathr-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64",
  "feathr",
  "feathr-testkit",
  "serde",

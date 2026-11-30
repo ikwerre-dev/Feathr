@@ -11,6 +11,9 @@
 //! security frameworks are loaded) and behaviour identical everywhere.
 
 mod cache;
+mod cookies;
+
+pub use cookies::{CookieJar, MAX_COOKIE_BYTES, MAX_COOKIES};
 
 use std::io::Read;
 use std::sync::Arc;
@@ -18,11 +21,11 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::header::{
-    ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, IF_MODIFIED_SINCE,
-    IF_NONE_MATCH, LOCATION, USER_AGENT,
+    ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, COOKIE,
+    IF_MODIFIED_SINCE, IF_NONE_MATCH, LOCATION, ORIGIN, REFERER, SET_COOKIE, USER_AGENT,
 };
 use http::{HeaderValue, Request, StatusCode};
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Full};
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
@@ -151,7 +154,7 @@ impl RawResponse {
 /// A reusable, connection-pooling HTTP client. Cheap to clone.
 #[derive(Clone)]
 pub struct Fetcher {
-    client: Client<HttpsConnector<HttpConnector>, Empty<Bytes>>,
+    client: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
     user_agent: HeaderValue,
     config: Arc<FetchConfig>,
     cache: Option<Arc<cache::HttpCache>>,
@@ -222,6 +225,46 @@ impl Fetcher {
         self.fetch(url, false).await
     }
 
+    /// Loads a document the way a user's navigation does: `form` (an
+    /// `application/x-www-form-urlencoded` body) makes it a `POST`, and
+    /// `jar` sends and stores cookies on every hop, redirects included.
+    /// `referrer` is the page the navigation started from; it is sent the
+    /// way browsers do by default (`strict-origin-when-cross-origin`), and
+    /// a form post also sends its `Origin`. CSRF checks rely on both.
+    ///
+    /// Navigations bypass the HTTP cache in both directions: they carry
+    /// cookies and form data, so their responses may be personal.
+    pub async fn navigate(
+        &self,
+        url: &Url,
+        form: Option<&str>,
+        jar: Option<&CookieJar>,
+        referrer: Option<&Url>,
+    ) -> Result<Response, FetchError> {
+        let started = Instant::now();
+        let request = Navigation {
+            form,
+            jar,
+            referrer,
+        };
+        match tokio::time::timeout(
+            self.config.timeout,
+            self.fetch_inner(url, true, None, &request),
+        )
+        .await
+        {
+            Ok(Ok(Fetched::Full(mut raw, _))) => {
+                raw.elapsed = started.elapsed();
+                Ok(raw.into_text())
+            }
+            Ok(Ok(Fetched::NotModified(_))) => {
+                Err(FetchError::Http("unexpected 304 Not Modified".into()))
+            }
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err(FetchError::Timeout),
+        }
+    }
+
     /// Number of responses currently held in the HTTP cache.
     pub fn cached_responses(&self) -> usize {
         self.cache.as_ref().map_or(0, |c| c.len())
@@ -242,7 +285,7 @@ impl Fetcher {
 
         let result = match tokio::time::timeout(
             self.config.timeout,
-            self.fetch_inner(url, document_only, validators),
+            self.fetch_inner(url, document_only, validators, &Navigation::default()),
         )
         .await
         {
@@ -277,15 +320,37 @@ impl Fetcher {
         url: &Url,
         document_only: bool,
         validators: Option<(Option<String>, Option<String>)>,
+        navigation: &Navigation<'_>,
     ) -> Result<Fetched, FetchError> {
         let limit = self.config.max_body_bytes;
         let mut current = url.clone();
         let mut redirects = 0usize;
+        let mut form = navigation
+            .form
+            .map(|f| Bytes::copy_from_slice(f.as_bytes()));
         loop {
             if !matches!(current.scheme(), "http" | "https") {
                 return Err(FetchError::UnsupportedScheme(current.scheme().to_owned()));
             }
-            let mut builder = Request::get(current.as_str());
+            let mut builder = match &form {
+                // An explicit length: over HTTP/2 some servers read an
+                // empty body without one.
+                Some(body) => Request::post(current.as_str())
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header(CONTENT_LENGTH, body.len()),
+                None => Request::get(current.as_str()),
+            };
+            if let Some(cookie) = navigation.jar.and_then(|jar| jar.header_for(&current)) {
+                builder = builder.header(COOKIE, cookie);
+            }
+            if let Some(from) = navigation.referrer {
+                if let Some(referer) = referer_for(from, &current) {
+                    builder = builder.header(REFERER, referer);
+                }
+                if form.is_some() {
+                    builder = builder.header(ORIGIN, from.origin().ascii_serialization());
+                }
+            }
             if redirects == 0
                 && let Some((etag, modified)) = &validators
             {
@@ -307,7 +372,7 @@ impl Fetcher {
                     },
                 )
                 .header(ACCEPT_ENCODING, "gzip, deflate, br")
-                .body(Empty::new())
+                .body(Full::new(form.clone().unwrap_or_default()))
                 .map_err(|e| FetchError::Http(e.to_string()))?;
             let response = self
                 .client
@@ -315,6 +380,13 @@ impl Fetcher {
                 .await
                 .map_err(|e| FetchError::Http(error_chain(&e)))?;
             let status = response.status();
+            if let Some(jar) = navigation.jar {
+                for value in response.headers().get_all(SET_COOKIE) {
+                    if let Ok(value) = value.to_str() {
+                        jar.store(&current, value);
+                    }
+                }
+            }
             if status == StatusCode::NOT_MODIFIED {
                 return Ok(Fetched::NotModified(cache::CacheMeta::from_headers(
                     response.headers(),
@@ -335,6 +407,14 @@ impl Fetcher {
                     )));
                 }
                 redirects += 1;
+                // 307 and 308 repeat the request; the others turn a POST
+                // into a GET, as browsers do.
+                if !matches!(
+                    status,
+                    StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT
+                ) {
+                    form = None;
+                }
                 current = current
                     .join(location)
                     .map_err(|e| FetchError::Http(format!("bad redirect: {e}")))?;
@@ -385,6 +465,34 @@ impl Fetcher {
                 meta,
             ));
         }
+    }
+}
+
+/// What makes a request a user navigation rather than a plain `GET`.
+#[derive(Default)]
+struct Navigation<'a> {
+    form: Option<&'a str>,
+    jar: Option<&'a CookieJar>,
+    referrer: Option<&'a Url>,
+}
+
+/// The `Referer` browsers send by default: the full URL (without
+/// credentials or fragment) within an origin, only the origin across
+/// origins, and nothing from HTTPS to HTTP.
+fn referer_for(from: &Url, to: &Url) -> Option<String> {
+    if from.scheme() == "https" && to.scheme() != "https" {
+        return None;
+    }
+    if from.origin() == to.origin() {
+        let mut url = from.clone();
+        url.set_fragment(None);
+        // Only fails for URLs that cannot have credentials, which then
+        // have none to strip.
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+        Some(url.into())
+    } else {
+        Some(format!("{}/", from.origin().ascii_serialization()))
     }
 }
 
@@ -463,6 +571,53 @@ mod tests {
 
     fn fetcher() -> Fetcher {
         Fetcher::new(&FetchConfig::default()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn form_posts_follow_303_as_get_and_keep_cookies() {
+        let server = FixtureServer::start().await;
+        let f = fetcher();
+        let jar = CookieJar::new();
+        let page = f
+            .navigate(
+                &server.url("/session"),
+                Some("user=ada&pass=secret"),
+                Some(&jar),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.url.path(), "/account");
+        assert!(page.body.contains("Welcome, Ada"), "{}", page.body);
+        assert_eq!(jar.len(), 1);
+
+        let again = f
+            .navigate(&server.url("/account"), None, Some(&jar), None)
+            .await
+            .unwrap();
+        assert!(again.body.contains("Welcome, Ada"));
+        let anonymous = f
+            .navigate(&server.url("/account"), None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(anonymous.url.path(), "/login");
+    }
+
+    #[test]
+    fn referers_follow_the_default_policy() {
+        let page = Url::parse("https://user:pw@shop.test/cart?id=3#top").unwrap();
+        let same = Url::parse("https://shop.test/checkout").unwrap();
+        let other = Url::parse("https://pay.test/").unwrap();
+        let insecure = Url::parse("http://shop.test/").unwrap();
+        assert_eq!(
+            referer_for(&page, &same).as_deref(),
+            Some("https://shop.test/cart?id=3")
+        );
+        assert_eq!(
+            referer_for(&page, &other).as_deref(),
+            Some("https://shop.test/")
+        );
+        assert_eq!(referer_for(&page, &insecure), None);
     }
 
     #[tokio::test]

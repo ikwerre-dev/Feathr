@@ -14,7 +14,7 @@ use axum::Router;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Redirect};
-use axum::routing::get;
+use axum::routing::{get, post};
 use tokio::task::JoinHandle;
 use url::Url;
 
@@ -137,6 +137,7 @@ fn cache_routes(hits: Arc<Hits>) -> Router {
 
 fn routes() -> Router {
     Router::new()
+        .merge(interactive_routes())
         .route("/article", get(|| async { html(article_html()) }))
         .route(
             "/listing/{n}",
@@ -210,6 +211,94 @@ fn routes() -> Router {
             }),
         )
 }
+
+/// Pages for automation tests: a login that sets a cookie, an account page
+/// that needs it, an app built from ES modules and a page that renders late.
+fn interactive_routes() -> Router {
+    Router::new()
+        .route("/login", get(|| async { html(LOGIN_HTML.to_owned()) }))
+        .route(
+            "/session",
+            post(|body: String| async move {
+                if body == "user=ada&pass=secret" {
+                    (
+                        StatusCode::SEE_OTHER,
+                        [
+                            (header::LOCATION, "/account"),
+                            (header::SET_COOKIE, "sid=ok; Path=/; HttpOnly"),
+                        ],
+                    )
+                        .into_response()
+                } else {
+                    html(format!(
+                        "<title>Login failed</title><p id=error>Wrong password for {body}</p>"
+                    ))
+                    .into_response()
+                }
+            }),
+        )
+        .route(
+            "/account",
+            get(|headers: HeaderMap| async move {
+                let signed_in = headers
+                    .get(header::COOKIE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|c| c.split("; ").any(|p| p == "sid=ok"));
+                if signed_in {
+                    html(
+                        "<title>Account</title><h1>Welcome, Ada</h1><a href=/logout>Log out</a>"
+                            .to_owned(),
+                    )
+                    .into_response()
+                } else {
+                    Redirect::to("/login").into_response()
+                }
+            }),
+        )
+        .route("/app", get(|| async { html(APP_HTML.to_owned()) }))
+        .route(
+            "/app/main.js",
+            get(|| async { ([(header::CONTENT_TYPE, "text/javascript")], APP_MAIN_JS) }),
+        )
+        .route(
+            "/app/render.js",
+            get(|| async { ([(header::CONTENT_TYPE, "text/javascript")], APP_RENDER_JS) }),
+        )
+}
+
+const LOGIN_HTML: &str = r#"<!doctype html><title>Sign in</title>
+<form method="post" action="/session"><label>User <input name="user"></label>
+<label>Password <input type="password" name="pass"></label><button>Sign in</button></form>"#;
+
+/// An app whose markup only exists after its ES modules run. Clicking "Load
+/// more" adds a row after a 15 s (virtual) delay, past the default horizon.
+pub const APP_HTML: &str = r#"<!doctype html><html><head><title>App</title>
+<script type="module" src="/app/main.js"></script></head><body><div id="app"></div></body></html>"#;
+
+const APP_MAIN_JS: &str = r#"import { render } from "./render.js";
+const state = { todos: ["Write tests"], more: 0 };
+const app = document.getElementById("app");
+function update() { app.innerHTML = render(state); }
+app.addEventListener("click", (e) => {
+  if (e.target.id === "add") {
+    const input = document.getElementById("new");
+    if (input.value) state.todos.push(input.value);
+    update();
+  }
+  if (e.target.id === "more") setTimeout(() => { state.more += 1; update(); }, 15000);
+});
+app.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && e.target.id === "new") document.getElementById("add").click();
+});
+document.title = "App ready";
+update();"#;
+
+const APP_RENDER_JS: &str = r#"export function render(state) {
+  const items = state.todos.map((t) => `<li class="todo">${t}</li>`).join("");
+  const more = Array.from({ length: state.more }, (_, i) => `<p class="more">More ${i + 1}</p>`).join("");
+  return `<h1>Todos</h1><ul>${items}</ul><input id="new" placeholder="New todo">
+    <button id="add">Add</button><button id="more">Load more</button>${more}`;
+}"#;
 
 const COMPRESSED_HTML: &str = "<!doctype html><title>Compressed</title><p>compressed fixture</p>";
 
