@@ -204,8 +204,9 @@ fn main() -> Result<()> {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
-            let results =
-                rt.block_on(browser(&net, concurrency, false)?.report_many(urls.clone(), extract.into()));
+            let results = rt.block_on(
+                browser(&net, concurrency, false)?.report_many(urls.clone(), extract.into()),
+            );
             let mut out = io::BufWriter::new(io::stdout().lock());
             let mut failed = 0usize;
             for (url, result) in urls.iter().zip(results) {
@@ -269,8 +270,11 @@ fn main() -> Result<()> {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
-            rt.block_on(feathr_server::serve(addr, browser(&net, concurrency, true)?))
-                .with_context(|| format!("serving on {addr}"))?;
+            rt.block_on(feathr_server::serve(
+                addr,
+                browser(&net, concurrency, true)?,
+            ))
+            .with_context(|| format!("serving on {addr}"))?;
         }
     }
     Ok(())
