@@ -76,7 +76,10 @@ export function timeProcess(cmd, args) {
       const linux = /Maximum resident set size \(kbytes\):\s*(\d+)/.exec(stderr);
       if (mac) kernelMax = Number(mac[1]);
       if (linux) kernelMax = Number(linux[1]) * 1024;
-      resolve({ code, wallMs, stdout, stderr, peakBytes: Math.max(sampled, kernelMax) });
+      // CPU work done, independent of machine load (macOS /usr/bin/time -l).
+      const instructions = Number(/(\d+)\s+instructions retired/.exec(stderr)?.[1] ?? 0);
+      const cycles = Number(/(\d+)\s+cycles elapsed/.exec(stderr)?.[1] ?? 0);
+      resolve({ code, wallMs, stdout, stderr, peakBytes: Math.max(sampled, kernelMax), instructions, cycles });
     });
   });
 }
