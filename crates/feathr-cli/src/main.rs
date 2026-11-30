@@ -1,13 +1,16 @@
 //! `feathr`: the command-line interface.
 
+mod mcp;
+
 use std::io::{self, BufRead, Write};
 use std::net::SocketAddr;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use feathr::{
-    Browser, BrowserConfig, Extract, FetchConfig, RenderOptions, ScreenshotOptions, Wait,
+    Browser, BrowserConfig, Extract, FetchConfig, RenderOptions, ScreenshotOptions, Step, Wait,
+    WaitUntil,
 };
 
 // mimalloc: faster multi-threaded allocation and lower fragmentation than
@@ -75,6 +78,37 @@ enum Command {
         #[arg(long)]
         no_js: bool,
         #[command(flatten)]
+        wait: WaitArgs,
+        #[command(flatten)]
+        net: NetArgs,
+    },
+    /// Open a page and drive it: click, type, wait, screenshot, extract.
+    ///
+    /// STEPS is a JSON array of steps, `@file.json`, or `-` for stdin, e.g.
+    /// '[{"action":"fill","selector":"#q","text":"shoes"},
+    ///   {"action":"press","key":"Enter"},
+    ///   {"action":"screenshot","path":"results.png"}]'
+    Run {
+        /// URL to open first.
+        url: String,
+        /// The steps (JSON array, `@file` or `-`).
+        steps: String,
+        /// Directory for screenshots that don't name a `path`.
+        #[arg(long, default_value = ".")]
+        out_dir: std::path::PathBuf,
+        #[command(flatten)]
+        wait: WaitArgs,
+        #[command(flatten)]
+        net: NetArgs,
+        /// Print compact JSON on one line.
+        #[arg(long)]
+        compact: bool,
+    },
+    /// Serve browser tools to an AI agent over MCP (stdin/stdout).
+    ///
+    /// Add it to an agent, e.g. `claude mcp add feathr -- feathr mcp`.
+    Mcp {
+        #[command(flatten)]
         net: NetArgs,
     },
     /// Serve the JSON HTTP API.
@@ -104,6 +138,42 @@ struct ExtractArgs {
     /// Don't run page JavaScript.
     #[arg(long)]
     no_js: bool,
+    #[command(flatten)]
+    wait: WaitArgs,
+}
+
+#[derive(Args)]
+struct WaitArgs {
+    /// Keep the page running until this CSS selector matches (stops as
+    /// soon as it does).
+    #[arg(long, value_name = "SELECTOR")]
+    wait_for: Option<String>,
+    /// `load` stops right after the load event (fastest); `idle` also runs
+    /// timers until the page settles.
+    #[arg(long, value_enum, default_value_t = WaitUntilArg::Idle)]
+    wait_until: WaitUntilArg,
+    /// Virtual time timers may cover, in milliseconds (default 10000).
+    #[arg(long, value_name = "MS")]
+    wait_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum WaitUntilArg {
+    Load,
+    Idle,
+}
+
+impl From<WaitArgs> for Wait {
+    fn from(a: WaitArgs) -> Self {
+        Self {
+            wait_until: match a.wait_until {
+                WaitUntilArg::Load => WaitUntil::Load,
+                WaitUntilArg::Idle => WaitUntil::Idle,
+            },
+            wait_for: a.wait_for,
+            wait_ms: a.wait_ms,
+        }
+    }
 }
 
 #[derive(Args)]
@@ -126,7 +196,7 @@ impl From<ExtractArgs> for Extract {
             links: a.links,
             text: a.text,
             js: a.no_js.then_some(false),
-            wait: Wait::default(),
+            wait: a.wait.into(),
         }
     }
 }
@@ -239,6 +309,7 @@ fn main() -> Result<()> {
             height,
             scale,
             no_js,
+            wait,
             net,
         } => {
             let rt = tokio::runtime::Builder::new_multi_thread()
@@ -254,7 +325,7 @@ fn main() -> Result<()> {
                     ..Default::default()
                 },
                 js: no_js.then_some(false),
-                wait: Wait::default(),
+                wait: wait.into(),
             };
             let shot = rt.block_on(browser.screenshot(&url, &options))?;
             std::fs::write(&output, &shot.png)
@@ -265,6 +336,66 @@ fn main() -> Result<()> {
                 &serde_json::json!({ "output": output, "screenshot": shot }),
             )?;
             writeln!(out)?;
+        }
+        Command::Run {
+            url,
+            steps,
+            out_dir,
+            wait,
+            net,
+            compact,
+        } => {
+            let steps = read_steps(&steps)?;
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            let browser = browser(&net, 1, false)?;
+            let mut report = rt.block_on(browser.run(&url, &wait.into(), steps.clone()))?;
+            // Write screenshots and say where each one went.
+            let mut saved = Vec::new();
+            for (index, result) in report.steps.iter_mut().enumerate() {
+                let Some(png) = result.png.take() else {
+                    continue;
+                };
+                // Result 0 is the opening `goto`; step `index` is steps[index - 1].
+                let named = index
+                    .checked_sub(1)
+                    .and_then(|i| steps.get(i))
+                    .and_then(|s| match s {
+                        Step::Screenshot { path, .. } => path.clone(),
+                        _ => None,
+                    });
+                let path = named.map_or_else(
+                    || out_dir.join(format!("step-{index}.png")),
+                    std::path::PathBuf::from,
+                );
+                std::fs::write(&path, png)
+                    .with_context(|| format!("writing {}", path.display()))?;
+                saved.push((index, path));
+            }
+            let mut json = serde_json::to_value(&report)?;
+            for (index, path) in saved {
+                if let Some(shot) = json["steps"][index].get_mut("screenshot") {
+                    shot["path"] = serde_json::json!(path);
+                }
+            }
+            let mut out = io::stdout().lock();
+            if compact {
+                serde_json::to_writer(&mut out, &json)?;
+            } else {
+                serde_json::to_writer_pretty(&mut out, &json)?;
+            }
+            writeln!(out)?;
+            if !report.ok {
+                std::process::exit(2);
+            }
+        }
+        Command::Mcp { net } => {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            let browser = browser(&net, 4, true)?;
+            mcp::serve(&browser, &rt)?;
         }
         Command::Serve {
             addr,
@@ -282,6 +413,18 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Steps from a JSON array, `@file` or `-` (stdin).
+fn read_steps(arg: &str) -> Result<Vec<Step>> {
+    let text = if arg == "-" {
+        io::read_to_string(io::stdin().lock())?
+    } else if let Some(file) = arg.strip_prefix('@') {
+        std::fs::read_to_string(file).with_context(|| format!("reading {file}"))?
+    } else {
+        arg.to_owned()
+    };
+    serde_json::from_str(&text).context("STEPS must be a JSON array of steps")
 }
 
 fn read_urls(file: &str) -> Result<Vec<String>> {
