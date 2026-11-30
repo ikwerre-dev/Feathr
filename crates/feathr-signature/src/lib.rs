@@ -19,9 +19,6 @@ mod cache;
 
 pub use cache::{CacheHit, PlanCache};
 
-use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
-
 use feathr_dom::{Document, Visit};
 use serde::{Deserialize, Serialize};
 
@@ -43,14 +40,12 @@ impl Signature {
     /// The structure and content streams are collected into buffers and
     /// hashed once each (one BLAKE3 call instead of thousands of tiny
     /// updates). Similarity features use a fast non-cryptographic hash and
-    /// are deduplicated before weighting, so a page with thousands of
-    /// elements but a few hundred distinct shapes costs a few hundred
-    /// 64-bit weight updates.
+    /// are tallied per bit with packed byte counters, about a dozen
+    /// instructions per feature.
     pub fn of(doc: &Document) -> Self {
         let mut structure: Vec<u8> = Vec::with_capacity(16 * 1024);
-        let mut content: Vec<u8> = Vec::with_capacity(32 * 1024);
-        let mut features: HashMap<u64, i32, BuildHasherDefault<PrehashedHasher>> =
-            HashMap::default();
+        let mut content = String::with_capacity(32 * 1024);
+        let mut features = BitCounts::default();
         let mut path: Vec<&str> = Vec::with_capacity(32);
 
         doc.walk(|visit| match visit {
@@ -73,38 +68,17 @@ impl Signature {
                 // Similarity features: the element itself and its parent edge.
                 let own = feature_hash(&[tag.as_bytes(), b"@", &[depth.min(255) as u8]]);
                 let edge = feature_hash(&[parent.as_bytes(), b">", tag.as_bytes()]);
-                *features.entry(own).or_default() += 1;
-                *features.entry(edge).or_default() += 1;
+                features.add(own);
+                features.add(edge);
             }
-            Visit::Text { text, .. } => {
-                for word in text.split_whitespace() {
-                    if !content.is_empty() {
-                        content.push(b' ');
-                    }
-                    content.extend_from_slice(word.as_bytes());
-                }
-            }
+            Visit::Text { text, .. } => feathr_dom::push_words(&mut content, text),
         });
 
-        let mut weights = [0i32; 64];
-        for (hash, count) in features {
-            for (bit, weight) in weights.iter_mut().enumerate() {
-                *weight += if hash & (1 << bit) != 0 {
-                    count
-                } else {
-                    -count
-                };
-            }
-        }
-        let simhash =
-            weights.iter().enumerate().fold(
-                0u64,
-                |acc, (bit, w)| if *w > 0 { acc | (1 << bit) } else { acc },
-            );
+        let simhash = features.simhash();
 
         Self {
             structure: short_hex(&blake3::hash(&structure)),
-            content: short_hex(&blake3::hash(&content)),
+            content: short_hex(&blake3::hash(content.as_bytes())),
             simhash: format!("{simhash:016x}"),
         }
     }
@@ -144,21 +118,78 @@ fn feature_hash(parts: &[&[u8]]) -> u64 {
     h ^ (h >> 31)
 }
 
-/// Keys are already well-mixed hashes, so the map can use them directly.
-#[derive(Default)]
-struct PrehashedHasher(u64);
-
-impl Hasher for PrehashedHasher {
-    fn finish(&self) -> u64 {
-        self.0
+/// `SPREAD[b]` has byte `i` set to bit `i` of `b`.
+const SPREAD: [u64; 256] = {
+    let mut table = [0u64; 256];
+    let mut b = 0;
+    while b < 256 {
+        let mut i = 0;
+        while i < 8 {
+            if b & (1 << i) != 0 {
+                table[b] |= 1 << (8 * i);
+            }
+            i += 1;
+        }
+        b += 1;
     }
-    fn write(&mut self, bytes: &[u8]) {
-        for b in bytes {
-            self.0 = (self.0 << 8) | u64::from(*b);
+    table
+};
+
+/// For each of the 64 bit positions, how many added hashes have that bit
+/// set. Hashes are tallied eight positions per `u64` in byte-wide counters,
+/// which are folded into `ones` before they can overflow.
+struct BitCounts {
+    packed: [u64; 8],
+    pending: u32,
+    ones: [u64; 64],
+    total: u64,
+}
+
+impl Default for BitCounts {
+    fn default() -> Self {
+        Self {
+            packed: [0; 8],
+            pending: 0,
+            ones: [0; 64],
+            total: 0,
         }
     }
-    fn write_u64(&mut self, n: u64) {
-        self.0 = n;
+}
+
+impl BitCounts {
+    fn add(&mut self, hash: u64) {
+        for (i, lane) in self.packed.iter_mut().enumerate() {
+            *lane += SPREAD[((hash >> (8 * i)) & 0xff) as usize];
+        }
+        self.total += 1;
+        self.pending += 1;
+        if self.pending == 255 {
+            self.fold();
+        }
+    }
+
+    fn fold(&mut self) {
+        for (i, lane) in self.packed.iter_mut().enumerate() {
+            for j in 0..8 {
+                self.ones[8 * i + j] += (*lane >> (8 * j)) & 0xff;
+            }
+            *lane = 0;
+        }
+        self.pending = 0;
+    }
+
+    /// Bit `i` is set when more than half of the hashes have it set: the
+    /// sign of the classic simhash weight `ones - (total - ones)`.
+    fn simhash(mut self) -> u64 {
+        self.fold();
+        let total = self.total;
+        self.ones.iter().enumerate().fold(0, |acc, (bit, &ones)| {
+            if 2 * ones > total {
+                acc | (1 << bit)
+            } else {
+                acc
+            }
+        })
     }
 }
 
@@ -171,6 +202,39 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    /// The weighting the packed counters replace.
+    fn simhash_reference(hashes: &[u64]) -> u64 {
+        let mut weights = [0i64; 64];
+        for hash in hashes {
+            for (bit, weight) in weights.iter_mut().enumerate() {
+                *weight += if hash & (1 << bit) != 0 { 1 } else { -1 };
+            }
+        }
+        weights.iter().enumerate().fold(
+            0,
+            |acc, (bit, w)| if *w > 0 { acc | (1 << bit) } else { acc },
+        )
+    }
+
+    #[test]
+    fn bit_counts_match_the_weighted_sum() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        for len in [0usize, 1, 2, 3, 254, 255, 256, 511, 1000, 5000] {
+            let hashes: Vec<u64> = (0..len)
+                .map(|i| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    // Repeats and skewed bits, like real pages.
+                    if i % 3 == 0 { state | 0xff00 } else { state }
+                })
+                .collect();
+            let mut counts = BitCounts::default();
+            hashes.iter().for_each(|&h| counts.add(h));
+            assert_eq!(counts.simhash(), simhash_reference(&hashes), "len {len}");
+        }
+    }
 
     fn listing(items: &[&str]) -> String {
         let lis: String = items
