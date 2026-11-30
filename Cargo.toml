@@ -75,6 +75,12 @@ lto = "thin"
 codegen-units = 1
 strip = true
 
+# Maximum optimization for distributed binaries: whole-program LTO. Slower to
+# build than `release`; combine with `make pgo` for the fastest binary.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+
 # Fast-to-build profile for local benchmarking iterations.
 [profile.bench-fast]
 inherits = "release"
