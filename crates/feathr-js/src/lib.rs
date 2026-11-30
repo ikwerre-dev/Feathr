@@ -135,13 +135,9 @@ const MAX_ERRORS: usize = 50;
 
 /// True when the document contains at least one script Feathr would run.
 pub fn has_scripts(doc: &Document) -> bool {
-    doc.query(doc.document_id(), "script", false)
-        .map(|scripts| {
-            scripts
-                .into_iter()
-                .any(|id| script_kind(doc, id) != ScriptKind::Skip)
-        })
-        .unwrap_or(false)
+    doc.elements_by_tag("script")
+        .into_iter()
+        .any(|id| script_kind(doc, id) != ScriptKind::Skip)
 }
 
 #[derive(Debug, PartialEq, Eq)]
