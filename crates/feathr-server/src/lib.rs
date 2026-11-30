@@ -8,28 +8,125 @@
 //! | POST   | `/v1/plans`            | Store a plan for a page signature     |
 //! | GET    | `/v1/plans/{structure}`| Read a stored plan                    |
 //! | POST   | `/v1/screenshot`       | Render a page to PNG                  |
+//! | POST   | `/v1/run`              | Open a page and run steps on it       |
+//! | POST   | `/v1/sessions`         | Start a live session (optionally open a URL) |
+//! | POST   | `/v1/sessions/{id}/steps` | Run one step in a session          |
+//! | DELETE | `/v1/sessions/{id}`    | End a session                         |
+//!
+//! Steps are JSON objects tagged by `action` (`goto`, `click`, `type`,
+//! `fill`, `select`, `check`, `press`, `submit`, `wait`, `eval`, `extract`,
+//! `snapshot`, `screenshot`, `back`, …). Screenshots taken by steps come
+//! back base64-encoded in `png_base64`.
 //!
 //! The server fetches arbitrary URLs on behalf of its callers, so it must
 //! not be exposed to untrusted networks. It binds to localhost by default and
 //! deliberately sends no CORS headers.
 
+use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
 use std::net::SocketAddr;
-use std::time::Instant;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
-use axum::extract::{Path, State};
+use axum::extract::{FromRef, Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use feathr::{Browser, Error, Extract, FetchError, PageReport, ScreenshotOptions, Signature};
+use base64::Engine;
+use feathr::{
+    Browser, Error, Extract, FetchError, PageReport, ScreenshotOptions, Session, Signature, Step,
+    StepResult, Wait,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 /// Largest number of URLs accepted by one `/v1/batch` request.
 pub const MAX_BATCH: usize = 1000;
 
+/// Most live sessions at once.
+pub const MAX_SESSIONS: usize = 16;
+/// Sessions unused for this long are ended.
+pub const SESSION_IDLE: Duration = Duration::from_secs(600);
+
+#[derive(Clone)]
+struct AppState {
+    browser: Browser,
+    sessions: Arc<Sessions>,
+}
+
+impl FromRef<AppState> for Browser {
+    fn from_ref(state: &AppState) -> Self {
+        state.browser.clone()
+    }
+}
+
+/// Live sessions by id. Idle ones are dropped whenever the map is used,
+/// which ends their threads.
+#[derive(Default)]
+struct Sessions(Mutex<HashMap<String, (Session, Instant)>>);
+
+impl Sessions {
+    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, (Session, Instant)>> {
+        let mut map = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        map.retain(|_, (_, used)| used.elapsed() < SESSION_IDLE);
+        map
+    }
+
+    fn insert(&self, session: Session) -> Result<String, ApiError> {
+        let mut map = self.map();
+        if map.len() >= MAX_SESSIONS {
+            return Err(ApiError {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                body: ApiErrorBody {
+                    code: "too_many_sessions",
+                    message: format!("at most {MAX_SESSIONS} sessions; end one first"),
+                },
+            });
+        }
+        let id = session_id();
+        map.insert(id.clone(), (session, Instant::now()));
+        Ok(id)
+    }
+
+    fn get(&self, id: &str) -> Result<Session, ApiError> {
+        let mut map = self.map();
+        let (session, used) = map.get_mut(id).ok_or_else(session_not_found)?;
+        *used = Instant::now();
+        Ok(session.clone())
+    }
+
+    fn remove(&self, id: &str) -> bool {
+        self.map().remove(id).is_some()
+    }
+}
+
+/// 128 random bits from the standard library's per-process random keys.
+fn session_id() -> String {
+    let random = || {
+        std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish()
+    };
+    format!("{:016x}{:016x}", random(), random())
+}
+
+fn session_not_found() -> ApiError {
+    ApiError {
+        status: StatusCode::NOT_FOUND,
+        body: ApiErrorBody {
+            code: "session_not_found",
+            message: "no such session (it may have expired)".into(),
+        },
+    }
+}
+
 /// Builds the API router around a browser.
 pub fn router(browser: Browser) -> Router {
+    let state = AppState {
+        browser,
+        sessions: Arc::default(),
+    };
     Router::new()
         .route("/health", get(health))
         .route("/v1/open", post(open))
@@ -37,7 +134,11 @@ pub fn router(browser: Browser) -> Router {
         .route("/v1/plans", post(store_plan))
         .route("/v1/plans/{structure}", get(load_plan))
         .route("/v1/screenshot", post(screenshot))
-        .with_state(browser)
+        .route("/v1/run", post(run))
+        .route("/v1/sessions", post(start_session))
+        .route("/v1/sessions/{id}/steps", post(session_step))
+        .route("/v1/sessions/{id}", delete(end_session))
+        .with_state(state)
 }
 
 /// Serves the API until the process is stopped.
@@ -228,6 +329,98 @@ async fn screenshot(
     Ok(response)
 }
 
+/// Request body for `/v1/run`.
+#[derive(Debug, Deserialize)]
+pub struct RunRequest {
+    /// URL to open first.
+    pub url: String,
+    /// Steps to run after it loads.
+    #[serde(default)]
+    pub steps: Vec<Step>,
+    /// How long to let the first page run.
+    #[serde(flatten)]
+    pub wait: Wait,
+}
+
+/// A step result as JSON, with any screenshot inlined as base64.
+fn step_json(mut result: StepResult) -> serde_json::Value {
+    let png = result.png.take();
+    let mut json = serde_json::to_value(&result).unwrap_or_default();
+    if let Some(png) = png {
+        json["png_base64"] = base64::engine::general_purpose::STANDARD.encode(png).into();
+    }
+    json
+}
+
+async fn run(
+    State(browser): State<Browser>,
+    Json(req): Json<RunRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let report = browser.run(&req.url, &req.wait, req.steps).await?;
+    Ok(Json(json!({
+        "ok": report.ok,
+        "url": report.url,
+        "title": report.title,
+        "steps": report.steps.into_iter().map(step_json).collect::<Vec<_>>(),
+        "total_ms": report.total_ms,
+    })))
+}
+
+/// Request body for `POST /v1/sessions`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct SessionRequest {
+    /// URL to open right away.
+    pub url: Option<String>,
+    /// How long to let it run.
+    #[serde(flatten)]
+    pub wait: Wait,
+}
+
+async fn start_session(
+    State(state): State<AppState>,
+    body: Option<Json<SessionRequest>>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let session = state.browser.session()?;
+    let id = state.sessions.insert(session.clone())?;
+    let opened = match req.url {
+        Some(url) => Some(step_json(
+            session
+                .step(Step::Goto {
+                    url,
+                    wait: req.wait,
+                })
+                .await,
+        )),
+        None => None,
+    };
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "id": id, "step": opened })),
+    ))
+}
+
+async fn session_step(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(step): Json<Step>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let session = state.sessions.get(&id)?;
+    Ok(Json(step_json(session.step(step).await)))
+}
+
+async fn end_session(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    if state.sessions.remove(&id) {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(session_not_found())
+    }
+}
+
 async fn store_plan(State(browser): State<Browser>, Json(req): Json<PlanRequest>) -> StatusCode {
     browser.plans().insert(&req.signature, req.plan);
     StatusCode::NO_CONTENT
@@ -286,6 +479,87 @@ mod tests {
             serde_json::from_slice(&bytes).unwrap()
         };
         (status, json)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn run_logs_in_and_returns_screenshots() {
+        let server = FixtureServer::start().await;
+        let (status, body) = call(
+            &app(),
+            "POST",
+            "/v1/run",
+            json!({
+                "url": server.url("/login").as_str(),
+                "steps": [
+                    { "action": "fill", "selector": "[name=user]", "text": "ada" },
+                    { "action": "fill", "selector": "[name=pass]", "text": "secret" },
+                    { "action": "click", "selector": "text=Sign in" },
+                    { "action": "screenshot", "width": 320, "height": 200 },
+                ],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["ok"], true, "{body:#}");
+        assert_eq!(body["title"], "Account");
+        let shot = &body["steps"][4];
+        assert_eq!(shot["screenshot"]["width"], 320);
+        assert!(
+            shot["png_base64"]
+                .as_str()
+                .unwrap()
+                .starts_with("iVBORw0KGgo")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sessions_keep_a_page_alive_between_steps() {
+        let server = FixtureServer::start().await;
+        let app = app();
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/v1/sessions",
+            json!({ "url": server.url("/app").as_str(), "wait_for": "#add" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(body["step"]["title"], "App ready");
+        let id = body["id"].as_str().unwrap().to_owned();
+        let steps = format!("/v1/sessions/{id}/steps");
+
+        let (_, typed) = call(
+            &app,
+            "POST",
+            &steps,
+            json!({ "action": "type", "selector": "#new", "text": "Ship it\n" }),
+        )
+        .await;
+        assert_eq!(typed["ok"], true, "{typed:#}");
+        let (_, todos) = call(
+            &app,
+            "POST",
+            &steps,
+            json!({ "action": "extract", "selectors": ["li.todo"] }),
+        )
+        .await;
+        assert_eq!(todos["matches"]["li.todo"][1]["text"], "Ship it");
+
+        let (_, failed) = call(
+            &app,
+            "POST",
+            &steps,
+            json!({ "action": "click", "selector": "#nope" }),
+        )
+        .await;
+        assert_eq!(failed["ok"], false);
+        assert_eq!(failed["error"]["code"], "element_not_found");
+
+        let (status, _) = call(&app, "DELETE", &format!("/v1/sessions/{id}"), json!(null)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, body) = call(&app, "POST", &steps, json!({ "action": "scroll" })).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"]["code"], "session_not_found");
     }
 
     #[tokio::test]
