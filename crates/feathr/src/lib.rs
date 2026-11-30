@@ -30,7 +30,7 @@ pub use report::{
 };
 
 pub use feathr_dom::{Document, DomError, ElementData, Link, NodeId, Visit};
-pub use feathr_js::{ConsoleLine, JsConfig, JsReport};
+pub use feathr_js::{ConsoleLine, JsConfig, JsReport, Wait, WaitUntil};
 pub use feathr_net::{FetchConfig, FetchError};
 pub use feathr_signature::{CacheHit, PlanCache, Signature};
 

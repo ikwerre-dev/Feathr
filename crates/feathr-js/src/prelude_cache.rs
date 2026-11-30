@@ -1,12 +1,15 @@
-//! Loads the DOM prelude from bytecode compiled once per process.
+//! Loads the DOM prelude, and its lazily loaded parts, from bytecode
+//! compiled once per process.
 //!
 //! Parsing the ~50 KB prelude costs about 2 ms, which would otherwise be paid
-//! by every page that runs JavaScript. The prelude is compiled to QuickJS
+//! by every page that runs JavaScript. Each chunk is compiled to QuickJS
 //! bytecode the first time it is needed and every later page loads the
-//! bytecode instead.
+//! bytecode instead. Loading still costs time in proportion to the
+//! bytecode's size, so code most pages never run (automation, rarely used
+//! Web APIs) lives in separate chunks that are loaded on first use.
 //!
 //! This is the one place in Feathr that uses `unsafe`, so the rule is kept
-//! narrow: only bytecode produced by this same process, from the prelude
+//! narrow: only bytecode produced by this same process, from sources
 //! embedded in this binary, is ever loaded. Bytecode from anywhere else
 //! (files, network, pages) must never reach `Module::load`.
 
@@ -17,11 +20,51 @@ use rquickjs::{CatchResultExt, Context, Ctx, Module, Runtime};
 
 use crate::PRELUDE;
 
-const MODULE_NAME: &str = "feathr:prelude";
+/// A piece of the prelude.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Chunk {
+    /// The DOM and browser globals, run before every page.
+    Prelude,
+    /// Clicking, typing and form submission (`automation.js`).
+    Automation,
+    /// AbortController, FormData, TextEncoder, TextDecoder (`webapis.js`).
+    WebApis,
+}
 
-static BYTECODE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+impl Chunk {
+    /// The chunk a page asks for by name, if there is one.
+    pub(crate) fn named(name: &str) -> Option<Self> {
+        match name {
+            "automation" => Some(Self::Automation),
+            "webapis" => Some(Self::WebApis),
+            _ => None,
+        }
+    }
 
-fn compile() -> Option<Vec<u8>> {
+    fn module_name(self) -> &'static str {
+        match self {
+            Self::Prelude => "feathr:prelude",
+            Self::Automation => "feathr:automation",
+            Self::WebApis => "feathr:webapis",
+        }
+    }
+
+    fn source(self) -> &'static str {
+        match self {
+            Self::Prelude => PRELUDE,
+            Self::Automation => include_str!("automation.js"),
+            Self::WebApis => include_str!("webapis.js"),
+        }
+    }
+
+    fn cache(self) -> &'static OnceLock<Option<Vec<u8>>> {
+        static CACHES: [OnceLock<Option<Vec<u8>>>; 3] =
+            [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+        &CACHES[self as usize]
+    }
+}
+
+fn compile(chunk: Chunk) -> Option<Vec<u8>> {
     let runtime = Runtime::new().ok()?;
     let context = Context::full(&runtime).ok()?;
     // Source text and line tables are not needed at runtime: stripping them
@@ -32,31 +75,31 @@ fn compile() -> Option<Vec<u8>> {
         ..WriteOptions::default()
     };
     context.with(|ctx| {
-        Module::declare(ctx, MODULE_NAME, PRELUDE)
+        Module::declare(ctx, chunk.module_name(), chunk.source())
             .ok()?
             .write(options)
             .ok()
     })
 }
 
-/// Evaluates the prelude in `ctx`, from cached bytecode when available.
-pub(crate) fn evaluate(ctx: &Ctx<'_>) -> Result<(), String> {
-    let module = match BYTECODE.get_or_init(compile) {
+/// Evaluates a chunk in `ctx`, from cached bytecode when available.
+pub(crate) fn evaluate(ctx: &Ctx<'_>, chunk: Chunk) -> Result<(), String> {
+    let module = match chunk.cache().get_or_init(|| compile(chunk)) {
         #[allow(unsafe_code)]
         // SAFETY: the bytes were produced by `Module::write` in this process
-        // from the trusted, embedded prelude with the same QuickJS build, so
+        // from a trusted, embedded source with the same QuickJS build, so
         // they are well-formed bytecode for this engine.
         Some(bytes) => unsafe { Module::load(ctx.clone(), bytes) },
-        None => Module::declare(ctx.clone(), MODULE_NAME, PRELUDE),
+        None => Module::declare(ctx.clone(), chunk.module_name(), chunk.source()),
     };
     let (_, promise) = module
         .and_then(Module::eval)
         .catch(ctx)
-        .map_err(|e| format!("prelude failed: {e}"))?;
+        .map_err(|e| format!("{} failed: {e}", chunk.module_name()))?;
     promise
         .finish::<()>()
         .catch(ctx)
-        .map_err(|e| format!("prelude failed: {e}"))
+        .map_err(|e| format!("{} failed: {e}", chunk.module_name()))
 }
 
 #[cfg(test)]
@@ -67,7 +110,11 @@ mod probe {
     #[test]
     #[ignore = "timing probe, run manually"]
     fn probe_load_vs_eval() {
-        let bytes = BYTECODE.get_or_init(compile).clone().unwrap();
+        let bytes = Chunk::Prelude
+            .cache()
+            .get_or_init(|| compile(Chunk::Prelude))
+            .clone()
+            .unwrap();
         let (mut load, mut eval) = (Vec::new(), Vec::new());
         for _ in 0..50 {
             let rt = Runtime::new().unwrap();

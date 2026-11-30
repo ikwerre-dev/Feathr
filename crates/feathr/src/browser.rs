@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use feathr_dom::Document;
-use feathr_js::{JsConfig, JsReport, ResourceLoader};
+use feathr_js::{JsConfig, JsReport, ResourceLoader, Wait};
 use feathr_net::{FetchConfig, Fetcher};
 use feathr_signature::{PlanCache, Signature};
 use tokio::runtime::Handle;
@@ -62,27 +62,27 @@ impl Default for BrowserConfig {
     }
 }
 
-struct Inner {
-    fetcher: Fetcher,
-    limiter: Semaphore,
+pub(crate) struct Inner {
+    pub(crate) fetcher: Fetcher,
+    pub(crate) limiter: Semaphore,
     /// JavaScript is CPU-bound: more engines than cores only adds memory
     /// and contention, so engines are limited to the core count.
-    js_limiter: Semaphore,
+    pub(crate) js_limiter: Semaphore,
     /// Same reasoning for layout and painting.
-    render_limiter: Semaphore,
-    plans: PlanCache<serde_json::Value>,
-    plan_similarity: f32,
-    javascript: bool,
-    js: JsConfig,
-    screenshots: crate::screenshot_cache::ScreenshotCache,
-    pages: crate::page_cache::PageCache,
+    pub(crate) render_limiter: Semaphore,
+    pub(crate) plans: PlanCache<serde_json::Value>,
+    pub(crate) plan_similarity: f32,
+    pub(crate) javascript: bool,
+    pub(crate) js: JsConfig,
+    pub(crate) screenshots: crate::screenshot_cache::ScreenshotCache,
+    pub(crate) pages: crate::page_cache::PageCache,
 }
 
 /// A headless browser. Cheap to clone; clones share connections, the
 /// concurrency limit and the plan cache.
 #[derive(Clone)]
 pub struct Browser {
-    inner: Arc<Inner>,
+    pub(crate) inner: Arc<Inner>,
 }
 
 impl std::fmt::Debug for Browser {
@@ -144,9 +144,9 @@ impl Page {
 
 /// Loads page subresources from the JavaScript thread by blocking on the
 /// shared async fetcher.
-struct NetLoader {
-    fetcher: Fetcher,
-    runtime: Handle,
+pub(crate) struct NetLoader {
+    pub(crate) fetcher: Fetcher,
+    pub(crate) runtime: Handle,
 }
 
 impl ResourceLoader for NetLoader {
@@ -213,6 +213,21 @@ impl Browser {
     /// Pages without runnable scripts never start a JavaScript engine, so
     /// static pages cost the same with JavaScript enabled.
     pub async fn open_with(&self, url: &str, javascript: bool) -> Result<Page, Error> {
+        self.open_waiting(url, javascript, &Wait::default()).await
+    }
+
+    /// Like [`Browser::open_with`], letting the page run as `wait` asks:
+    /// stop right after `load`, or run until a selector appears.
+    pub async fn open_waiting(
+        &self,
+        url: &str,
+        javascript: bool,
+        wait: &Wait,
+    ) -> Result<Page, Error> {
+        if let Some(css) = &wait.wait_for {
+            // Fail before fetching rather than after running the page.
+            Document::parse("", None).count(css)?;
+        }
         let parsed = Url::parse(url).map_err(|err| Error::InvalidUrl {
             url: url.to_owned(),
             reason: err.to_string(),
@@ -224,11 +239,9 @@ impl Browser {
         let _permit = self.inner.limiter.acquire().await.ok();
         let response = self.inner.fetcher.get(&parsed).await?;
 
-        let cache_key = self
-            .inner
-            .pages
-            .enabled()
-            .then(|| crate::page_cache::key(response.url.as_str(), &response.body, javascript));
+        let cache_key = self.inner.pages.enabled().then(|| {
+            crate::page_cache::key(response.url.as_str(), &response.body, javascript, wait)
+        });
         if let Some(content) = cache_key.as_ref().and_then(|k| self.inner.pages.get(k)) {
             return Ok(Page {
                 url: url.to_owned(),
@@ -258,8 +271,9 @@ impl Browser {
                 runtime: Handle::current(),
             };
             let config = self.inner.js.clone();
+            let wait = wait.clone();
             let (doc, report) = tokio::task::spawn_blocking(move || {
-                feathr_js::run_page(document, Box::new(loader), &config)
+                feathr_js::run_page(document, Box::new(loader), &config, &wait)
             })
             .await
             .unwrap_or_else(|err| std::panic::resume_unwind(err.into_panic()));
@@ -307,7 +321,11 @@ impl Browser {
     pub async fn report(&self, url: &str, extract: &Extract) -> Result<PageReport, Error> {
         let started = Instant::now();
         let page = self
-            .open_with(url, extract.js.unwrap_or(self.inner.javascript))
+            .open_waiting(
+                url,
+                extract.js.unwrap_or(self.inner.javascript),
+                &extract.wait,
+            )
             .await?;
         let mut report = self.build_report(&page, extract)?;
         report.timings.total_ms = ms(started.elapsed());
@@ -357,7 +375,11 @@ impl Browser {
     ) -> Result<ScreenshotResult, Error> {
         let started = Instant::now();
         let page = self
-            .open_with(url, options.js.unwrap_or(self.inner.javascript))
+            .open_waiting(
+                url,
+                options.js.unwrap_or(self.inner.javascript),
+                &options.wait,
+            )
             .await?;
 
         // Cache lookup: the key combines the post-JS content hash (the
@@ -497,9 +519,9 @@ fn cores() -> usize {
 }
 
 /// Loads screenshot subresources concurrently from the rendering thread.
-struct BatchFetcher {
-    fetcher: Fetcher,
-    runtime: Handle,
+pub(crate) struct BatchFetcher {
+    pub(crate) fetcher: Fetcher,
+    pub(crate) runtime: Handle,
 }
 
 impl feathr_render::ResourceFetcher for BatchFetcher {
@@ -524,7 +546,7 @@ impl feathr_render::ResourceFetcher for BatchFetcher {
     }
 }
 
-fn ms(duration: Duration) -> f64 {
+pub(crate) fn ms(duration: Duration) -> f64 {
     (duration.as_secs_f64() * 1e6).round() / 1e3
 }
 
@@ -559,6 +581,7 @@ mod tests {
             links: true,
             text: true,
             js: None,
+            wait: Wait::default(),
         };
         let report = browser()
             .report(server.url("/article").as_str(), &extract)
@@ -699,6 +722,7 @@ mod tests {
                 ..Default::default()
             },
             js: None,
+            wait: Wait::default(),
         };
         let shot = browser()
             .screenshot(server.url("/spa").as_str(), &options)
@@ -722,6 +746,7 @@ mod tests {
                 ..Default::default()
             },
             js: None,
+            wait: Wait::default(),
         };
         let browser = browser();
         let first = browser
@@ -773,6 +798,7 @@ mod tests {
                 ..Default::default()
             },
             js: None,
+            wait: Wait::default(),
         };
         let first = browser
             .screenshot(server.url("/spa").as_str(), &options)
@@ -847,6 +873,40 @@ mod tests {
             .unwrap();
         assert!(!again.cached);
         assert_eq!(b.page_cache_len(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reports_can_wait_for_module_rendered_content() {
+        let server = FixtureServer::start().await;
+        let extract = Extract {
+            selectors: vec!["li.todo".into()],
+            wait: Wait {
+                wait_for: Some("li.todo".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let report = browser()
+            .report(server.url("/app").as_str(), &extract)
+            .await
+            .unwrap();
+        let js = report.js.as_ref().unwrap();
+        assert!(js.errors.is_empty(), "{:?}", js.errors);
+        assert_eq!(js.wait_for_found, Some(true));
+        assert_eq!(report.matches["li.todo"][0].text, "Write tests");
+
+        let bad = Extract {
+            wait: Wait {
+                wait_for: Some("[[".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let err = browser()
+            .report(server.url("/app").as_str(), &bad)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "invalid_selector");
     }
 
     #[tokio::test]

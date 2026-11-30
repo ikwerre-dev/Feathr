@@ -262,6 +262,17 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, state: Shared) -> Result<()> {
         }
     });
 
+    // Evaluates a lazily loaded part of the prelude (see `prelude_cache`).
+    api.set(
+        "load",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, name: String| -> Result<()> {
+            let chunk = crate::prelude_cache::Chunk::named(&name)
+                .ok_or_else(|| Exception::throw_type(&ctx, "unknown chunk"))?;
+            crate::prelude_cache::evaluate(&ctx, chunk)
+                .map_err(|message| Exception::throw_internal(&ctx, &message))
+        })?,
+    )?;
+
     ctx.globals().set("__feathr", api)?;
     Ok(())
 }

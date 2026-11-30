@@ -15,7 +15,12 @@ fn run_with(
     config: &JsConfig,
 ) -> (Document, JsReport) {
     let base = Url::parse("https://feathr.test/page").unwrap();
-    run_page(Document::parse(html, Some(&base)), loader, config)
+    run_page(
+        Document::parse(html, Some(&base)),
+        loader,
+        config,
+        &Wait::default(),
+    )
 }
 
 struct MapLoader(HashMap<String, String>);
@@ -180,12 +185,295 @@ fn external_and_inserted_scripts_load_through_the_loader() {
 }
 
 #[test]
-fn modules_and_data_scripts_are_skipped() {
-    let html =
-        r##"<script type="module">x()</script><script type="application/ld+json">{}</script>"##;
+fn data_and_nomodule_scripts_are_skipped() {
+    let html = r##"<script type="application/ld+json">{}</script><script nomodule>x()</script>"##;
     assert!(!has_scripts(&Document::parse(html, None)));
     let (_, report) = run(html);
     assert_eq!(report.scripts_run, 0);
+}
+
+#[test]
+fn modules_run_after_classic_scripts_and_import_relative_urls() {
+    let mut files = HashMap::new();
+    files.insert(
+        "https://feathr.test/js/app.js".to_owned(),
+        r#"import { label } from "./lib.js";
+           document.body.dataset.order += ",module:" + label;"#
+            .to_owned(),
+    );
+    files.insert(
+        "https://feathr.test/js/lib.js".to_owned(),
+        r#"export const label = "lib";"#.to_owned(),
+    );
+    let (doc, report) = run_with(
+        r##"<body data-order="start">
+        <script type="module" src="/js/app.js"></script>
+        <script type="module">document.body.dataset.order += ",inline";</script>
+        <script>document.body.dataset.order += ",classic";
+          document.addEventListener("DOMContentLoaded", () => document.body.dataset.order += ",ready");</script>
+        </body>"##,
+        Box::new(MapLoader(files)),
+        &JsConfig::default(),
+    );
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.scripts_run, 3);
+    assert_eq!(report.network_loads, 2);
+    assert_eq!(
+        doc.select_first("body").unwrap().unwrap().attrs["data-order"],
+        "start,classic,module:lib,inline,ready"
+    );
+}
+
+#[test]
+fn dynamic_import_works_from_classic_scripts() {
+    let mut files = HashMap::new();
+    files.insert(
+        "https://feathr.test/late.js".to_owned(),
+        "export default 42;".to_owned(),
+    );
+    let (doc, report) = run_with(
+        r##"<p id=out></p><script>
+        import("./late.js").then((m) => (document.getElementById("out").textContent = m.default));
+        </script>"##,
+        Box::new(MapLoader(files)),
+        &JsConfig::default(),
+    );
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(doc.select_first("#out").unwrap().unwrap().text, "42");
+}
+
+#[test]
+fn bare_specifiers_and_failed_modules_are_reported() {
+    let (_, report) = run(r##"<script type="module">import "react";</script>"##);
+    assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+    assert!(
+        report.errors[0].contains("import map"),
+        "{:?}",
+        report.errors
+    );
+}
+
+const DELAYED: &str = r##"<body><script>
+    setTimeout(() => document.body.innerHTML += "<p class=early>1</p>", 100);
+    setTimeout(() => document.body.innerHTML += "<p class=late>2</p>", 20000);
+    setTimeout(() => document.body.innerHTML += "<p class=last>3</p>", 30000);
+</script></body>"##;
+
+fn run_waiting(html: &str, wait: &Wait) -> (Document, JsReport) {
+    let base = Url::parse("https://feathr.test/page").unwrap();
+    run_page(
+        Document::parse(html, Some(&base)),
+        Box::new(NoNetwork),
+        &JsConfig::default(),
+        wait,
+    )
+}
+
+#[test]
+fn wait_until_load_skips_timers() {
+    let wait = Wait {
+        wait_until: WaitUntil::Load,
+        ..Default::default()
+    };
+    let (doc, report) = run_waiting(DELAYED, &wait);
+    assert_eq!(report.timers_run, 0);
+    assert_eq!(doc.select("p").unwrap().len(), 0);
+}
+
+#[test]
+fn wait_for_stops_as_soon_as_the_selector_appears() {
+    let wait = Wait {
+        wait_for: Some("p.late".into()),
+        wait_ms: Some(60_000),
+        ..Default::default()
+    };
+    let (doc, report) = run_waiting(DELAYED, &wait);
+    assert_eq!(report.wait_for_found, Some(true));
+    assert_eq!(report.timers_run, 2, "the 30 s timer never ran");
+    assert_eq!(doc.select("p.last").unwrap().len(), 0);
+}
+
+#[test]
+fn wait_for_reports_a_selector_that_never_appears() {
+    let wait = Wait {
+        wait_for: Some("p.never".into()),
+        ..Default::default()
+    };
+    let (_, report) = run_waiting(DELAYED, &wait);
+    assert_eq!(report.wait_for_found, Some(false));
+}
+
+#[test]
+fn wait_ms_extends_the_virtual_horizon() {
+    let (doc, _) = run_waiting(DELAYED, &Wait::default());
+    assert_eq!(doc.select("p").unwrap().len(), 1, "default horizon is 10 s");
+    let wait = Wait {
+        wait_ms: Some(40_000),
+        ..Default::default()
+    };
+    let (doc, _) = run_waiting(DELAYED, &wait);
+    assert_eq!(doc.select("p").unwrap().len(), 3);
+}
+
+fn live(html: &str) -> JsPage {
+    let base = Url::parse("https://feathr.test/shop/page").unwrap();
+    JsPage::load(
+        Document::parse(html, Some(&base)),
+        Box::new(NoNetwork),
+        &JsConfig::default(),
+        &Wait::default(),
+    )
+    .unwrap()
+}
+
+fn text_of(page: &JsPage, css: &str) -> String {
+    page.document()
+        .select_first(css)
+        .unwrap()
+        .map(|e| e.text)
+        .unwrap_or_default()
+}
+
+#[test]
+fn clicks_run_handlers_and_settle_timers() {
+    let mut page = live(
+        r##"<button id=more>More</button><ul></ul><script>
+        document.getElementById("more").addEventListener("click", () => {
+            setTimeout(() => document.querySelector("ul").innerHTML += "<li>new</li>", 500);
+        });
+        </script>"##,
+    );
+    page.act("click", Some("#more"), "").unwrap();
+    page.act("click", Some("text=more"), "").unwrap();
+    // An exact button beats an earlier exact link.
+    let page2 = live(r##"<a href="/login">Log in</a><form><button id=b>Log in</button></form>"##);
+    let found = page2.find("text=log in").unwrap();
+    assert_eq!(page2.document().tag_name(found), Some("button"));
+    assert_eq!(page.document().select("li").unwrap().len(), 2);
+    assert!(page.take_navigation().is_none());
+    let err = page.act("click", Some("#missing"), "").unwrap_err();
+    assert_eq!(err.code(), "element_not_found");
+}
+
+#[test]
+fn links_and_location_changes_become_navigations() {
+    let mut page = live(
+        r##"<a href="../cart?x=1">Cart</a><a href="#top">Top</a>
+        <a id=js href="#" onclick="event.preventDefault(); location.href = '/login'">Log in</a>"##,
+    );
+    page.act("click", Some("text=Top"), "").unwrap();
+    assert!(
+        page.take_navigation().is_none(),
+        "hash links stay on the page"
+    );
+    page.act("click", Some("text=Cart"), "").unwrap();
+    let nav = page.take_navigation().unwrap();
+    assert_eq!(nav.url.as_str(), "https://feathr.test/cart?x=1");
+    assert_eq!(nav.form, None);
+    page.act("click", Some("#js"), "").unwrap();
+    assert_eq!(
+        page.take_navigation().unwrap().url.as_str(),
+        "https://feathr.test/login"
+    );
+}
+
+#[test]
+fn history_push_state_is_not_a_navigation() {
+    let mut page = live(r##"<script>history.pushState({}, "", "/shop/item/3")</script>"##);
+    assert!(page.take_navigation().is_none());
+    assert_eq!(
+        page.eval("location.pathname").unwrap(),
+        serde_json::json!("/shop/item/3")
+    );
+}
+
+#[test]
+fn typing_fires_input_events_frameworks_can_see() {
+    let mut page = live(
+        r##"<input id=q name=q><p id=echo></p><script>
+        const q = document.getElementById("q");
+        // React tracks the value on the instance; typing must bypass it.
+        let tracked = "";
+        const proto = Object.getPrototypeOf(q);
+        const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+        Object.defineProperty(q, "value", {
+            get() { return desc.get.call(this); },
+            set(v) { tracked = String(v); desc.set.call(this, v); },
+        });
+        q.addEventListener("input", () => {
+            if (q.value !== tracked) document.getElementById("echo").textContent = q.value;
+        });
+        </script>"##,
+    );
+    page.act("type", Some("#q"), "shoes").unwrap();
+    assert_eq!(text_of(&page, "#echo"), "shoes");
+    page.act("fill", Some("#q"), "hats").unwrap();
+    assert_eq!(text_of(&page, "#echo"), "hats");
+    assert_eq!(
+        page.document().select_first("#q").unwrap().unwrap().attrs["value"],
+        "hats",
+        "the attribute follows so screenshots show the text"
+    );
+}
+
+#[test]
+fn forms_submit_as_get_or_post() {
+    let mut page = live(
+        r##"<form action="/search"><input name=q><select name=sort><option>new</option><option value=low>Cheapest</option></select>
+        <label><input type=checkbox name=stock> In stock</label><button>Go</button></form>
+        <form id=login method=post action="/login"><input name=user><input type=password name=pass></form>"##,
+    );
+    page.act("type", Some("[name=q]"), "red shoes").unwrap();
+    page.act("select", Some("[name=sort]"), "Cheapest").unwrap();
+    page.act("click", Some("text=In stock"), "").unwrap();
+    page.act("click", Some("text=Go"), "").unwrap();
+    let nav = page.take_navigation().unwrap();
+    assert_eq!(
+        nav.url.as_str(),
+        "https://feathr.test/search?q=red+shoes&sort=low&stock=on"
+    );
+
+    page.act("type", Some("[name=user]"), "ada").unwrap();
+    page.act("type", Some("[name=pass]"), "p&ss").unwrap();
+    page.act("press", Some("[name=pass]"), "Enter").unwrap();
+    let nav = page.take_navigation().unwrap();
+    assert_eq!(nav.url.as_str(), "https://feathr.test/login");
+    assert_eq!(nav.form.as_deref(), Some("user=ada&pass=p%26ss"));
+}
+
+#[test]
+fn prevented_submissions_stay_on_the_page() {
+    let mut page = live(
+        r##"<form><input name=q><button>Go</button></form><p id=out></p><script>
+        document.querySelector("form").addEventListener("submit", (e) => {
+            e.preventDefault();
+            document.getElementById("out").textContent = "handled";
+        });
+        </script>"##,
+    );
+    page.act("click", Some("button"), "").unwrap();
+    assert!(page.take_navigation().is_none());
+    assert_eq!(text_of(&page, "#out"), "handled");
+}
+
+#[test]
+fn eval_returns_json_and_awaits_promises() {
+    let mut page = live("<h1>Hi</h1>");
+    assert_eq!(
+        page.eval("({ title: document.querySelector('h1').textContent, n: 1 + 1 })")
+            .unwrap(),
+        serde_json::json!({ "title": "Hi", "n": 2 })
+    );
+    assert_eq!(
+        page.eval("new Promise((r) => setTimeout(() => r([1, 2]), 1000))")
+            .unwrap(),
+        serde_json::json!([1, 2])
+    );
+    assert_eq!(page.eval("undefined").unwrap(), serde_json::Value::Null);
+    assert_eq!(
+        page.eval("throw new Error('nope')").unwrap_err().code(),
+        "script_error"
+    );
 }
 
 #[test]
@@ -285,11 +573,38 @@ fn probe_prelude_eval() {
             bindings::install(&ctx, Rc::clone(&state)).unwrap();
             install.push(t.elapsed().as_micros());
             let t = Instant::now();
-            prelude_cache::evaluate(&ctx).unwrap();
+            prelude_cache::evaluate(&ctx, prelude_cache::Chunk::Prelude).unwrap();
             prelude.push(t.elapsed().as_micros());
         });
     }
     install.sort_unstable();
     prelude.sort_unstable();
     eprintln!("install {}us prelude {}us", install[25], prelude[25]);
+}
+
+#[test]
+fn lazily_loaded_web_apis_work() {
+    let (doc, report) = run(
+        r##"<form id=f><input name=q value="a b"><input type=checkbox name=c checked></form>
+        <p id=out></p><script>
+        const data = new FormData(document.getElementById("f"));
+        const bytes = new TextEncoder().encode("héllo");
+        const c = new AbortController();
+        let aborted = false;
+        c.signal.addEventListener("abort", () => (aborted = true));
+        c.abort();
+        document.getElementById("out").textContent = [
+            [...data].map((p) => p.join("=")).join("&"),
+            bytes.length,
+            new TextDecoder().decode(bytes),
+            aborted,
+            typeof __feathr_withInternals,
+        ].join("|");
+    </script>"##,
+    );
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(
+        doc.select_first("#out").unwrap().unwrap().text,
+        "q=a b&c=on|6|héllo|true|undefined"
+    );
 }

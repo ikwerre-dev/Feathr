@@ -65,19 +65,65 @@
   }
   class UIEvent extends Event {}
   class MouseEvent extends UIEvent {}
+  // A function, not a table: a table would be built on every page.
+  function keyCodeOf(key) {
+    switch (key) {
+      case "Backspace": return 8;
+      case "Tab": return 9;
+      case "Enter": return 13;
+      case "Escape": return 27;
+      case " ": return 32;
+      case "ArrowLeft": return 37;
+      case "ArrowUp": return 38;
+      case "ArrowRight": return 39;
+      case "ArrowDown": return 40;
+      case "Delete": return 46;
+      default: return key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0;
+    }
+  }
   class KeyboardEvent extends UIEvent {
     constructor(type, init = {}) {
       super(type, init);
       this.key = init.key ?? "";
       this.code = init.code ?? "";
+      this.keyCode = this.which = init.keyCode ?? keyCodeOf(this.key);
+      this.charCode = type === "keypress" && this.key.length === 1 ? this.key.charCodeAt(0) : 0;
+      for (const k of ["altKey", "ctrlKey", "metaKey", "shiftKey", "repeat"]) this[k] = !!init[k];
     }
   }
   class FocusEvent extends UIEvent {}
-  class InputEvent extends UIEvent {}
+  class InputEvent extends UIEvent {
+    constructor(type, init = {}) {
+      super(type, init);
+      this.data = init.data ?? null;
+      this.inputType = init.inputType ?? "";
+    }
+  }
+
+  // Inline handlers (`onclick="…"`), compiled once per element and source.
+  let inlineHandlers = null;
+  function inlineHandler(target, type) {
+    if (typeof target.getAttribute !== "function") return null;
+    const code = target.getAttribute("on" + type);
+    if (!code) return null;
+    inlineHandlers ??= new WeakMap();
+    let m = inlineHandlers.get(target);
+    if (!m) inlineHandlers.set(target, (m = new Map()));
+    const key = type + "\0" + code;
+    if (!m.has(key)) {
+      try {
+        m.set(key, new Function("event", code));
+      } catch (e) {
+        reportError(e);
+        m.set(key, null);
+      }
+    }
+    return m.get(key);
+  }
 
   function invoke(target, event) {
     event.currentTarget = target;
-    const handler = target["on" + event.type];
+    const handler = target["on" + event.type] ?? inlineHandler(target, event.type);
     if (typeof handler === "function") {
       try {
         if (handler.call(target, event) === false) event.preventDefault();
@@ -655,7 +701,7 @@
       this.dispatchEvent(new FocusEvent("blur"));
     }
     click() {
-      this.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+      automation().activate(this);
     }
     attachShadow() {
       const root = document.createElement("div");
@@ -865,9 +911,11 @@
     get length() {
       return this.elements.length;
     }
-    submit() {}
-    requestSubmit() {
-      this.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    submit() {
+      automation().submitForm(this, null, false);
+    }
+    requestSubmit(submitter) {
+      automation().submitForm(this, submitter ?? null, true);
     }
     reset() {}
     checkValidity() {
@@ -910,7 +958,15 @@
     load() {}
   }
 
+  class SVGElement extends Element {}
+  class SVGSVGElement extends SVGElement {}
+  class MathMLElement extends Element {}
+
+  // Only the root: SVG children wrap as HTMLElement. A table entry per
+  // SVG tag, or a regex test per element, costs every page time.
   const ELEMENT_CLASSES = {
+    svg: SVGSVGElement,
+    math: MathMLElement,
     a: HTMLAnchorElement,
     script: HTMLScriptElement,
     img: HTMLImageElement,
@@ -1216,7 +1272,8 @@
       },
       set(v) {
         if (f === "href") {
-          const parts = F.urlParts(String(v));
+          // `location.href = "/login"` resolves against the document.
+          const parts = F.urlParts(this === location ? (F.resolve(String(v), this._href) ?? String(v)) : String(v));
           if (parts) URL_FIELDS.forEach((g, i) => (this["_" + g] = parts[i]));
         } else if (f !== "origin") {
           let val = String(v);
@@ -1231,7 +1288,18 @@
   const location = new URL(F.baseUrl());
   location.assign = (u) => (location.href = new URL(u, location.href).href);
   location.replace = location.assign;
-  location.reload = () => {};
+  location.reload = () => {
+    pendingNav = { url: location.href, body: null };
+  };
+  // The page itself never leaves: link clicks, form submissions and
+  // `location` changes are recorded and the caller decides whether to load
+  // the next document. `docHref` is the URL of the current document.
+  let pendingNav = null;
+  let docHref = location.href;
+  const stripHash = (u) => {
+    const i = u.indexOf("#");
+    return i < 0 ? u : u.slice(0, i);
+  };
 
   // ------------------------------------------------------ timers & clock
   let vnow = 0;
@@ -1478,7 +1546,72 @@
 
   const window = globalThis;
   const windowTarget = new EventTarget();
+  // Lazily loaded parts of the prelude (automation.js, webapis.js). Each is
+  // evaluated by native code on first use and hands its API back through
+  // these internals, which are only reachable while it loads.
+  const loaded = {};
+  const internals = () => ({
+    wrap,
+    document,
+    window,
+    location,
+    URL,
+    Event,
+    MouseEvent,
+    KeyboardEvent,
+    InputEvent,
+    EventTarget,
+    reportError,
+    stripHash,
+    activeElement: () => activeElement,
+    setNav: (nav) => (pendingNav = nav),
+    setDocHref: (href) => (docHref = href),
+    automation: () => automation(),
+    provide: (name, api) => {
+      loaded[name] = api;
+      for (const [k, real] of Object.entries(api)) {
+        const stub = lazyStubs[k];
+        if (stub) {
+          Object.setPrototypeOf(stub.prototype, real.prototype);
+          Object.setPrototypeOf(stub, real);
+        }
+      }
+    },
+  });
+  function chunk(name) {
+    if (!(name in loaded)) {
+      globalThis.__feathr_withInternals = (fn) => fn(internals());
+      try {
+        F.load(name);
+      } finally {
+        delete globalThis.__feathr_withInternals;
+      }
+    }
+    return loaded[name];
+  }
+  const automation = () => chunk("automation");
+  // Stand-ins for the classes in webapis.js. Constructing one loads the
+  // chunk; the stand-in's prototype then inherits the real one, so
+  // `instanceof` and subclasses work.
+  const lazyStubs = {};
+  function lazyClass(name) {
+    const stub = function (...args) {
+      if (!new.target) throw new TypeError(`Failed to construct '${name}': use 'new'`);
+      return Reflect.construct(chunk("webapis")[name], args, new.target);
+    };
+    lazyStubs[name] = stub;
+    return stub;
+  }
+
   const globals = {
+    AbortController: lazyClass("AbortController"),
+    AbortSignal: lazyClass("AbortSignal"),
+    FormData: lazyClass("FormData"),
+    TextEncoder: lazyClass("TextEncoder"),
+    TextDecoder: lazyClass("TextDecoder"),
+    SVGElement,
+    SVGSVGElement,
+    MathMLElement,
     window,
     self: window,
     globalThis: window,
@@ -1507,7 +1640,7 @@
       state: null,
       pushState(state, _t, url) {
         this.state = state;
-        if (url) location.href = new URL(url, location.href).href;
+        if (url) location.href = docHref = new URL(url, location.href).href;
       },
       replaceState(state, _t, url) {
         this.pushState(state, _t, url);
@@ -1648,6 +1781,17 @@
   }
   globalThis.onerror = null;
   globalThis.onload = null;
+
+  globalThis.__feathr_act = (kind, h, arg) => automation().act(kind, h, arg);
+  // Returns [url, method, body] for a navigation the page asked for.
+  globalThis.__feathr_takeNavigation = () => {
+    let nav = pendingNav;
+    pendingNav = null;
+    if (!nav && stripHash(location.href) !== stripHash(docHref)) nav = { url: location.href, body: null };
+    docHref = location.href;
+    return nav ? [nav.url, nav.body === null ? "GET" : "POST", nav.body ?? ""] : null;
+  };
+  globalThis.__feathr_vnow = () => vnow;
 
   // Hooks called from Rust.
   globalThis.__feathr_currentScript = (h) => {

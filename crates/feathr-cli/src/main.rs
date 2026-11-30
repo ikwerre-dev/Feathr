@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
-use feathr::{Browser, BrowserConfig, Extract, FetchConfig, RenderOptions, ScreenshotOptions};
+use feathr::{
+    Browser, BrowserConfig, Extract, FetchConfig, RenderOptions, ScreenshotOptions, Wait,
+};
 
 // mimalloc: faster multi-threaded allocation and lower fragmentation than
 // the system allocator for many short-lived pages.
@@ -124,6 +126,7 @@ impl From<ExtractArgs> for Extract {
             links: a.links,
             text: a.text,
             js: a.no_js.then_some(false),
+            wait: Wait::default(),
         }
     }
 }
@@ -251,6 +254,7 @@ fn main() -> Result<()> {
                     ..Default::default()
                 },
                 js: no_js.then_some(false),
+                wait: Wait::default(),
             };
             let shot = rt.block_on(browser.screenshot(&url, &options))?;
             std::fs::write(&output, &shot.png)

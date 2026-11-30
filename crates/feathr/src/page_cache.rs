@@ -40,10 +40,22 @@ pub(crate) struct PageCache {
     max_bytes: usize,
 }
 
-pub(crate) fn key(final_url: &str, body: &str, javascript: bool) -> [u8; 32] {
+pub(crate) fn key(
+    final_url: &str,
+    body: &str,
+    javascript: bool,
+    wait: &feathr_js::Wait,
+) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(final_url.as_bytes());
     hasher.update(&[0, u8::from(javascript)]);
+    // A different wait can leave a different DOM.
+    hasher.update(&[u8::from(wait.wait_until == feathr_js::WaitUntil::Load)]);
+    hasher.update(&wait.wait_ms.map_or(u64::MAX, |ms| ms).to_le_bytes());
+    if let Some(css) = &wait.wait_for {
+        hasher.update(css.as_bytes());
+    }
+    hasher.update(&[0]);
     hasher.update(body.as_bytes());
     *hasher.finalize().as_bytes()
 }

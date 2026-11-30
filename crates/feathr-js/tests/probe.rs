@@ -7,7 +7,7 @@
 #![allow(clippy::unwrap_used, clippy::print_stderr, missing_docs)]
 
 use feathr_dom::Document;
-use feathr_js::{JsConfig, NoNetwork, run_page};
+use feathr_js::{JsConfig, NoNetwork, Wait, run_page};
 
 fn time(name: &str, html: &str) {
     let iters: usize = std::env::var("PROBE_ITERS")
@@ -19,7 +19,7 @@ fn time(name: &str, html: &str) {
         .map(|_| {
             let doc = Document::parse(html, None);
             let t = std::time::Instant::now();
-            let (_, report) = run_page(doc, Box::new(NoNetwork), &config);
+            let (_, report) = run_page(doc, Box::new(NoNetwork), &config, &Wait::default());
             assert!(report.errors.is_empty(), "{:?}", report.errors);
             t.elapsed().as_micros()
         })

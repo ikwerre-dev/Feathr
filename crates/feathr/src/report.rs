@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use feathr_dom::{ElementData, Link};
-use feathr_js::JsReport;
+use feathr_js::{JsReport, Wait};
 use feathr_signature::Signature;
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +20,9 @@ pub struct Extract {
     /// Run JavaScript for this page; `None` uses the browser default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub js: Option<bool>,
+    /// How long to let the page run: `wait_until`, `wait_for`, `wait_ms`.
+    #[serde(flatten)]
+    pub wait: Wait,
 }
 
 /// Where the time went, in milliseconds.
@@ -102,6 +105,9 @@ pub struct ScreenshotOptions {
     /// Run JavaScript before rendering; `None` uses the browser default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub js: Option<bool>,
+    /// How long to let the page run before rendering.
+    #[serde(flatten)]
+    pub wait: Wait,
 }
 
 /// Where a screenshot's time went, in milliseconds.
