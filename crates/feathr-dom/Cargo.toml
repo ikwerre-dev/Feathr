@@ -9,9 +9,10 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
-ego-tree.workspace = true
+cssparser.workspace = true
 html5ever.workspace = true
-scraper = { workspace = true, features = ["atomic"] }
+precomputed-hash.workspace = true
+selectors.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 url.workspace = true

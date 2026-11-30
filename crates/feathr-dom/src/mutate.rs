@@ -4,13 +4,12 @@
 //! the same arena as the document but are unreachable from the root until
 //! they are inserted, exactly like nodes in a browser DOM.
 
-use ego_tree::NodeId;
-use ego_tree::iter::Edge;
-use html5ever::tendril::StrTendril;
-use html5ever::{Attribute, LocalName, QualName, ns};
-use scraper::node::{Comment, Element, Text};
-use scraper::{ElementRef, Html, Node, Selector};
+use html5ever::{LocalName, QualName, local_name, ns};
+use selectors::matching::SelectorCaches;
 
+use crate::select::Selector;
+use crate::sink;
+use crate::tree::{Attr, Data, Element, NodeId, Str};
 use crate::{Document, DomError, parse_selector};
 
 /// The DOM `nodeType` of a node.
@@ -34,54 +33,44 @@ pub enum NodeKind {
 impl Document {
     /// The id of the document node (the tree root).
     pub fn document_id(&self) -> NodeId {
-        self.html.tree.root().id()
+        NodeId::ROOT
     }
 
     /// The kind of a node, or `None` if the id is unknown.
     pub fn node_kind(&self, id: NodeId) -> Option<NodeKind> {
-        Some(match self.html.tree.get(id)?.value() {
-            Node::Document => NodeKind::Document,
-            Node::Fragment => NodeKind::Fragment,
-            Node::Doctype(_) => NodeKind::Doctype,
-            Node::Comment(_) => NodeKind::Comment,
-            Node::Text(_) => NodeKind::Text,
-            Node::Element(_) => NodeKind::Element,
-            Node::ProcessingInstruction(_) => NodeKind::Comment,
+        Some(match self.tree.data(id)? {
+            Data::Document => NodeKind::Document,
+            Data::Fragment => NodeKind::Fragment,
+            Data::Doctype(_) => NodeKind::Doctype,
+            Data::Comment(_) => NodeKind::Comment,
+            Data::Text(_) => NodeKind::Text,
+            Data::Element(_) => NodeKind::Element,
         })
     }
 
     /// Lower-case tag name of an element.
     pub fn tag_name(&self, id: NodeId) -> Option<&str> {
-        self.html
-            .tree
-            .get(id)?
-            .value()
-            .as_element()
-            .map(Element::name)
+        self.tree.element(id).map(Element::local)
     }
 
     /// Parent of a node.
     pub fn parent(&self, id: NodeId) -> Option<NodeId> {
-        self.html.tree.get(id)?.parent().map(|p| p.id())
+        self.tree.parent(id)
     }
 
     /// All child nodes, in order.
     pub fn children(&self, id: NodeId) -> Vec<NodeId> {
-        self.html
-            .tree
-            .get(id)
-            .map(|n| n.children().map(|c| c.id()).collect())
-            .unwrap_or_default()
+        self.tree.children(id).collect()
     }
 
     /// True when `id` is `ancestor` or one of its descendants.
     pub fn is_inclusive_descendant(&self, id: NodeId, ancestor: NodeId) -> bool {
-        let mut current = self.html.tree.get(id);
+        let mut current = Some(id);
         while let Some(node) = current {
-            if node.id() == ancestor {
+            if node == ancestor {
                 return true;
             }
-            current = node.parent();
+            current = self.tree.parent(node);
         }
         false
     }
@@ -89,148 +78,99 @@ impl Document {
     /// Text of a text/comment node, or the concatenated descendant text of
     /// an element (the DOM `textContent`).
     pub fn text_content(&self, id: NodeId) -> String {
-        let Some(node) = self.html.tree.get(id) else {
-            return String::new();
-        };
-        match node.value() {
-            Node::Text(t) => return t.text.to_string(),
-            Node::Comment(c) => return c.comment.to_string(),
-            _ => {}
+        match self.tree.data(id) {
+            Some(Data::Text(s) | Data::Comment(s)) => self.tree.str(s).to_owned(),
+            Some(_) => self.tree.subtree_text(id).collect(),
+            None => String::new(),
         }
-        let mut out = String::new();
-        for edge in node.traverse() {
-            if let Edge::Open(n) = edge
-                && let Node::Text(t) = n.value()
-            {
-                out.push_str(&t.text);
-            }
-        }
-        out
     }
 
     /// Replaces a node's content: the data of a text/comment node, or all
     /// children of an element with a single text node.
     pub fn set_text_content(&mut self, id: NodeId, text: &str) {
-        let Some(mut node) = self.html.tree.get_mut(id) else {
-            return;
-        };
-        match node.value() {
-            Node::Text(t) => {
-                t.text = scraper::StrTendril::from(text);
+        match self.tree.data_mut(id) {
+            Some(Data::Text(s) | Data::Comment(s)) => {
+                *s = Str::owned(text);
                 return;
             }
-            Node::Comment(c) => {
-                c.comment = scraper::StrTendril::from(text);
-                return;
-            }
-            _ => {}
+            Some(_) => {}
+            None => return,
         }
         self.remove_children(id);
         if !text.is_empty() {
             let text_id = self.create_text(text);
-            self.append_child(id, text_id);
+            self.tree.append(id, text_id);
         }
     }
 
     /// An attribute value.
     pub fn attribute(&self, id: NodeId, name: &str) -> Option<&str> {
-        self.html.tree.get(id)?.value().as_element()?.attr(name)
+        let el = self.tree.element(id)?;
+        self.tree.attr(el, name)
     }
 
     /// All attribute names of an element, in order.
     pub fn attribute_names(&self, id: NodeId) -> Vec<String> {
-        self.html
-            .tree
-            .get(id)
-            .and_then(|n| n.value().as_element())
-            .map(|el| el.attrs().map(|(k, _)| k.to_owned()).collect())
+        self.tree
+            .element(id)
+            .map(|el| el.attrs.iter().map(|a| a.name.local.to_string()).collect())
             .unwrap_or_default()
     }
 
     /// Sets (or adds) an attribute.
     pub fn set_attribute(&mut self, id: NodeId, name: &str, value: &str) {
-        self.rewrite_attributes(id, |attrs| {
-            let name = name.to_ascii_lowercase();
-            match attrs.iter_mut().find(|a| *a.name.local == *name) {
-                Some(attr) => attr.value = StrTendril::from(value),
-                None => attrs.push(Attribute {
-                    name: QualName::new(None, ns!(), LocalName::from(name)),
-                    value: StrTendril::from(value),
-                }),
-            }
-        });
+        let name = name.to_ascii_lowercase();
+        let Some(el) = self.tree.element_mut(id) else {
+            return;
+        };
+        match el.attrs.iter_mut().find(|a| *a.name.local == *name) {
+            Some(attr) => attr.value = Str::owned(value),
+            None => el.attrs.push(Attr {
+                name: QualName::new(None, ns!(), LocalName::from(name)),
+                value: Str::owned(value),
+            }),
+        }
     }
 
     /// Removes an attribute.
     pub fn remove_attribute(&mut self, id: NodeId, name: &str) {
         let name = name.to_ascii_lowercase();
-        self.rewrite_attributes(id, |attrs| attrs.retain(|a| *a.name.local != *name));
-    }
-
-    // Elements cache their id and classes, so attribute changes rebuild the
-    // element value to keep selector matching correct.
-    fn rewrite_attributes(&mut self, id: NodeId, edit: impl FnOnce(&mut Vec<Attribute>)) {
-        let Some(mut node) = self.html.tree.get_mut(id) else {
-            return;
-        };
-        let Node::Element(el) = node.value() else {
-            return;
-        };
-        let mut attrs: Vec<Attribute> = el
-            .attrs
-            .iter()
-            .map(|(name, value)| Attribute {
-                name: name.clone(),
-                value: StrTendril::from(&**value),
-            })
-            .collect();
-        edit(&mut attrs);
-        let name = el.name.clone();
-        *node.value() = Node::Element(Element::new(name, attrs));
+        if let Some(el) = self.tree.element_mut(id) {
+            el.attrs.retain(|a| *a.name.local != *name);
+        }
     }
 
     /// Creates a detached element.
     pub fn create_element(&mut self, tag: &str) -> NodeId {
         let name = QualName::new(None, ns!(html), LocalName::from(tag.to_ascii_lowercase()));
-        self.html
-            .tree
-            .orphan(Node::Element(Element::new(name, Vec::new())))
-            .id()
+        self.tree.orphan(Data::Element(Element {
+            name,
+            attrs: Vec::new(),
+        }))
     }
 
     /// Creates a detached text node.
     pub fn create_text(&mut self, text: &str) -> NodeId {
-        self.html
-            .tree
-            .orphan(Node::Text(Text {
-                text: scraper::StrTendril::from(text),
-            }))
-            .id()
+        self.tree.orphan(Data::Text(Str::owned(text)))
     }
 
     /// Creates a detached comment.
     pub fn create_comment(&mut self, text: &str) -> NodeId {
-        self.html
-            .tree
-            .orphan(Node::Comment(Comment {
-                comment: scraper::StrTendril::from(text),
-            }))
-            .id()
+        self.tree.orphan(Data::Comment(Str::owned(text)))
     }
 
     /// Moves `child` to the end of `parent`'s children. Refuses to create a
     /// cycle (inserting a node into its own subtree).
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) -> bool {
-        if parent == child || self.is_inclusive_descendant(parent, child) {
+        if parent == child
+            || !self.tree.contains(parent)
+            || !self.tree.contains(child)
+            || self.is_inclusive_descendant(parent, child)
+        {
             return false;
         }
-        match self.html.tree.get_mut(parent) {
-            Some(mut p) => {
-                p.append_id(child);
-                true
-            }
-            None => false,
-        }
+        self.tree.append(parent, child);
+        true
     }
 
     /// Moves `child` before `reference` (which must be a child of `parent`);
@@ -247,101 +187,69 @@ impl Document {
         if child == reference {
             return true;
         }
-        if self.parent(reference) != Some(parent) || self.is_inclusive_descendant(parent, child) {
+        if self.tree.parent(reference) != Some(parent)
+            || !self.tree.contains(child)
+            || self.is_inclusive_descendant(parent, child)
+        {
             return false;
         }
-        match self.html.tree.get_mut(reference) {
-            Some(mut r) => {
-                r.insert_id_before(child);
-                true
-            }
-            None => false,
-        }
+        self.tree.insert_before(reference, child);
+        true
     }
 
     /// Detaches a node from its parent (it stays alive and can be reinserted).
     pub fn detach(&mut self, id: NodeId) {
-        if let Some(mut node) = self.html.tree.get_mut(id) {
-            node.detach();
-        }
+        self.tree.detach(id);
     }
 
     fn remove_children(&mut self, id: NodeId) {
-        for child in self.children(id) {
-            self.detach(child);
+        while let Some(child) = self.tree.first_child(id) {
+            self.tree.detach(child);
         }
     }
 
     /// Deep- or shallow-copies a node; the copy is detached.
     pub fn clone_node(&mut self, id: NodeId, deep: bool) -> Option<NodeId> {
-        let value = self.html.tree.get(id)?.value().clone();
-        let copy = self.html.tree.orphan(value).id();
         if deep {
-            self.copy_children(id, copy);
+            return self.tree.copy_subtree(None, id);
         }
-        Some(copy)
-    }
-
-    // Iteratively copies the children of `from` under `to` (same tree).
-    fn copy_children(&mut self, from: NodeId, to: NodeId) {
-        let mut stack = vec![(from, to)];
-        while let Some((src, dst)) = stack.pop() {
-            for child in self.children(src) {
-                let Some(value) = self.html.tree.get(child).map(|n| n.value().clone()) else {
-                    continue;
-                };
-                let new = self.html.tree.orphan(value).id();
-                if let Some(mut d) = self.html.tree.get_mut(dst) {
-                    d.append_id(new);
-                }
-                stack.push((child, new));
-            }
-        }
+        let data = self.tree.owned_data(id)?;
+        Some(self.tree.orphan(data))
     }
 
     /// Serialized HTML of an element's children.
     pub fn inner_html(&self, id: NodeId) -> String {
-        self.html
-            .tree
-            .get(id)
-            .and_then(ElementRef::wrap)
-            .map(|el| el.inner_html())
-            .unwrap_or_default()
+        if self.tree.element(id).is_none() {
+            return String::new();
+        }
+        crate::serialize::serialize(&self.tree, id, false)
     }
 
     /// Serialized HTML of an element including itself.
     pub fn outer_html(&self, id: NodeId) -> String {
-        self.html
-            .tree
-            .get(id)
-            .and_then(ElementRef::wrap)
-            .map(|el| el.html())
-            .unwrap_or_default()
+        if self.tree.element(id).is_none() {
+            return String::new();
+        }
+        crate::serialize::serialize(&self.tree, id, true)
     }
 
     /// Replaces an element's children with parsed HTML.
     pub fn set_inner_html(&mut self, id: NodeId, html: &str) {
-        self.remove_children(id);
-        let fragment = Html::parse_fragment(html);
-        // A parsed fragment is `#fragment > html > ...nodes`.
-        let Some(container) = fragment.tree.root().first_child() else {
+        let Some(context) = self.tree.element(id).map(|el| el.name.clone()) else {
             return;
         };
-        let mut stack: Vec<(NodeId, NodeId)> = container.children().map(|c| (c.id(), id)).collect();
-        stack.reverse();
-        // Copy depth-first, preserving order: process a node, then push its
-        // children in reverse so the first child is handled next.
-        while let Some((src, dst_parent)) = stack.pop() {
-            let Some(node) = fragment.tree.get(src) else {
-                continue;
-            };
-            let new = self.html.tree.orphan(node.value().clone()).id();
-            if let Some(mut parent) = self.html.tree.get_mut(dst_parent) {
-                parent.append_id(new);
+        self.remove_children(id);
+        let context = if context.local == local_name!("") {
+            QualName::new(None, ns!(html), local_name!("body"))
+        } else {
+            context
+        };
+        let (fragment, holder) = sink::parse_fragment(html, context);
+        let Some(holder) = holder else { return };
+        for child in fragment.children(holder).collect::<Vec<_>>() {
+            if let Some(copy) = self.tree.copy_subtree(Some(&fragment), child) {
+                self.tree.append(id, copy);
             }
-            let mut kids: Vec<(NodeId, NodeId)> = node.children().map(|c| (c.id(), new)).collect();
-            kids.reverse();
-            stack.extend(kids);
         }
     }
 
@@ -354,49 +262,51 @@ impl Document {
         first_only: bool,
     ) -> Result<Vec<NodeId>, DomError> {
         let selector = parse_selector(css)?;
-        let take = if first_only { 1 } else { usize::MAX };
-        if root == self.document_id() {
-            return Ok(self
-                .html
-                .select(&selector)
-                .take(take)
-                .map(|e| e.id())
-                .collect());
-        }
-        let Some(el) = self.html.tree.get(root).and_then(ElementRef::wrap) else {
-            // Text nodes and detached non-elements have no descendants to match.
+        let scope = (root != NodeId::ROOT).then_some(root);
+        if scope.is_some() && self.tree.element(root).is_none() {
+            // Text nodes and other non-elements have no descendants to match.
             return Ok(Vec::new());
-        };
-        Ok(el.select(&selector).take(take).map(|e| e.id()).collect())
+        }
+        Ok(self.matching(&selector, root, scope, first_only))
+    }
+
+    pub(crate) fn matching(
+        &self,
+        selector: &Selector,
+        root: NodeId,
+        scope: Option<NodeId>,
+        first_only: bool,
+    ) -> Vec<NodeId> {
+        let mut caches = SelectorCaches::default();
+        let mut found = Vec::new();
+        for (id, _) in self.tree.descendant_elements(root) {
+            if selector.matches(&self.tree, id, scope, &mut caches) {
+                found.push(id);
+                if first_only {
+                    break;
+                }
+            }
+        }
+        found
     }
 
     /// Whether an element matches a selector.
     pub fn matches(&self, id: NodeId, css: &str) -> Result<bool, DomError> {
-        let selector: Selector = parse_selector(css)?;
-        Ok(self
-            .html
-            .tree
-            .get(id)
-            .and_then(ElementRef::wrap)
-            .is_some_and(|el| selector.matches(&el)))
+        let selector = parse_selector(css)?;
+        Ok(selector.matches(&self.tree, id, None, &mut SelectorCaches::default()))
     }
 
     /// The first attached element with the given `id` attribute.
     pub fn element_by_id(&self, wanted: &str) -> Option<NodeId> {
-        self.html
-            .tree
-            .root()
-            .descendants()
-            .find_map(|n| (n.value().as_element()?.id()? == wanted).then(|| n.id()))
+        self.tree
+            .descendant_elements(NodeId::ROOT)
+            .find(|(_, el)| self.tree.attr(el, "id") == Some(wanted))
+            .map(|(id, _)| id)
     }
 
     /// The `<head>`, `<body>` or `<html>` element.
     pub fn special_element(&self, tag: &str) -> Option<NodeId> {
-        self.html
-            .tree
-            .root()
-            .descendants()
-            .find_map(|n| (n.value().as_element()?.name() == tag).then(|| n.id()))
+        self.tree.first_element_named(&LocalName::from(tag))
     }
 }
 

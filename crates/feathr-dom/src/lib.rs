@@ -13,16 +13,23 @@
 //! ```
 
 mod mutate;
+mod select;
+mod serialize;
+mod sink;
+mod tree;
 
 use std::collections::BTreeMap;
 
-use ego_tree::iter::Edge;
-use scraper::{ElementRef, Html, Node, Selector};
+use html5ever::local_name;
+use selectors::matching::SelectorCaches;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-pub use ego_tree::NodeId;
+use crate::select::Selector;
+use crate::tree::{Data, Edge, Tree};
+
 pub use mutate::NodeKind;
+pub use tree::NodeId;
 
 /// Elements whose text content is never visible to a user.
 const INVISIBLE_TAGS: &[&str] = &["script", "style", "noscript", "template", "head"];
@@ -84,9 +91,13 @@ pub enum Visit<'a> {
 }
 
 /// A parsed HTML document.
+///
+/// Backed by Feathr's own arena DOM: html5ever builds the tree (so parsing
+/// follows the HTML5 specification), and nodes, text and attributes are
+/// stored in flat buffers without per-node allocation or reference counting.
 #[derive(Debug, Clone)]
 pub struct Document {
-    html: Html,
+    tree: Tree,
     base_url: Option<Url>,
 }
 
@@ -97,14 +108,14 @@ impl Document {
     /// according to the HTML5 specification.
     pub fn parse(html: &str, base_url: Option<&Url>) -> Self {
         Self {
-            html: Html::parse_document(html),
+            tree: sink::parse_document(html),
             base_url: base_url.cloned(),
         }
     }
 
     /// Serializes the whole document (including changes made by scripts).
     pub fn to_html(&self) -> String {
-        self.html.html()
+        serialize::serialize(&self.tree, NodeId::ROOT, false)
     }
 
     /// The base URL links are resolved against, if any.
@@ -114,39 +125,48 @@ impl Document {
 
     /// The trimmed contents of the first `<title>` element.
     pub fn title(&self) -> Option<String> {
-        let selector = Selector::parse("title").ok()?;
-        let title = self.html.select(&selector).next()?;
-        let text = collapse_whitespace(title.text());
+        let title = self.tree.first_element_named(&local_name!("title"))?;
+        let text = collapse_whitespace(self.tree.subtree_text(title));
         (!text.is_empty()).then_some(text)
     }
 
     /// Returns every element matching a CSS selector, in document order.
     pub fn select(&self, css: &str) -> Result<Vec<ElementData>, DomError> {
         let selector = parse_selector(css)?;
-        Ok(self.html.select(&selector).map(element_data).collect())
+        Ok(self
+            .matching(&selector, NodeId::ROOT, None, false)
+            .into_iter()
+            .map(|id| self.element_data(id))
+            .collect())
     }
 
     /// Returns the first element matching a CSS selector.
     pub fn select_first(&self, css: &str) -> Result<Option<ElementData>, DomError> {
         let selector = parse_selector(css)?;
-        Ok(self.html.select(&selector).next().map(element_data))
+        Ok(self
+            .matching(&selector, NodeId::ROOT, None, true)
+            .first()
+            .map(|id| self.element_data(*id)))
     }
 
     /// Counts the elements matching a CSS selector without materializing them.
     pub fn count(&self, css: &str) -> Result<usize, DomError> {
         let selector = parse_selector(css)?;
-        Ok(self.html.select(&selector).count())
+        let mut caches = SelectorCaches::default();
+        Ok(self
+            .tree
+            .descendant_elements(NodeId::ROOT)
+            .filter(|(id, _)| selector.matches(&self.tree, *id, None, &mut caches))
+            .count())
     }
 
     /// Every `<a href>` in the document, resolved against the base URL.
     pub fn links(&self) -> Vec<Link> {
-        let Ok(selector) = Selector::parse("a[href]") else {
-            return Vec::new();
-        };
-        self.html
-            .select(&selector)
-            .filter_map(|a| {
-                let raw = a.value().attr("href")?.trim();
+        self.tree
+            .descendant_elements(NodeId::ROOT)
+            .filter(|(_, el)| el.is(&local_name!("a")))
+            .filter_map(|(id, el)| {
+                let raw = self.tree.attr(el, "href")?.trim();
                 if raw.is_empty() || raw.starts_with("javascript:") {
                     return None;
                 }
@@ -158,7 +178,7 @@ impl Document {
                     None => raw.to_owned(),
                 };
                 Some(Link {
-                    text: collapse_whitespace(a.text()),
+                    text: collapse_whitespace(self.tree.subtree_text(id)),
                     href,
                 })
             })
@@ -181,12 +201,7 @@ impl Document {
 
     /// Number of element nodes attached to the document.
     pub fn element_count(&self) -> usize {
-        self.html
-            .tree
-            .root()
-            .descendants()
-            .filter(|n| n.value().is_element())
-            .count()
+        self.tree.descendant_elements(NodeId::ROOT).count()
     }
 
     /// Walks the tree depth-first in document order.
@@ -195,36 +210,40 @@ impl Document {
     /// but never their text. The walk is iterative, so arbitrarily deep
     /// documents cannot overflow the stack.
     pub fn walk<'a>(&'a self, mut visit: impl FnMut(Visit<'a>)) {
+        let tree = &self.tree;
         let mut depth = 0usize;
         // Depth at which we entered an invisible subtree, if inside one.
         let mut hidden_from: Option<usize> = None;
 
-        for edge in self.html.tree.root().traverse() {
+        for edge in tree.traverse(NodeId::ROOT) {
             match edge {
-                Edge::Open(node) => match node.value() {
-                    Node::Element(el) => {
+                Edge::Open(id) => match tree.data(id) {
+                    Some(Data::Element(el)) => {
                         depth += 1;
-                        let tag = el.name();
+                        let tag = el.local();
                         if hidden_from.is_none() && INVISIBLE_TAGS.contains(&tag) {
                             hidden_from = Some(depth);
                         }
                         visit(Visit::Element {
                             tag,
                             depth,
-                            id: el.id(),
-                            role: el.attr("role"),
+                            id: tree.attr(el, "id"),
+                            role: tree.attr(el, "role"),
                         });
                     }
-                    Node::Text(text) if hidden_from.is_none() && !text.trim().is_empty() => {
-                        visit(Visit::Text {
-                            text,
-                            depth: depth + 1,
-                        });
+                    Some(Data::Text(s)) if hidden_from.is_none() => {
+                        let text = tree.str(s);
+                        if !text.trim().is_empty() {
+                            visit(Visit::Text {
+                                text,
+                                depth: depth + 1,
+                            });
+                        }
                     }
                     _ => {}
                 },
-                Edge::Close(node) => {
-                    if node.value().is_element() {
+                Edge::Close(id) => {
+                    if tree.element(id).is_some() {
                         if hidden_from == Some(depth) {
                             hidden_from = None;
                         }
@@ -234,25 +253,32 @@ impl Document {
             }
         }
     }
+
+    fn element_data(&self, id: NodeId) -> ElementData {
+        let Some(el) = self.tree.element(id) else {
+            return ElementData {
+                tag: String::new(),
+                text: String::new(),
+                attrs: BTreeMap::new(),
+            };
+        };
+        ElementData {
+            tag: el.local().to_owned(),
+            text: collapse_whitespace(self.tree.subtree_text(id)),
+            attrs: el
+                .attrs
+                .iter()
+                .map(|a| (a.name.local.to_string(), self.tree.str(&a.value).to_owned()))
+                .collect(),
+        }
+    }
 }
 
 fn parse_selector(css: &str) -> Result<Selector, DomError> {
-    Selector::parse(css).map_err(|err| DomError::InvalidSelector {
+    Selector::parse(css).map_err(|reason| DomError::InvalidSelector {
         selector: css.to_owned(),
-        reason: err.to_string(),
+        reason,
     })
-}
-
-fn element_data(el: ElementRef<'_>) -> ElementData {
-    ElementData {
-        tag: el.value().name().to_owned(),
-        text: collapse_whitespace(el.text()),
-        attrs: el
-            .value()
-            .attrs()
-            .map(|(k, v)| (k.to_owned(), v.to_owned()))
-            .collect(),
-    }
 }
 
 /// Joins text fragments, collapsing every run of whitespace into one space.

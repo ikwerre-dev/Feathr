@@ -9,7 +9,11 @@ fn probe_parse() {
     let html = format!(
         "<!doctype html><html><head><title>t</title></head><body><main>{paras}<ul>{items}</ul></main></body></html>"
     );
-    let mut v: Vec<u128> = (0..200)
+    let iters: usize = std::env::var("PROBE_ITERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(200);
+    let mut v: Vec<u128> = (0..iters)
         .map(|_| {
             let t = std::time::Instant::now();
             let d = feathr_dom::Document::parse(&html, None);
@@ -18,5 +22,9 @@ fn probe_parse() {
         })
         .collect();
     v.sort_unstable();
-    eprintln!("parse {} KB: median {}us", html.len() / 1024, v[100]);
+    eprintln!(
+        "parse {} KB: median {}us",
+        html.len() / 1024,
+        v[v.len() / 2]
+    );
 }
