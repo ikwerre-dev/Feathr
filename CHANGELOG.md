@@ -21,6 +21,15 @@ All notable changes to this project are documented here. The format follows
 - Benchmarks for JavaScript-rendered pages and screenshots.
 
 ### Changed
+- `feathr-dom` now uses Feathr's own DOM instead of `scraper`/`ego-tree`:
+  nodes in one flat array linked by `u32` indexes, parser text and
+  attribute values in one shared buffer, script-written values owned. No
+  per-text-node allocation or atomic reference counting; 500-page batches
+  peak 15% lower (57.5 → 48.9 MB). Public API unchanged.
+- Page signatures hash once per page (≈6× faster); signature values differ
+  from earlier versions.
+- Prelude bytecode is stripped of source and debug info (162 → 41 KB).
+- New `dist` build profile with full LTO.
 - Networking now uses hyper + rustls directly (no reqwest): the binary links
   only libSystem on macOS, cutting ~2 ms from every start.
 - `mimalloc` allocator; prelude bytecode cache; JS and render engines capped

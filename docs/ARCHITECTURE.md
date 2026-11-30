@@ -24,7 +24,7 @@ feathr-cli ──► feathr-server ──► feathr ──┬──► feathr-do
 
 | Crate              | Responsibility |
 |--------------------|----------------|
-| `feathr-dom`       | HTML5 parsing into an arena tree; CSS selectors; links, visible text; iterative tree walk. |
+| `feathr-dom`       | Feathr's own arena DOM (flat node array, one shared text buffer), built by html5ever's spec-compliant parser; CSS selectors (Servo `selectors`); serializer; iterative walks. |
 | `feathr-net`       | hyper + rustls client (HTTP/1.1, HTTP/2, gzip/deflate/br) with scheme, redirect, timeout and body-size limits. |
 | `feathr-js`        | QuickJS sandbox: DOM prelude, native bindings, virtual-time timers, limits. |
 | `feathr-render`    | Blitz (Stylo + Taffy + Parley + Vello CPU) layout and paint to PNG; font loading. |
@@ -43,7 +43,7 @@ open(url)
 fetch ── streaming body, limits enforced ──► Response
   │  release permit
   ▼
-parse ── html5ever ──► Document (arena tree)
+parse ── html5ever tokenizer + tree builder ──► Document (Feathr arena DOM)
   │
   ▼  only if the page has runnable scripts (and JS is enabled)
 js ── QuickJS on a blocking thread, ≤ 1 engine per core ──► mutated Document
