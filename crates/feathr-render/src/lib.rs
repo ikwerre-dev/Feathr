@@ -45,7 +45,7 @@ impl ResourceFetcher for Offline {
 }
 
 /// Screenshot settings.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RenderOptions {
     /// Viewport width in CSS pixels.

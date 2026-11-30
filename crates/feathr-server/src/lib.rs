@@ -126,6 +126,8 @@ impl From<Error> for ApiError {
             Error::Render(feathr::RenderError::InvalidSize { .. }) => StatusCode::BAD_REQUEST,
             Error::Render(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Error::Fetch(_) => StatusCode::BAD_GATEWAY,
+            Error::InvalidRequest(_) => StatusCode::BAD_REQUEST,
+            Error::Session(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         Self {
             status,

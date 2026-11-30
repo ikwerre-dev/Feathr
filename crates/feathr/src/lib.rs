@@ -22,11 +22,16 @@ mod browser;
 mod page_cache;
 mod report;
 mod screenshot_cache;
+mod session;
 
 pub use browser::{Browser, BrowserConfig, Page};
 pub use feathr_render::{RenderError, RenderOptions};
 pub use report::{
     Extract, PageReport, PlanMatch, ScreenshotOptions, ScreenshotResult, ScreenshotTimings, Timings,
+};
+pub use session::{
+    MAX_HOPS, MAX_SNAPSHOT_ELEMENTS, MAX_STEPS, RunReport, Session, ShotInfo, SnapshotElement,
+    Step, StepError, StepResult,
 };
 
 pub use feathr_dom::{Document, DomError, ElementData, Link, NodeId, Visit};
@@ -54,6 +59,12 @@ pub enum Error {
     /// Rendering a screenshot failed.
     #[error(transparent)]
     Render(#[from] RenderError),
+    /// A session could not be started.
+    #[error("session failed: {0}")]
+    Session(String),
+    /// The request breaks a limit or makes no sense.
+    #[error("{0}")]
+    InvalidRequest(String),
 }
 
 impl Error {
@@ -70,6 +81,8 @@ impl Error {
             Self::Fetch(FetchError::Tls(_)) => "tls_setup_failed",
             Self::Render(RenderError::InvalidSize { .. }) => "invalid_size",
             Self::Render(RenderError::Encode(_)) => "render_failed",
+            Self::Session(_) => "session_failed",
+            Self::InvalidRequest(_) => "invalid_request",
         }
     }
 }
