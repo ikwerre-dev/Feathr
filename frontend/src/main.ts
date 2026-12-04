@@ -1,5 +1,5 @@
 import "./style.css";
-import { api, ApiError, type BatchResponse, type Extract, type PageReport } from "./api";
+import { api, ApiError, type BatchResponse, type Extract, type PageReport, type Step, type StepResult } from "./api";
 import { h, kb, ms, splitList } from "./dom";
 
 const $ = <T extends HTMLElement>(sel: string) => document.querySelector(sel) as T;
@@ -160,6 +160,7 @@ $<HTMLFormElement>("#open-form").addEventListener("submit", async (event) => {
     links: form.get("links") === "on",
     text: form.get("text") === "on",
     js: form.get("js") === "on",
+    wait_for: String(form.get("wait_for") ?? "").trim() || undefined,
   };
   out.replaceChildren(h("div", { class: "card muted" }, "Opening…"));
   try {
@@ -240,6 +241,7 @@ $<HTMLFormElement>("#shot-form").addEventListener("submit", async (event) => {
       scale: Number(form.get("scale")),
       full_page: form.get("full_page") === "on",
       js: form.get("js") === "on",
+      wait_for: String(form.get("wait_for") ?? "").trim() || undefined,
     });
     if (lastImageUrl) URL.revokeObjectURL(lastImageUrl);
     lastImageUrl = URL.createObjectURL(image);
@@ -265,5 +267,188 @@ $<HTMLFormElement>("#shot-form").addEventListener("submit", async (event) => {
     );
   } catch (err) {
     out.replaceChildren(errorCard(err));
+  }
+});
+
+// ---- Automate -----------------------------------------------------------
+
+interface Example {
+  name: string;
+  url: string;
+  wait_for?: string;
+  steps: Step[];
+}
+
+const EXAMPLES: Example[] = [
+  {
+    name: "Log in and read quotes (quotes.toscrape.com)",
+    url: "https://quotes.toscrape.com/login",
+    steps: [
+      { action: "fill", selector: "#username", text: "demo" },
+      { action: "fill", selector: "#password", text: "demo" },
+      { action: "click", selector: "text=Login" },
+      { action: "extract", selectors: [".quote .author"] },
+      { action: "click", selector: "text=Next" },
+      { action: "screenshot", width: 1024, height: 700 },
+    ],
+  },
+  {
+    name: "Add todos in a Vue app (TodoMVC)",
+    url: "https://todomvc.com/examples/vue/dist/",
+    wait_for: ".new-todo",
+    steps: [
+      { action: "type", selector: ".new-todo", text: "Buy milk\n" },
+      { action: "type", selector: ".new-todo", text: "Walk dog\n" },
+      { action: "click", selector: ".todo-list li:first-child .toggle" },
+      { action: "extract", selectors: [".todo-count"] },
+      { action: "screenshot", width: 800, height: 420 },
+    ],
+  },
+  {
+    name: "Read Hacker News, list what can be clicked",
+    url: "https://news.ycombinator.com",
+    steps: [
+      { action: "extract", selectors: [".titleline > a"] },
+      { action: "snapshot" },
+      { action: "eval", script: "document.querySelectorAll('.athing').length" },
+    ],
+  },
+];
+
+const exampleSelect = $<HTMLSelectElement>("#auto-example");
+const autoForm = $<HTMLFormElement>("#auto-form");
+EXAMPLES.forEach((ex, i) => exampleSelect.append(h("option", { value: String(i) }, ex.name)));
+
+function loadExample(ex: Example) {
+  (autoForm.elements.namedItem("url") as HTMLInputElement).value = ex.url;
+  (autoForm.elements.namedItem("wait_for") as HTMLInputElement).value = ex.wait_for ?? "";
+  // One step per line reads better than either compact or indented JSON.
+  (autoForm.elements.namedItem("steps") as HTMLTextAreaElement).value =
+    "[\n" + ex.steps.map((s) => "  " + JSON.stringify(s)).join(",\n") + "\n]";
+}
+exampleSelect.addEventListener("change", () => loadExample(EXAMPLES[Number(exampleSelect.value)]));
+loadExample(EXAMPLES[0]);
+
+const stepImages: string[] = [];
+
+function describeStep(step: Step | undefined): string {
+  if (!step) return "";
+  const list = Array.isArray(step.selectors) ? step.selectors.join(", ") : undefined;
+  const target = step.selector ?? step.url ?? step.key ?? step.wait_for ?? step.script ?? list;
+  const extra = step.text ?? step.value;
+  return [target, extra !== undefined ? `\u2190 ${JSON.stringify(extra)}` : ""].filter(Boolean).join(" ");
+}
+
+function stepDetail(r: StepResult): (HTMLElement | null)[] {
+  const out: (HTMLElement | null)[] = [];
+  if (r.error) out.push(h("p", { class: "step-error" }, h("strong", {}, r.error.code), " ", r.error.message));
+  if (r.navigated) out.push(h("p", { class: "muted small" }, `\u2192 ${r.title ?? "(no title)"} \u00b7 HTTP ${r.status ?? "?"} \u00b7 ${r.url}`));
+  if (r.found === false) out.push(h("p", { class: "muted small" }, "wait_for did not match"));
+  if (r.value !== undefined) out.push(h("pre", { class: "value" }, JSON.stringify(r.value, null, 2)));
+  if (r.matches) {
+    for (const [sel, items] of Object.entries(r.matches)) {
+      out.push(
+        h(
+          "div",
+          { class: "match" },
+          h("h4", {}, h("code", {}, sel), ` \u00b7 ${items.length}`),
+          items.length
+            ? h("ol", {}, ...items.slice(0, 15).map((i) => h("li", {}, i.text || h("em", {}, `<${i.tag}>`))))
+            : h("p", { class: "muted" }, "No matches"),
+        ),
+      );
+    }
+  }
+  if (r.text !== undefined) out.push(h("details", {}, h("summary", {}, `Visible text \u00b7 ${r.text.length} chars`), h("p", { class: "text" }, r.text)));
+  if (r.links) out.push(h("details", {}, h("summary", {}, `Links \u00b7 ${r.links.length}`), h("ul", { class: "links" }, ...r.links.slice(0, 100).map((l) => h("li", {}, l.text || l.href)))));
+  if (r.elements) {
+    out.push(
+      h(
+        "details",
+        { open: "" },
+        h("summary", {}, `Interactive elements \u00b7 ${r.elements.length}`),
+        h(
+          "div",
+          { class: "table-wrap snapshot" },
+          h(
+            "table",
+            {},
+            h("thead", {}, h("tr", {}, h("th", {}, "Role"), h("th", {}, "Text"), h("th", {}, "Selector"))),
+            h("tbody", {}, ...r.elements.slice(0, 200).map((e) => h("tr", {}, h("td", {}, e.role), h("td", {}, e.text), h("td", {}, h("code", {}, e.selector))))),
+          ),
+        ),
+      ),
+    );
+  }
+  if (r.png_base64) {
+    const bytes = Uint8Array.from(atob(r.png_base64), (c) => c.charCodeAt(0));
+    const src = URL.createObjectURL(new Blob([bytes], { type: "image/png" }));
+    stepImages.push(src);
+    out.push(h("div", { class: "shot" }, h("img", { src, alt: `Screenshot of ${r.url}` })));
+  }
+  if (r.js_errors?.length) out.push(h("p", { class: "js-note warn" }, `JavaScript errors: ${r.js_errors.join(" \u00b7 ")}`));
+  return out;
+}
+
+autoForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const form = new FormData(autoForm);
+  const out = $<HTMLDivElement>("#auto-result");
+  let steps: Step[];
+  try {
+    steps = JSON.parse(String(form.get("steps")));
+    if (!Array.isArray(steps)) throw new Error("Steps must be a JSON array.");
+  } catch (err) {
+    out.replaceChildren(errorCard(new ApiError("invalid_steps", err instanceof Error ? err.message : String(err))));
+    return;
+  }
+  const button = autoForm.querySelector<HTMLButtonElement>("button[type=submit]")!;
+  button.disabled = true;
+  out.replaceChildren(h("div", { class: "card muted" }, `Running ${steps.length} step(s)\u2026`));
+  try {
+    const res = await api.run(String(form.get("url")), steps, {
+      wait_for: String(form.get("wait_for") ?? "").trim() || undefined,
+    });
+    stepImages.splice(0).forEach((u) => URL.revokeObjectURL(u));
+    // The server reports the initial page load as a `goto` step first.
+    const url = String(form.get("url"));
+    const sent: Step[] = [{ action: "goto", url }, ...steps];
+    const skipped = sent.length - res.steps.length;
+    out.replaceChildren(
+      h(
+        "div",
+        { class: "card result" },
+        h(
+          "div",
+          { class: "result-head" },
+          h("div", {}, h("h2", {}, res.title ?? "(no title)"), h("a", { href: res.url, target: "_blank", rel: "noreferrer" }, res.url)),
+          h("span", { class: `pill ${res.ok ? "ok" : "bad"}` }, res.ok ? `All ${res.steps.length} steps passed` : "Stopped at a failed step"),
+        ),
+        h("p", { class: "muted small" }, `Total ${ms(res.total_ms)}`, skipped > 0 ? ` \u00b7 ${skipped} step(s) not run` : ""),
+        h(
+          "ol",
+          { class: "steps" },
+          ...res.steps.map((r, i) =>
+            h(
+              "li",
+              { class: r.ok ? "" : "failed" },
+              h(
+                "div",
+                { class: "step-head" },
+                h("span", { class: `pill ${r.ok ? "ok" : "bad"}` }, r.ok ? "ok" : "failed"),
+                h("strong", {}, r.action),
+                h("code", { class: "step-target" }, describeStep(sent[i])),
+                h("span", { class: "muted small num" }, ms(r.elapsed_ms)),
+              ),
+              ...stepDetail(r),
+            ),
+          ),
+        ),
+      ),
+    );
+  } catch (err) {
+    out.replaceChildren(errorCard(err));
+  } finally {
+    button.disabled = false;
   }
 });

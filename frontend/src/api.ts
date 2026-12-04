@@ -58,12 +58,59 @@ export interface ScreenshotMeta {
   timings: Record<string, number>;
 }
 
-export interface ScreenshotRequest {
+export interface ScreenshotRequest extends WaitOptions {
   width: number;
   height: number;
   scale: number;
   full_page: boolean;
   js: boolean;
+}
+
+/** How long a page runs before Feathr reads it. */
+export interface WaitOptions {
+  wait_for?: string;
+  wait_until?: "load" | "idle";
+  wait_ms?: number;
+}
+
+/** One automation step, tagged by `action` (see the README's table). */
+export type Step = { action: string } & Record<string, unknown>;
+
+export interface SnapshotElement {
+  selector: string;
+  tag: string;
+  role: string;
+  text: string;
+  href?: string;
+  name?: string;
+}
+
+export interface StepResult {
+  action: string;
+  ok: boolean;
+  error?: ApiErrorBody;
+  url: string;
+  title?: string;
+  navigated?: boolean;
+  status?: number;
+  found?: boolean;
+  value?: unknown;
+  matches?: Record<string, ElementData[]>;
+  links?: { text: string; href: string }[];
+  text?: string;
+  elements?: SnapshotElement[];
+  screenshot?: { width: number; height: number; bytes: number };
+  png_base64?: string;
+  js_errors?: string[];
+  elapsed_ms: number;
+}
+
+export interface RunResponse {
+  ok: boolean;
+  url: string;
+  title?: string;
+  steps: StepResult[];
+  total_ms: number;
 }
 
 export interface ApiErrorBody {
@@ -78,7 +125,7 @@ export interface BatchResponse {
   total_ms: number;
 }
 
-export interface Extract {
+export interface Extract extends WaitOptions {
   selectors: string[];
   links?: boolean;
   text?: boolean;
@@ -136,6 +183,8 @@ export const api = {
   open: (url: string, extract: Extract) => call<PageReport>("POST", "/v1/open", { url, ...extract }),
   batch: (urls: string[], extract: Extract) =>
     call<BatchResponse>("POST", "/v1/batch", { urls, ...extract }),
+  run: (url: string, steps: Step[], wait: WaitOptions) =>
+    call<RunResponse>("POST", "/v1/run", { url, steps, ...wait }),
   storePlan: (signature: Signature, plan: unknown) =>
     call<void>("POST", "/v1/plans", { signature, plan }),
 };

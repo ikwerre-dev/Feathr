@@ -71,7 +71,7 @@ main { max-width: 960px; margin: 0 auto; padding: 8px 16px 64px; }
 .form { display: grid; gap: 12px; }
 .form label { display: grid; gap: 6px; font-weight: 600; font-size: 13px; }
 .form .hint { color: var(--muted); font-weight: 400; }
-.form input:not([type="checkbox"]), .form textarea {
+.form input:not([type="checkbox"]), .form textarea, .form select {
   width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border);
   background: var(--bg); color: var(--text); font: inherit;
 }
@@ -138,6 +138,18 @@ th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--bord
 th { color: var(--muted); font-weight: 600; }
 td.url { word-break: break-all; max-width: 260px; }
 .num { text-align: right; white-space: nowrap; }
+
+.small { font-size: 12.5px; }
+.form .row .hint { font-size: 12px; flex: 1; min-width: 200px; }
+.steps { list-style: none; margin: 10px 0 0; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.steps > li { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+.steps > li.failed { border-color: var(--bad-fg); }
+.step-head { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.step-head .step-target { flex: 1; min-width: 0; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; word-break: normal; }
+.step-error { margin: 8px 0 0; color: var(--bad-fg); font-size: 13px; }
+.steps p { margin: 8px 0 0; }
+pre.value { margin: 8px 0 0; padding: 8px 10px; border-radius: 6px; background: var(--bg); font: 12.5px/1.4 ui-monospace, Menlo, monospace; overflow: auto; max-height: 200px; }
+.snapshot { max-height: 320px; overflow: auto; }
 
 @media (max-width: 600px) {
   .top { flex-direction: column; align-items: flex-start; }

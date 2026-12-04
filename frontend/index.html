@@ -22,6 +22,7 @@
         <button role="tab" aria-selected="true" data-tab="open">Open a page</button>
         <button role="tab" aria-selected="false" data-tab="batch">Batch</button>
         <button role="tab" aria-selected="false" data-tab="shot">Screenshot</button>
+        <button role="tab" aria-selected="false" data-tab="auto">Automate</button>
       </nav>
 
       <section id="tab-open" class="panel">
@@ -29,6 +30,9 @@
           <label>URL <input name="url" type="url" required value="https://example.com" /></label>
           <label>CSS selectors <span class="hint">comma separated</span>
             <input name="selectors" value="h1, p" />
+          </label>
+          <label>Wait for <span class="hint">optional CSS selector; stops as soon as it appears</span>
+            <input name="wait_for" placeholder=".results" />
           </label>
           <div class="row">
             <label class="check"><input name="links" type="checkbox" checked /> Links</label>
@@ -62,6 +66,9 @@ https://www.iana.org/help/example-domains</textarea>
             <label>Height <input name="height" type="number" min="200" max="4000" value="800" /></label>
             <label>Scale <input name="scale" type="number" min="0.5" max="3" step="0.5" value="1" /></label>
           </div>
+          <label>Wait for <span class="hint">optional CSS selector</span>
+            <input name="wait_for" placeholder=".loaded" />
+          </label>
           <div class="row">
             <label class="check"><input name="full_page" type="checkbox" /> Full page</label>
             <label class="check"><input name="js" type="checkbox" checked /> Run JavaScript</label>
@@ -69,6 +76,28 @@ https://www.iana.org/help/example-domains</textarea>
           </div>
         </form>
         <div id="shot-result"></div>
+      </section>
+
+      <section id="tab-auto" class="panel" hidden>
+        <form id="auto-form" class="card form">
+          <div class="row">
+            <label>Example
+              <select name="example" id="auto-example"></select>
+            </label>
+          </div>
+          <label>Start URL <input name="url" type="url" required /></label>
+          <label>Wait for <span class="hint">before the first step; optional CSS selector</span>
+            <input name="wait_for" />
+          </label>
+          <label>Steps <span class="hint">JSON array; find elements by CSS or <code>text=…</code></span>
+            <textarea name="steps" rows="12" spellcheck="false"></textarea>
+          </label>
+          <div class="row">
+            <span class="hint">Actions: goto, click, hover, type, fill, select, check, uncheck, press, submit, scroll, wait, eval, extract, snapshot, screenshot, back</span>
+            <button type="submit">Run steps</button>
+          </div>
+        </form>
+        <div id="auto-result"></div>
       </section>
     </main>
     <script type="module" src="/src/main.ts"></script>
