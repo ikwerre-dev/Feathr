@@ -118,6 +118,11 @@ All notable changes to this project are documented here. The format follows
 - A `max-age` too large for a date made the request fail.
 
 ### Fixed
+- `headless-chicken serve` now reaps idle browser sessions in the background
+  even when no new session requests arrive, enforces per-client session
+  ownership on step and delete endpoints when `--rate-limit` is enabled, and
+  handles `SIGINT`/`SIGTERM` with graceful shutdown that closes active
+  `/v1/stream` views and drains stored sessions cleanly.
 - `ReadableStream.tee()` kept writing to a branch the page had cancelled, and
   failed with "The stream is closed". Next.js sites such as leerob.com then
   showed only their error page.
