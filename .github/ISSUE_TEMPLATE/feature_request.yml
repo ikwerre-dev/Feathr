@@ -16,4 +16,4 @@ body:
     id: cost
     attributes:
       label: Speed and memory impact
-      description: Feathr stays light. How would this affect startup, memory or throughput?
+      description: Headless Chicken stays light. How would this affect startup, memory or throughput?

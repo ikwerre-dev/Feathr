@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Headless Chicken Demo</title>
+    <meta name="description" content="Put the headless chicken to work: open pages, take screenshots, watch them live and automate them." />
+    <link rel="icon" href="/favicon.ico" sizes="48x48" />
+    <link rel="icon" href="/favicon.png" type="image/png" sizes="192x192" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Headless Chicken" />
+    <meta property="og:url" content="https://headless-chicken.pxxl.pro/demo.html" />
+    <meta property="og:title" content="Headless Chicken Demo" />
+    <meta property="og:description" content="Put the headless chicken to work: open pages, take screenshots, watch them live and automate them." />
+    <meta property="og:image" content="https://headless-chicken.pxxl.pro/og.jpg" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="A rooster's head floating in a blue sky. All of the brains… None of the body." />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <header class="sky">
+      <div class="clouds"></div>
+      <div class="bar">
+        <a class="home" href="/">Headless <em>Chicken</em></a>
+        <span id="health" class="status" role="status"><i class="beat"></i><span>Waking up…</span></span>
+      </div>
+      <h1>Put the chicken<br /><em>to work.</em></h1>
+      <img class="rooster" src="/chicken-head.webp" alt="" width="900" height="980" />
+    </header>
+
+    <main>
+      <nav class="tabs" role="tablist" aria-label="What to do">
+        <button role="tab" aria-selected="true" data-tab="open">Open</button>
+        <button role="tab" aria-selected="false" data-tab="shot">Screenshot</button>
+        <button role="tab" aria-selected="false" data-tab="live">Live</button>
+        <button role="tab" aria-selected="false" data-tab="auto">Automate</button>
+        <button role="tab" aria-selected="false" data-tab="batch">Batch</button>
+      </nav>
+
+      <section id="tab-open" class="panel">
+        <form id="open-form" class="window">
+          <div class="window-top">
+            <span class="lights" aria-hidden="true"><i></i><i></i><i></i></span>
+            <input name="url" type="url" required aria-label="Address" value="https://quotes.toscrape.com" />
+            <button type="submit">Open</button>
+          </div>
+          <div class="fields">
+            <label>Pick out <input name="selectors" value="h1, .author" aria-describedby="pick" /><small id="pick">CSS selectors, separated by commas</small></label>
+            <label>Wait for <input name="wait_for" placeholder=".results" aria-describedby="wait" /><small id="wait">Optional. Stops as soon as it appears</small></label>
+            <div class="switches">
+              <label class="switch"><input name="js" type="checkbox" checked /> JavaScript</label>
+              <label class="switch"><input name="links" type="checkbox" checked /> Links</label>
+              <label class="switch"><input name="text" type="checkbox" /> Visible text</label>
+            </div>
+          </div>
+        </form>
+        <div id="open-result"></div>
+      </section>
+
+      <section id="tab-shot" class="panel" hidden>
+        <form id="shot-form" class="window">
+          <div class="window-top">
+            <span class="lights" aria-hidden="true"><i></i><i></i><i></i></span>
+            <input name="url" type="url" required aria-label="Address" value="https://honour.pxxl.pro" />
+            <button type="submit">Capture</button>
+          </div>
+          <div class="fields">
+            <label>Screen
+              <select name="screen">
+                <option value="1280x800x1" selected>Laptop</option>
+                <option value="1920x1080x1">Desktop</option>
+                <option value="820x1180x2">Tablet</option>
+                <option value="390x844x2">Phone</option>
+                <option value="">Custom size</option>
+              </select>
+            </label>
+            <label>Width <input name="width" type="number" min="200" max="4000" value="1280" required /></label>
+            <label>Height <input name="height" type="number" min="200" max="4000" value="800" required /></label>
+            <label>Sharpness
+              <select name="scale">
+                <option value="1" selected>1× (normal)</option>
+                <option value="2">2× (sharp)</option>
+                <option value="3">3× (very sharp)</option>
+              </select>
+            </label>
+            <label>Zoom
+              <select name="zoom">
+                <option value="0.5">50%</option>
+                <option value="0.75">75%</option>
+                <option value="1" selected>100%</option>
+                <option value="1.25">125%</option>
+                <option value="1.5">150%</option>
+                <option value="2">200%</option>
+              </select>
+            </label>
+            <label>Wait for <input name="wait_for" placeholder=".loaded" /></label>
+            <div class="switches">
+              <label class="switch"><input name="mobile" type="checkbox" /> Load as a phone</label>
+              <label class="switch"><input name="full_page" type="checkbox" /> Full page</label>
+              <label class="switch"><input name="js" type="checkbox" checked /> JavaScript</label>
+            </div>
+          </div>
+        </form>
+        <div id="shot-result"></div>
+      </section>
+
+      <section id="tab-live" class="panel" hidden>
+        <form class="window" id="live-form">
+          <div class="window-top">
+            <span class="lights" aria-hidden="true"><i></i><i></i><i></i></span>
+            <input name="url" type="url" required aria-label="Address of the page to watch" value="https://honour.pxxl.pro" />
+            <button type="submit">Watch</button>
+          </div>
+          <div class="screen"><img src="/live-still.jpg" alt="Saved picture of honour.pxxl.pro" /><div class="say" aria-live="polite"></div></div>
+          <div class="window-foot"><i class="beat"></i><b>Not watching yet</b><span class="when"></span></div>
+          <div class="fields">
+            <label>New picture every
+              <select name="interval">
+                <option value="500">Half a second</option>
+                <option value="1000" selected>Second</option>
+                <option value="2000">2 seconds</option>
+                <option value="5000">5 seconds</option>
+              </select>
+            </label>
+          </div>
+        </form>
+      </section>
+
+      <section id="tab-auto" class="panel" hidden>
+        <form id="auto-form" class="window">
+          <div class="window-top">
+            <span class="lights" aria-hidden="true"><i></i><i></i><i></i></span>
+            <input name="url" type="url" required aria-label="Start address" />
+            <button type="submit">Run</button>
+          </div>
+          <div class="fields">
+            <label>Example <select name="example" id="auto-example"></select></label>
+            <label>Wait for <input name="wait_for" placeholder="Before the first step" /></label>
+            <label class="wide">Steps
+              <textarea name="steps" rows="9" spellcheck="false" aria-describedby="actions"></textarea>
+              <small id="actions">Find elements by CSS or <code>text=…</code>. Actions: goto, click, hover, type, fill, select, check, uncheck, press, submit, scroll, wait, eval, extract, snapshot, screenshot, back</small>
+            </label>
+          </div>
+        </form>
+        <div id="auto-result"></div>
+      </section>
+
+      <section id="tab-batch" class="panel" hidden>
+        <form id="batch-form" class="window">
+          <div class="window-top">
+            <span class="lights" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span class="window-name">Many pages at once</span>
+            <button type="submit">Run all</button>
+          </div>
+          <div class="fields">
+            <label class="wide">Addresses
+              <textarea name="urls" rows="5" spellcheck="false" aria-describedby="per-line">https://example.com
+https://example.org
+https://www.iana.org/help/example-domains</textarea>
+              <small id="per-line">One per line. Each counts as one request</small>
+            </label>
+            <label>Pick out <input name="selectors" value="h1" /></label>
+          </div>
+        </form>
+        <div id="batch-result"></div>
+      </section>
+
+      <aside class="same">
+        <h2>Same thing in your terminal</h2>
+        <div class="line"><code id="same-cmd"></code><button id="same-copy" type="button">Copy</button></div>
+      </aside>
+    </main>
+    <footer>
+      Built by <a href="https://honour.pxxl.pro">Robinson Honour</a> · <a href="/credits.html">Credits</a>
+    </footer>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,903 @@
+//! HTTP fetching for Headless Chicken.
+//!
+//! [`Fetcher`] is a pooled HTTP/1.1 + HTTP/2 client built directly on hyper
+//! and rustls. It enforces the limits a headless browser needs when pointed
+//! at untrusted pages: only `http`/`https`, bounded redirects, connect and
+//! total timeouts, and a maximum body size that is checked while streaming
+//! and again while decompressing (so compression bombs are rejected).
+//!
+//! TLS uses the `ring` provider with Mozilla's bundled root certificates.
+//! Not touching the OS trust store keeps process start fast (no system
+//! security frameworks are loaded) and behaviour identical everywhere.
+
+mod cache;
+mod cookies;
+mod guard;
+
+pub use cookies::{CookieJar, MAX_COOKIE_BYTES, MAX_COOKIES};
+
+use std::io::Read;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use http::header::{
+    ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, COOKIE,
+    IF_MODIFIED_SINCE, IF_NONE_MATCH, LOCATION, ORIGIN, REFERER, SET_COOKIE, USER_AGENT,
+};
+use http::{HeaderValue, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper_rustls::HttpsConnector;
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::connect::dns::GaiResolver;
+use hyper_util::rt::TokioExecutor;
+use url::Url;
+
+/// Default `User-Agent` header.
+pub const DEFAULT_USER_AGENT: &str = concat!("HeadlessChicken/", env!("CARGO_PKG_VERSION"));
+
+/// The default user agent of [`Fetcher::mobile`]. Sites that have a separate
+/// phone version look for `Mobile` or `Android`.
+pub const MOBILE_USER_AGENT: &str = concat!(
+    "Mozilla/5.0 (Linux; Android 14; Mobile) HeadlessChicken/",
+    env!("CARGO_PKG_VERSION")
+);
+
+/// Content types Headless Chicken accepts as documents.
+const DOCUMENT_TYPES: &[&str] = &["text/html", "application/xhtml+xml", "text/plain"];
+
+const DOCUMENT_ACCEPT: &str = "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8";
+
+/// Limits and identity used for every request.
+#[derive(Debug, Clone)]
+pub struct FetchConfig {
+    /// `User-Agent` header sent with every request.
+    pub user_agent: String,
+    /// Total time allowed for one request, including redirects and the body.
+    pub timeout: Duration,
+    /// Time allowed to establish a connection.
+    pub connect_timeout: Duration,
+    /// Largest accepted response body in bytes, before and after decompression.
+    pub max_body_bytes: usize,
+    /// Largest number of redirects followed.
+    pub max_redirects: usize,
+    /// In-memory HTTP cache budget in bytes; 0 disables caching.
+    pub cache_bytes: usize,
+    /// Refuse to connect to private, loopback, link-local and other
+    /// non-public addresses, by name, by number or through a redirect. For
+    /// servers that open URLs for people outside the network.
+    pub block_private: bool,
+}
+
+impl Default for FetchConfig {
+    fn default() -> Self {
+        Self {
+            user_agent: DEFAULT_USER_AGENT.to_owned(),
+            timeout: Duration::from_secs(30),
+            connect_timeout: Duration::from_secs(10),
+            max_body_bytes: 10 * 1024 * 1024,
+            max_redirects: 10,
+            cache_bytes: 32 * 1024 * 1024,
+            block_private: false,
+        }
+    }
+}
+
+/// Errors produced while fetching a document.
+#[derive(Debug, thiserror::Error)]
+pub enum FetchError {
+    /// Only `http` and `https` URLs can be fetched.
+    #[error("unsupported URL scheme `{0}` (only http and https are allowed)")]
+    UnsupportedScheme(String),
+    /// The address is not on the public internet and
+    /// [`FetchConfig::block_private`] is set.
+    #[error("this address is on a private network, which is off limits here")]
+    PrivateAddress,
+    /// The request did not finish within the configured timeout.
+    #[error("request timed out")]
+    Timeout,
+    /// The body exceeded [`FetchConfig::max_body_bytes`].
+    #[error("response body exceeds the {limit} byte limit")]
+    TooLarge {
+        /// The configured limit.
+        limit: usize,
+    },
+    /// The response is not an HTML (or plain-text) document.
+    #[error("response is not a document (content-type `{0}`)")]
+    NotADocument(String),
+    /// The TLS configuration could not be built.
+    #[error("TLS setup failed: {0}")]
+    Tls(String),
+    /// Connection, TLS, redirect, decoding or protocol failure.
+    #[error("request failed: {0}")]
+    Http(String),
+}
+
+/// A fetched document.
+#[derive(Debug, Clone)]
+pub struct Response {
+    /// URL after redirects.
+    pub url: Url,
+    /// HTTP status code.
+    pub status: u16,
+    /// The `Content-Type` header, if any.
+    pub content_type: Option<String>,
+    /// Body decoded as UTF-8 (invalid sequences replaced).
+    pub body: String,
+    /// Body size in bytes after content decoding.
+    pub bytes: usize,
+    /// Wall-clock time for the whole request.
+    pub elapsed: Duration,
+    /// True when served from the HTTP cache (fresh or revalidated with a 304).
+    pub from_cache: bool,
+}
+
+/// A fetched resource as raw bytes (images, fonts, binary data).
+#[derive(Debug, Clone)]
+pub struct RawResponse {
+    /// URL after redirects.
+    pub url: Url,
+    /// HTTP status code.
+    pub status: u16,
+    /// The `Content-Type` header, if any.
+    pub content_type: Option<String>,
+    /// Body after content decoding.
+    pub body: Vec<u8>,
+    /// Wall-clock time for the whole request.
+    pub elapsed: Duration,
+    /// True when served from the HTTP cache (fresh or revalidated with a 304).
+    pub from_cache: bool,
+}
+
+impl RawResponse {
+    /// Decodes the body as UTF-8, replacing invalid sequences.
+    pub fn into_text(self) -> Response {
+        let bytes = self.body.len();
+        let body = match String::from_utf8(self.body) {
+            Ok(text) => text,
+            Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+        };
+        Response {
+            url: self.url,
+            status: self.status,
+            content_type: self.content_type,
+            body,
+            bytes,
+            elapsed: self.elapsed,
+            from_cache: self.from_cache,
+        }
+    }
+}
+
+/// A reusable, connection-pooling HTTP client. Cheap to clone.
+#[derive(Clone)]
+pub struct Fetcher {
+    client: Client<HttpsConnector<HttpConnector<guard::Resolver>>, Full<Bytes>>,
+    user_agent: HeaderValue,
+    config: Arc<FetchConfig>,
+    cache: Option<Arc<cache::HttpCache>>,
+    mobile: bool,
+}
+
+impl std::fmt::Debug for Fetcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Fetcher")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+fn tls_config() -> Result<rustls::ClientConfig, FetchError> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    Ok(rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| FetchError::Tls(e.to_string()))?
+        .with_root_certificates(roots)
+        .with_no_client_auth())
+}
+
+impl Fetcher {
+    /// Builds a fetcher with the given limits.
+    pub fn new(config: &FetchConfig) -> Result<Self, FetchError> {
+        let mut http = HttpConnector::new_with_resolver(guard::Resolver {
+            system: GaiResolver::new(),
+            block_private: config.block_private,
+        });
+        http.enforce_http(false);
+        http.set_nodelay(true);
+        http.set_connect_timeout(Some(config.connect_timeout));
+        let https = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_tls_config(tls_config()?)
+            .https_or_http()
+            .enable_http1()
+            .enable_http2()
+            .wrap_connector(http);
+        let client = Client::builder(TokioExecutor::new())
+            .pool_idle_timeout(Duration::from_secs(30))
+            .build(https);
+        let user_agent = HeaderValue::from_str(&config.user_agent)
+            .map_err(|_| FetchError::Http("user agent contains invalid characters".into()))?;
+        Ok(Self {
+            client,
+            user_agent,
+            config: Arc::new(config.clone()),
+            cache: (config.cache_bytes > 0)
+                .then(|| Arc::new(cache::HttpCache::new(config.cache_bytes))),
+            mobile: false,
+        })
+    }
+
+    /// The same client introducing itself as a phone, unless the
+    /// configuration sets a user agent of its own.
+    #[must_use]
+    pub fn mobile(&self) -> Self {
+        let mut phone = self.clone();
+        if self.config.user_agent == DEFAULT_USER_AGENT {
+            phone.user_agent = HeaderValue::from_static(MOBILE_USER_AGENT);
+            phone.mobile = true;
+        }
+        phone
+    }
+
+    /// The `User-Agent` this client sends.
+    pub fn user_agent(&self) -> &str {
+        if self.mobile {
+            MOBILE_USER_AGENT
+        } else {
+            &self.config.user_agent
+        }
+    }
+
+    /// Fetches a document with `GET`.
+    ///
+    /// Non-2xx responses are returned (with their status) rather than treated
+    /// as errors, like a browser would render an error page.
+    pub async fn get(&self, url: &Url) -> Result<Response, FetchError> {
+        self.fetch(url, true).await.map(RawResponse::into_text)
+    }
+
+    /// Fetches a subresource (script, JSON, text) with `GET`. Same limits as
+    /// [`Fetcher::get`], but any content type is accepted.
+    pub async fn get_resource(&self, url: &Url) -> Result<Response, FetchError> {
+        self.fetch(url, false).await.map(RawResponse::into_text)
+    }
+
+    /// Fetches any resource and returns its body as bytes, unmodified.
+    pub async fn get_bytes(&self, url: &Url) -> Result<RawResponse, FetchError> {
+        self.fetch(url, false).await
+    }
+
+    /// Like [`Fetcher::get_resource`], sending `headers` too. Responses can
+    /// depend on those, so requests with any bypass the HTTP cache. They are
+    /// dropped when a redirect leaves the origin.
+    pub async fn get_with_headers(
+        &self,
+        url: &Url,
+        headers: &[(String, String)],
+    ) -> Result<Response, FetchError> {
+        if headers.is_empty() {
+            return self.get_resource(url).await;
+        }
+        let request = Navigation {
+            headers,
+            ..Navigation::default()
+        };
+        self.uncached(url, false, &request).await
+    }
+
+    /// Loads a document the way a user's navigation does: `form` (an
+    /// `application/x-www-form-urlencoded` body) makes it a `POST`, and
+    /// `jar` sends and stores cookies on every hop, redirects included.
+    /// `referrer` is the page the navigation started from; it is sent the
+    /// way browsers do by default (`strict-origin-when-cross-origin`), and
+    /// a form post also sends its `Origin`. CSRF checks rely on both.
+    ///
+    /// Navigations bypass the HTTP cache in both directions: they carry
+    /// cookies and form data, so their responses may be personal.
+    pub async fn navigate(
+        &self,
+        url: &Url,
+        form: Option<&str>,
+        jar: Option<&CookieJar>,
+        referrer: Option<&Url>,
+    ) -> Result<Response, FetchError> {
+        let request = Navigation {
+            form,
+            jar,
+            referrer,
+            headers: &[],
+        };
+        self.uncached(url, true, &request).await
+    }
+
+    async fn uncached(
+        &self,
+        url: &Url,
+        document_only: bool,
+        request: &Navigation<'_>,
+    ) -> Result<Response, FetchError> {
+        let started = Instant::now();
+        match tokio::time::timeout(
+            self.config.timeout,
+            self.fetch_inner(url, document_only, None, request),
+        )
+        .await
+        {
+            Ok(Ok(Fetched::Full(mut raw, _))) => {
+                raw.elapsed = started.elapsed();
+                Ok(raw.into_text())
+            }
+            Ok(Ok(Fetched::NotModified(_))) => {
+                Err(FetchError::Http("unexpected 304 Not Modified".into()))
+            }
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err(FetchError::Timeout),
+        }
+    }
+
+    /// Number of responses currently held in the HTTP cache.
+    pub fn cached_responses(&self) -> usize {
+        self.cache.as_ref().map_or(0, |c| c.len())
+    }
+
+    async fn fetch(&self, url: &Url, document_only: bool) -> Result<RawResponse, FetchError> {
+        let started = Instant::now();
+        // Sites may answer phones differently.
+        let phone_key = self.mobile.then(|| format!("mobile {url}"));
+        let key = phone_key.as_deref().unwrap_or(url.as_str());
+        let cached = self.cache.as_ref().and_then(|c| c.get(key));
+
+        if let Some(entry) = cached.as_ref().filter(|e| e.is_fresh()) {
+            check_document(document_only, entry.content_type.as_deref())?;
+            return Ok(from_entry(entry, started));
+        }
+        let validators = cached
+            .as_ref()
+            .map(|e| (e.etag.clone(), e.last_modified.clone()));
+
+        let result = match tokio::time::timeout(
+            self.config.timeout,
+            self.fetch_inner(url, document_only, validators, &Navigation::default()),
+        )
+        .await
+        {
+            Ok(result) => result?,
+            Err(_) => return Err(FetchError::Timeout),
+        };
+        match result {
+            Fetched::NotModified(meta) => match (&self.cache, cached) {
+                (Some(cache), Some(entry)) => {
+                    cache.revalidated(key, &meta);
+                    check_document(document_only, entry.content_type.as_deref())?;
+                    Ok(from_entry(&entry, started))
+                }
+                // A 304 without a cached copy: the server ignored our (absent)
+                // validators. Treat as an empty response.
+                _ => Err(FetchError::Http("unexpected 304 Not Modified".into())),
+            },
+            Fetched::Full(mut raw, meta) => {
+                if raw.status == 200
+                    && let Some(cache) = &self.cache
+                {
+                    cache.store(key, &raw.url, raw.content_type.clone(), &raw.body, &meta);
+                }
+                raw.elapsed = started.elapsed();
+                Ok(raw)
+            }
+        }
+    }
+
+    async fn fetch_inner(
+        &self,
+        url: &Url,
+        document_only: bool,
+        validators: Option<(Option<String>, Option<String>)>,
+        navigation: &Navigation<'_>,
+    ) -> Result<Fetched, FetchError> {
+        let limit = self.config.max_body_bytes;
+        let mut current = url.clone();
+        let mut redirects = 0usize;
+        let mut form = navigation
+            .form
+            .map(|f| Bytes::copy_from_slice(f.as_bytes()));
+        loop {
+            if !matches!(current.scheme(), "http" | "https") {
+                return Err(FetchError::UnsupportedScheme(current.scheme().to_owned()));
+            }
+            if self.config.block_private && guard::names_private_address(&current) {
+                return Err(FetchError::PrivateAddress);
+            }
+            let mut builder = match &form {
+                // An explicit length: over HTTP/2 some servers read an
+                // empty body without one.
+                Some(body) => Request::post(current.as_str())
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header(CONTENT_LENGTH, body.len()),
+                None => Request::get(current.as_str()),
+            };
+            if let Some(cookie) = navigation.jar.and_then(|jar| jar.header_for(&current)) {
+                builder = builder.header(COOKIE, cookie);
+            }
+            if let Some(from) = navigation.referrer {
+                if let Some(referer) = referer_for(from, &current) {
+                    builder = builder.header(REFERER, referer);
+                }
+                if form.is_some() {
+                    builder = builder.header(ORIGIN, from.origin().ascii_serialization());
+                }
+            }
+            if redirects == 0
+                && let Some((etag, modified)) = &validators
+            {
+                if let Some(etag) = etag {
+                    builder = builder.header(IF_NONE_MATCH, etag.as_str());
+                }
+                if let Some(modified) = modified {
+                    builder = builder.header(IF_MODIFIED_SINCE, modified.as_str());
+                }
+            }
+            let mut accept = if document_only {
+                DOCUMENT_ACCEPT
+            } else {
+                "*/*"
+            };
+            if current.origin() == url.origin() {
+                for (name, value) in navigation.headers {
+                    if name.eq_ignore_ascii_case("accept") {
+                        accept = value;
+                    } else {
+                        builder = builder.header(name, value);
+                    }
+                }
+            }
+            let request = builder
+                .header(USER_AGENT, self.user_agent.clone())
+                .header(ACCEPT, accept)
+                .header(ACCEPT_ENCODING, "gzip, deflate, br")
+                .body(Full::new(form.clone().unwrap_or_default()))
+                .map_err(|e| FetchError::Http(e.to_string()))?;
+            let response = self.client.request(request).await.map_err(|e| {
+                if guard::was_blocked(&e) {
+                    FetchError::PrivateAddress
+                } else {
+                    FetchError::Http(error_chain(&e))
+                }
+            })?;
+            let status = response.status();
+            if let Some(jar) = navigation.jar {
+                for value in response.headers().get_all(SET_COOKIE) {
+                    if let Ok(value) = value.to_str() {
+                        jar.store(&current, value);
+                    }
+                }
+            }
+            if status == StatusCode::NOT_MODIFIED {
+                return Ok(Fetched::NotModified(cache::CacheMeta::from_headers(
+                    response.headers(),
+                )));
+            }
+
+            if status.is_redirection()
+                && status != StatusCode::NOT_MODIFIED
+                && let Some(location) = response
+                    .headers()
+                    .get(LOCATION)
+                    .and_then(|v| v.to_str().ok())
+            {
+                if redirects >= self.config.max_redirects {
+                    return Err(FetchError::Http(format!(
+                        "too many redirects (limit {})",
+                        self.config.max_redirects
+                    )));
+                }
+                redirects += 1;
+                // 307 and 308 repeat the request; the others turn a POST
+                // into a GET, as browsers do.
+                if !matches!(
+                    status,
+                    StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT
+                ) {
+                    form = None;
+                }
+                current = current
+                    .join(location)
+                    .map_err(|e| FetchError::Http(format!("bad redirect: {e}")))?;
+                continue;
+            }
+
+            let headers = response.headers();
+            let meta = cache::CacheMeta::from_headers(headers);
+            let content_type = headers
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            check_document(document_only, content_type.as_deref())?;
+            let declared = headers
+                .get(CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<usize>().ok());
+            if declared.is_some_and(|len| len > limit) {
+                return Err(FetchError::TooLarge { limit });
+            }
+            let encoding = headers
+                .get(CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v.trim().to_ascii_lowercase());
+
+            let mut raw = Vec::with_capacity(declared.unwrap_or(64 * 1024).min(limit));
+            let mut body = response.into_body();
+            while let Some(frame) = body.frame().await {
+                let frame = frame.map_err(|e| FetchError::Http(error_chain(&e)))?;
+                if let Ok(data) = frame.into_data() {
+                    if raw.len() + data.len() > limit {
+                        return Err(FetchError::TooLarge { limit });
+                    }
+                    raw.extend_from_slice(&data);
+                }
+            }
+
+            let body = decode(raw, encoding.as_deref(), limit)?;
+            return Ok(Fetched::Full(
+                RawResponse {
+                    url: current,
+                    status: status.as_u16(),
+                    content_type,
+                    body,
+                    elapsed: Duration::ZERO,
+                    from_cache: false,
+                },
+                meta,
+            ));
+        }
+    }
+}
+
+/// What makes a request a user navigation rather than a plain `GET`.
+#[derive(Default)]
+struct Navigation<'a> {
+    form: Option<&'a str>,
+    jar: Option<&'a CookieJar>,
+    referrer: Option<&'a Url>,
+    headers: &'a [(String, String)],
+}
+
+/// The `Referer` browsers send by default: the full URL (without
+/// credentials or fragment) within an origin, only the origin across
+/// origins, and nothing from HTTPS to HTTP.
+fn referer_for(from: &Url, to: &Url) -> Option<String> {
+    if from.scheme() == "https" && to.scheme() != "https" {
+        return None;
+    }
+    if from.origin() == to.origin() {
+        let mut url = from.clone();
+        url.set_fragment(None);
+        // Only fails for URLs that cannot have credentials, which then
+        // have none to strip.
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+        Some(url.into())
+    } else {
+        Some(format!("{}/", from.origin().ascii_serialization()))
+    }
+}
+
+enum Fetched {
+    Full(RawResponse, cache::CacheMeta),
+    NotModified(cache::CacheMeta),
+}
+
+fn check_document(document_only: bool, content_type: Option<&str>) -> Result<(), FetchError> {
+    if document_only && let Some(ct) = content_type {
+        let mime = ct
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !DOCUMENT_TYPES.contains(&mime.as_str()) {
+            return Err(FetchError::NotADocument(ct.to_owned()));
+        }
+    }
+    Ok(())
+}
+
+fn from_entry(entry: &cache::Entry, started: Instant) -> RawResponse {
+    RawResponse {
+        url: entry.url.clone(),
+        status: 200,
+        content_type: entry.content_type.clone(),
+        body: entry.body.as_ref().clone(),
+        elapsed: started.elapsed(),
+        from_cache: true,
+    }
+}
+
+/// Decompresses a body, refusing output larger than `limit`.
+fn decode(raw: Vec<u8>, encoding: Option<&str>, limit: usize) -> Result<Vec<u8>, FetchError> {
+    let reader: Box<dyn Read + '_> = match encoding {
+        None | Some("identity") | Some("") => return Ok(raw),
+        Some("gzip") | Some("x-gzip") => Box::new(flate2::read::MultiGzDecoder::new(&raw[..])),
+        Some("deflate") => Box::new(flate2::read::ZlibDecoder::new(&raw[..])),
+        Some("br") => Box::new(brotli_decompressor::Decompressor::new(&raw[..], 8192)),
+        Some(other) => {
+            return Err(FetchError::Http(format!(
+                "unsupported content-encoding `{other}`"
+            )));
+        }
+    };
+    let mut out = Vec::with_capacity(raw.len().saturating_mul(4).min(limit));
+    reader
+        .take(limit as u64 + 1)
+        .read_to_end(&mut out)
+        .map_err(|e| FetchError::Http(format!("decoding body: {e}")))?;
+    if out.len() > limit {
+        return Err(FetchError::TooLarge { limit });
+    }
+    Ok(out)
+}
+
+fn error_chain(err: &dyn std::error::Error) -> String {
+    let mut message = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        message.push_str(": ");
+        message.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    message
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use headless_chicken_testkit::FixtureServer;
+
+    fn fetcher() -> Fetcher {
+        Fetcher::new(&FetchConfig::default()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn private_addresses_are_refused_by_name_and_by_number() {
+        let server = FixtureServer::start().await;
+        let port = server.url("/").port().unwrap();
+        let guarded = Fetcher::new(&FetchConfig {
+            block_private: true,
+            ..Default::default()
+        })
+        .unwrap();
+        for host in [
+            "127.0.0.1",
+            "localhost",
+            "2130706433",
+            "0x7f.1",
+            "[::ffff:127.0.0.1]",
+        ] {
+            let url = Url::parse(&format!("http://{host}:{port}/article")).unwrap();
+            let err = guarded.get(&url).await.unwrap_err();
+            assert!(matches!(err, FetchError::PrivateAddress), "{host}: {err}");
+        }
+        assert!(fetcher().get(&server.url("/article")).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn form_posts_follow_303_as_get_and_keep_cookies() {
+        let server = FixtureServer::start().await;
+        let f = fetcher();
+        let jar = CookieJar::new();
+        let page = f
+            .navigate(
+                &server.url("/session"),
+                Some("user=ada&pass=secret"),
+                Some(&jar),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.url.path(), "/account");
+        assert!(page.body.contains("Welcome, Ada"), "{}", page.body);
+        assert_eq!(jar.len(), 1);
+
+        let again = f
+            .navigate(&server.url("/account"), None, Some(&jar), None)
+            .await
+            .unwrap();
+        assert!(again.body.contains("Welcome, Ada"));
+        let anonymous = f
+            .navigate(&server.url("/account"), None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(anonymous.url.path(), "/login");
+    }
+
+    #[test]
+    fn referers_follow_the_default_policy() {
+        let page = Url::parse("https://user:pw@shop.test/cart?id=3#top").unwrap();
+        let same = Url::parse("https://shop.test/checkout").unwrap();
+        let other = Url::parse("https://pay.test/").unwrap();
+        let insecure = Url::parse("http://shop.test/").unwrap();
+        assert_eq!(
+            referer_for(&page, &same).as_deref(),
+            Some("https://shop.test/cart?id=3")
+        );
+        assert_eq!(
+            referer_for(&page, &other).as_deref(),
+            Some("https://shop.test/")
+        );
+        assert_eq!(referer_for(&page, &insecure), None);
+    }
+
+    #[tokio::test]
+    async fn fetches_html() {
+        let server = FixtureServer::start().await;
+        let res = fetcher().get(&server.url("/article")).await.unwrap();
+        assert_eq!(res.status, 200);
+        assert!(res.body.contains("Headless Chicken fixture"));
+        assert_eq!(res.bytes, res.body.len());
+        assert!(res.content_type.unwrap().starts_with("text/html"));
+    }
+
+    #[tokio::test]
+    async fn follows_redirects() {
+        let server = FixtureServer::start().await;
+        let res = fetcher().get(&server.url("/redirect")).await.unwrap();
+        assert_eq!(res.url.path(), "/article");
+    }
+
+    #[tokio::test]
+    async fn limits_redirects() {
+        let server = FixtureServer::start().await;
+        let strict = Fetcher::new(&FetchConfig {
+            max_redirects: 0,
+            ..Default::default()
+        })
+        .unwrap();
+        let err = strict.get(&server.url("/redirect")).await.unwrap_err();
+        assert!(err.to_string().contains("too many redirects"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn error_statuses_are_returned_not_raised() {
+        let server = FixtureServer::start().await;
+        let res = fetcher().get(&server.url("/status/404")).await.unwrap();
+        assert_eq!(res.status, 404);
+    }
+
+    #[tokio::test]
+    async fn rejects_non_http_schemes() {
+        let err = fetcher()
+            .get(&Url::parse("file:///etc/passwd").unwrap())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FetchError::UnsupportedScheme(s) if s == "file"));
+    }
+
+    #[tokio::test]
+    async fn rejects_non_documents() {
+        let server = FixtureServer::start().await;
+        let err = fetcher().get(&server.url("/image.png")).await.unwrap_err();
+        assert!(matches!(err, FetchError::NotADocument(_)));
+    }
+
+    #[tokio::test]
+    async fn resources_accept_any_content_type() {
+        let server = FixtureServer::start().await;
+        let res = fetcher()
+            .get_resource(&server.url("/image.png"))
+            .await
+            .unwrap();
+        assert_eq!(res.status, 200);
+        assert_eq!(res.bytes, 4);
+    }
+
+    #[tokio::test]
+    async fn fresh_responses_are_served_from_cache() {
+        let server = FixtureServer::start().await;
+        let f = fetcher();
+        let first = f.get(&server.url("/cache/fresh")).await.unwrap();
+        let second = f.get(&server.url("/cache/fresh")).await.unwrap();
+        assert!(!first.from_cache);
+        assert!(second.from_cache);
+        assert_eq!(first.body, second.body);
+        assert_eq!(server.hits("fresh"), 1);
+    }
+
+    #[tokio::test]
+    async fn stale_responses_are_revalidated_with_etag() {
+        let server = FixtureServer::start().await;
+        let f = fetcher();
+        f.get(&server.url("/cache/etag")).await.unwrap();
+        let again = f.get(&server.url("/cache/etag")).await.unwrap();
+        assert!(again.from_cache, "a 304 reuses the stored body");
+        assert!(again.body.contains("etag fixture"));
+        assert_eq!(server.hits("etag"), 2);
+        assert_eq!(server.hits("etag-304"), 1);
+    }
+
+    #[tokio::test]
+    async fn no_store_is_never_cached() {
+        let server = FixtureServer::start().await;
+        let f = fetcher();
+        f.get(&server.url("/cache/no-store")).await.unwrap();
+        let again = f.get(&server.url("/cache/no-store")).await.unwrap();
+        assert!(!again.from_cache);
+        assert_eq!(server.hits("no-store"), 2);
+        assert_eq!(f.cached_responses(), 0);
+    }
+
+    #[tokio::test]
+    async fn caching_can_be_disabled() {
+        let server = FixtureServer::start().await;
+        let f = Fetcher::new(&FetchConfig {
+            cache_bytes: 0,
+            ..Default::default()
+        })
+        .unwrap();
+        f.get(&server.url("/cache/fresh")).await.unwrap();
+        f.get(&server.url("/cache/fresh")).await.unwrap();
+        assert_eq!(server.hits("fresh"), 2);
+    }
+
+    #[tokio::test]
+    async fn bytes_are_returned_unmodified() {
+        let server = FixtureServer::start().await;
+        let res = fetcher()
+            .get_bytes(&server.url("/image.png"))
+            .await
+            .unwrap();
+        assert_eq!(res.body, vec![0x89, b'P', b'N', b'G']);
+    }
+
+    #[tokio::test]
+    async fn decodes_gzip_and_brotli() {
+        let server = FixtureServer::start().await;
+        for path in ["/gzip", "/brotli"] {
+            let res = fetcher().get(&server.url(path)).await.unwrap();
+            assert!(
+                res.body.contains("compressed fixture"),
+                "{path}: {}",
+                res.body
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_compression_bombs() {
+        let server = FixtureServer::start().await;
+        let small = Fetcher::new(&FetchConfig {
+            max_body_bytes: 64 * 1024,
+            ..Default::default()
+        })
+        .unwrap();
+        let err = small.get(&server.url("/gzip-bomb")).await.unwrap_err();
+        assert!(matches!(err, FetchError::TooLarge { .. }), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn enforces_body_limit() {
+        let server = FixtureServer::start().await;
+        let small = Fetcher::new(&FetchConfig {
+            max_body_bytes: 1024,
+            ..Default::default()
+        })
+        .unwrap();
+        let err = small.get(&server.url("/big")).await.unwrap_err();
+        assert!(matches!(err, FetchError::TooLarge { limit: 1024 }));
+    }
+
+    #[tokio::test]
+    async fn enforces_timeout() {
+        let server = FixtureServer::start().await;
+        let quick = Fetcher::new(&FetchConfig {
+            timeout: Duration::from_millis(200),
+            ..Default::default()
+        })
+        .unwrap();
+        let err = quick.get(&server.url("/slow")).await.unwrap_err();
+        assert!(matches!(err, FetchError::Timeout), "got {err:?}");
+    }
+}

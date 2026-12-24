@@ -7,55 +7,61 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/ikwerre-dev/Feathr"
-homepage = "https://github.com/ikwerre-dev/Feathr"
+repository = "https://github.com/ikwerre-dev/headless-chicken"
+homepage = "https://github.com/ikwerre-dev/headless-chicken"
 authors = ["The Feathr Authors"]
 keywords = ["headless", "browser", "automation", "scraping", "agents"]
 categories = ["web-programming", "command-line-utilities"]
 
 [workspace.dependencies]
 # Internal crates
-feathr = { path = "crates/feathr", version = "0.1.0" }
-feathr-dom = { path = "crates/feathr-dom", version = "0.1.0" }
-feathr-js = { path = "crates/feathr-js", version = "0.1.0" }
-feathr-render = { path = "crates/feathr-render", version = "0.1.0" }
-feathr-net = { path = "crates/feathr-net", version = "0.1.0" }
-feathr-signature = { path = "crates/feathr-signature", version = "0.1.0" }
-feathr-server = { path = "crates/feathr-server", version = "0.1.0" }
-feathr-testkit = { path = "crates/feathr-testkit" }
+headless-chicken = { path = "crates/headless-chicken", version = "0.1.0" }
+headless-chicken-dom = { path = "crates/headless-chicken-dom", version = "0.1.0" }
+headless-chicken-js = { path = "crates/headless-chicken-js", version = "0.1.0" }
+headless-chicken-render = { path = "crates/headless-chicken-render", version = "0.1.0" }
+headless-chicken-net = { path = "crates/headless-chicken-net", version = "0.1.0" }
+headless-chicken-signature = { path = "crates/headless-chicken-signature", version = "0.1.0" }
+headless-chicken-server = { path = "crates/headless-chicken-server", version = "0.1.0" }
+headless-chicken-testkit = { path = "crates/headless-chicken-testkit" }
 
 # External crates
 anyhow = "1.0.105"
 axum = "0.8.9"
+base64 = "0.23.1"
 blake3 = "1.8.8"
-ego-tree = "0.11.1"
+cssparser = "0.38.0"
 html5ever = "0.40.1"
+memchr = "2.8.3"
 mimalloc = { version = "0.1.52", default-features = false }
 clap = { version = "4.6.10", features = ["derive"] }
-rquickjs = "0.15.0"
+jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }
+rquickjs = { version = "0.15.0", features = ["loader"] }
 brotli = "9.1.3"
 brotli-decompressor = "6.4.0"
 bytes = "1"
 flate2 = "1.1.11"
 http = "1.5.0"
 http-body-util = "0.1.5"
+httpdate = "1.0.3"
 hyper = { version = "1.13.0", features = ["client", "http1", "http2"] }
 hyper-rustls = { version = "0.27.10", default-features = false, features = ["http1", "http2", "ring"] }
 hyper-util = { version = "0.1.21", features = ["client-legacy", "http1", "http2", "tokio"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 webpki-roots = "1.0.12"
-scraper = { version = "0.29.0", default-features = false }
+precomputed-hash = "0.1.1"
+selectors = "0.41.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
 tower = { version = "0.5.3", features = ["util"] }
+tower-http = { version = "0.6", default-features = false, features = ["fs"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 url = "2.5.9"
 
 [workspace.lints.rust]
-# Denied everywhere; the single audited exception is feathr-js/src/prelude_cache.rs.
+# Denied everywhere; the single audited exception is headless-chicken-js/src/prelude_cache.rs.
 unsafe_code = "deny"
 missing_docs = "warn"
 rust_2018_idioms = { level = "warn", priority = -1 }
@@ -74,6 +80,12 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# Maximum optimization for distributed binaries: whole-program LTO. Slower to
+# build than `release`; combine with `make pgo` for the fastest binary.
+[profile.dist]
+inherits = "release"
+lto = "fat"
 
 # Fast-to-build profile for local benchmarking iterations.
 [profile.bench-fast]

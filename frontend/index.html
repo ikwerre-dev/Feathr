@@ -3,74 +3,154 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Feathr Demo</title>
+    <title>Headless Chicken</title>
+    <meta name="description" content="A headless browser in Rust. Starts in milliseconds, runs hundreds of pages in one process." />
+    <link rel="preload" as="image" href="/chicken-head.webp" />
+    <link rel="icon" href="/favicon.ico" sizes="48x48" />
+    <link rel="icon" href="/favicon.png" type="image/png" sizes="192x192" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Headless Chicken" />
+    <meta property="og:url" content="https://headless-chicken.pxxl.pro/" />
+    <meta property="og:title" content="Headless Chicken" />
+    <meta property="og:description" content="A headless browser in Rust. Starts in milliseconds, runs hundreds of pages in one process." />
+    <meta property="og:image" content="https://headless-chicken.pxxl.pro/og.jpg" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="A rooster's head floating in a blue sky. All of the brains… None of the body." />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="stylesheet" href="/src/landing.css" />
   </head>
   <body>
-    <header class="top">
-      <div class="brand">
-        <span class="logo" aria-hidden="true">🪶</span>
-        <div>
-          <h1>Feathr</h1>
-          <p>Feather-light headless browser</p>
-        </div>
+    <div class="hello" id="hello">
+      <h1>Say hello to the headless <span class="swap"><del>browser</del> <ins>chicken.</ins></span></h1>
+      <div class="actions">
+        <a class="ghost star" href="https://github.com/ikwerre-dev/headless-chicken" target="_blank" rel="noopener">
+          <svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+          Star on GitHub<span class="count" id="stars" hidden></span>
+        </a>
       </div>
-      <span id="health" class="pill">checking API…</span>
-    </header>
+    </div>
+
+    <button class="sound" id="sound" type="button" aria-label="Turn sound on">
+      <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M4 9.5v5h3.5L12 18.5v-13L7.500 9.5z" fill="currentColor" />
+        <path class="waves" d="M15.500 9a4.200 4.200 0 0 1 0 6M18 6.500a7.800 7.800 0 0 1 0 11" />
+        <path class="cross" d="m16 9.500 5 5m0-5-5 5" />
+      </svg>
+      <span>Turn sound on</span>
+    </button>
 
     <main>
-      <nav class="tabs" role="tablist">
-        <button role="tab" aria-selected="true" data-tab="open">Open a page</button>
-        <button role="tab" aria-selected="false" data-tab="batch">Batch</button>
-        <button role="tab" aria-selected="false" data-tab="shot">Screenshot</button>
-      </nav>
-
-      <section id="tab-open" class="panel">
-        <form id="open-form" class="card form">
-          <label>URL <input name="url" type="url" required value="https://example.com" /></label>
-          <label>CSS selectors <span class="hint">comma separated</span>
-            <input name="selectors" value="h1, p" />
-          </label>
-          <div class="row">
-            <label class="check"><input name="links" type="checkbox" checked /> Links</label>
-            <label class="check"><input name="text" type="checkbox" /> Visible text</label>
-            <label class="check"><input name="js" type="checkbox" checked /> Run JavaScript</label>
-            <button type="submit">Open</button>
-          </div>
-        </form>
-        <div id="open-result"></div>
+      <div class="story">
+      <div class="stage"><canvas id="stage" role="img" aria-label="The head of a rooster with a bright red comb and an orange eye"></canvas></div>
+      <section id="top" class="hero">
+        <div class="sky">
+          <div class="clouds"></div>
+          <p class="split" id="split"><span>All of the brains…</span><span><em>None</em> of the body.</span></p>
+        </div>
+        <span class="scroll-cue" id="chevron" aria-hidden="true">Scroll down<i></i></span>
       </section>
 
-      <section id="tab-batch" class="panel" hidden>
-        <form id="batch-form" class="card form">
-          <label>URLs <span class="hint">one per line</span>
-            <textarea name="urls" rows="6">https://example.com
-https://example.org
-https://www.iana.org/help/example-domains</textarea>
-          </label>
-          <label>CSS selectors <span class="hint">comma separated</span>
-            <input name="selectors" value="h1" />
-          </label>
-          <div class="row"><button type="submit">Run batch</button></div>
-        </form>
-        <div id="batch-result"></div>
+      <section id="what" class="what">
+        <div class="pin">
+          <h2>Everything a browser does.<br /><span id="what-more">Minus the browser window.</span></h2>
+          <ul class="wheel" id="wheel">
+            <li data-cmd="headless-chicken open https://quotes.toscrape.com -s h1">Open pages</li>
+            <li data-cmd="headless-chicken run https://quotes.toscrape.com '[{&quot;action&quot;:&quot;click&quot;,&quot;selector&quot;:&quot;text=Next&quot;}]'">Click things</li>
+            <li data-cmd="headless-chicken run https://quotes.toscrape.com/login '[{&quot;action&quot;:&quot;fill&quot;,&quot;selector&quot;:&quot;#username&quot;,&quot;text&quot;:&quot;hen&quot;}]'">Fill in forms</li>
+            <li data-cmd="headless-chicken open https://quotes.toscrape.com/js --wait-for .quote">Wait for content</li>
+            <li data-cmd="headless-chicken screenshot https://quotes.toscrape.com -o page.png --full-page">Take screenshots</li>
+            <li data-cmd="headless-chicken batch urls.txt -j 64 -s h1">Run hundreds at once</li>
+            <li data-cmd="claude mcp add headless-chicken -- /path/to/headless-chicken mcp">Work for AI agents</li>
+          </ul>
+          <div class="cmd">
+            <div class="cmd-top"><i></i><i></i><i></i><span id="cmd-label"></span></div>
+            <code id="cmd-text"></code>
+            <button class="copy" id="copy" type="button" aria-label="Copy command">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <g class="sheets"><rect x="9" y="9" width="11" height="11" rx="2.500" /><path d="M5 15H4.500A1.500 1.500 0 0 1 3 13.500v-9A1.500 1.500 0 0 1 4.500 3h9A1.500 1.500 0 0 1 15 4.500V5" /></g>
+                <path class="tick" d="m5 12.500 4.500 4.500L19 7.500" />
+              </svg>
+              <span aria-live="polite">Copy</span>
+            </button>
+          </div>
+        </div>
       </section>
-      <section id="tab-shot" class="panel" hidden>
-        <form id="shot-form" class="card form">
-          <label>URL <input name="url" type="url" required value="https://news.ycombinator.com" /></label>
-          <div class="row">
-            <label>Width <input name="width" type="number" min="200" max="4000" value="1280" /></label>
-            <label>Height <input name="height" type="number" min="200" max="4000" value="800" /></label>
-            <label>Scale <input name="scale" type="number" min="0.5" max="3" step="0.5" value="1" /></label>
+
+      <section id="how" class="how">
+        <div class="pin">
+          <article class="step">
+            <h2>One small binary.</h2>
+            <p>Written in Rust and linked only to the system C library. There is no Chromium to download, and every page is an async task instead of a process.</p>
+          </article>
+          <article class="step">
+            <h2>Runs real JavaScript.</h2>
+            <p>QuickJS with a browser-like DOM. Timers run on a virtual clock, so a page that waits five seconds settles in milliseconds.</p>
+          </article>
+          <article class="step">
+            <h2>Never forgets a page.</h2>
+            <p>Unchanged pages skip the download, the parsing and the painting. Repeat visits come back four to eight times faster.</p>
+          </article>
+          <div class="dots" id="dots" aria-hidden="true"><i></i><i></i><i></i></div>
+        </div>
+      </section>
+
+      </div>
+
+      <section id="live" class="live">
+        <div class="clouds"></div>
+        <h2>Watch it live.</h2>
+        <p class="lede">Type an address. The chicken opens the page and sends back a fresh picture every second.</p>
+        <form class="window" id="live-window">
+          <div class="window-top">
+            <span class="lights" aria-hidden="true"><i></i><i></i><i></i></span>
+            <input name="url" type="url" required aria-label="Address of the page to watch" value="https://honour.pxxl.pro" />
+            <button type="submit">Watch</button>
           </div>
-          <div class="row">
-            <label class="check"><input name="full_page" type="checkbox" /> Full page</label>
-            <label class="check"><input name="js" type="checkbox" checked /> Run JavaScript</label>
-            <button type="submit">Capture</button>
-          </div>
+          <div class="screen"><img src="/live-still.jpg" alt="Saved picture of honour.pxxl.pro" /><div class="say" aria-live="polite"></div></div>
+          <div class="window-foot"><i class="beat"></i><b>Not watching yet</b><span class="when"></span></div>
         </form>
-        <div id="shot-result"></div>
+        <ul class="try" id="live-try">
+          <li><button type="button" data-url="https://honour.pxxl.pro">honour.pxxl.pro</button></li>
+          <li><button type="button" data-url="https://www.unixtimestamp.com">A ticking clock</button></li>
+          <li><button type="button" data-url="https://news.ycombinator.com">Hacker News</button></li>
+        </ul>
+      </section>
+
+      <section id="why" class="why">
+        <h2>Benchmarks</h2>
+        <p class="lede">Headless Chicken against Lightpanda and Chromium. Shorter bars are better.</p>
+        <div id="bench"></div>
+        <p class="fine">Measured on an Apple M4 with 16 GB. Memory for browsers that run several processes is an upper bound. <a href="https://github.com/ikwerre-dev/headless-chicken/blob/main/bench/RESULTS.md">Full results and method</a></p>
+      </section>
+
+      <section id="get" class="get">
+        <h2>Take one home.</h2>
+        <div class="cards">
+          <article>
+            <h3>Command line</h3>
+            <p>Build it from source with Rust.</p>
+            <pre><code>git clone https://github.com/ikwerre-dev/headless-chicken
+cd headless-chicken
+cargo build --release -p headless-chicken-cli</code></pre>
+          </article>
+          <article>
+            <h3>For your agent</h3>
+            <p>Give Claude, Cursor or any MCP client a browser.</p>
+            <pre><code>claude mcp add headless-chicken \
+  -- /path/to/headless-chicken mcp</code></pre>
+          </article>
+        </div>
+        <p class="cta"><a class="pill big" href="/demo.html">Try the demo</a> <a href="https://github.com/ikwerre-dev/headless-chicken" target="_blank" rel="noopener">View on GitHub ›</a></p>
       </section>
     </main>
-    <script type="module" src="/src/main.ts"></script>
+
+    <footer>
+      <a class="pxxl" href="https://pxxl.app">Running on <img src="/pxxl.png" alt="" width="36" height="26" /> <b>Pxxl</b></a>
+      <p class="by">Built by <a href="https://honour.pxxl.pro">Robinson Honour</a></p>
+      <a href="/credits.html">Photo, logo and sound credits</a>
+    </footer>
+    <script type="module" src="/src/landing.ts"></script>
   </body>
 </html>

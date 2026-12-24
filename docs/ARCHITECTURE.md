@@ -1,6 +1,6 @@
 # Architecture
 
-Feathr is a headless browser built around one idea: **a page should cost
+Headless Chicken is a headless browser built around one idea: **a page should cost
 kilobytes and microseconds, not megabytes and hundreds of milliseconds.**
 
 ## Principles
@@ -15,24 +15,24 @@ kilobytes and microseconds, not megabytes and hundreds of milliseconds.**
 ## Crates
 
 ```
-feathr-cli ──► feathr-server ──► feathr ──┬──► feathr-dom
-                                          ├──► feathr-net
-                                          ├──► feathr-js ──► feathr-dom
-                                          ├──► feathr-render
-                                          └──► feathr-signature ──► feathr-dom
+headless-chicken-cli ──► headless-chicken-server ──► headless-chicken ──┬──► headless-chicken-dom
+                                                                        ├──► headless-chicken-net
+                                                                        ├──► headless-chicken-js ──► headless-chicken-dom
+                                                                        ├──► headless-chicken-render
+                                                                        └──► headless-chicken-signature ──► headless-chicken-dom
 ```
 
 | Crate              | Responsibility |
 |--------------------|----------------|
-| `feathr-dom`       | HTML5 parsing into an arena tree; CSS selectors; links, visible text; iterative tree walk. |
-| `feathr-net`       | hyper + rustls client (HTTP/1.1, HTTP/2, gzip/deflate/br) with scheme, redirect, timeout and body-size limits. |
-| `feathr-js`        | QuickJS sandbox: DOM prelude, native bindings, virtual-time timers, limits. |
-| `feathr-render`    | Blitz (Stylo + Taffy + Parley + Vello CPU) layout and paint to PNG; font loading. |
-| `feathr-signature` | Structural hash, content hash and simhash per page; bounded `PlanCache`. |
-| `feathr`           | `Browser`: shared fetcher, concurrency semaphore, plan cache; `open`, `report`, `report_many`. |
-| `feathr-server`    | JSON API over HTTP (axum). |
-| `feathr-cli`       | The `feathr` binary: `open`, `batch`, `serve`. |
-| `feathr-testkit`   | Local fixture server for tests (not published). |
+| `headless-chicken-dom`       | Headless Chicken's own arena DOM (flat node array, one shared text buffer), parsed by Headless Chicken's own byte-oriented HTML tokenizer feeding html5ever's spec-compliant tree builder; CSS selectors (Servo `selectors`); serializer; iterative walks. |
+| `headless-chicken-net`       | hyper + rustls client (HTTP/1.1, HTTP/2, gzip/deflate/br) with scheme, redirect, timeout and body-size limits. |
+| `headless-chicken-js`        | QuickJS sandbox: DOM prelude, native bindings, virtual-time timers, limits. |
+| `headless-chicken-render`    | Blitz (Stylo + Taffy + Parley + Vello CPU) layout and paint to PNG; font loading. |
+| `headless-chicken-signature` | Structural hash, content hash and simhash per page; bounded `PlanCache`. |
+| `headless-chicken`           | `Browser`: shared fetcher, concurrency semaphore, plan cache; `open`, `report`, `report_many`. |
+| `headless-chicken-server`    | JSON API over HTTP (axum). |
+| `headless-chicken-cli`       | The `headless-chicken` binary: `open`, `batch`, `screenshot`, `run`, `serve`, `mcp`. |
+| `headless-chicken-testkit`   | Local fixture server for tests (not published). |
 
 ## Life of a page
 
@@ -43,7 +43,7 @@ open(url)
 fetch ── streaming body, limits enforced ──► Response
   │  release permit
   ▼
-parse ── html5ever ──► Document (arena tree)
+parse ── Headless Chicken tokenizer + html5ever tree builder ──► Document (Headless Chicken arena DOM)
   │
   ▼  only if the page has runnable scripts (and JS is enabled)
 js ── QuickJS on a blocking thread, ≤ 1 engine per core ──► mutated Document
@@ -70,11 +70,54 @@ waiting. Microtasks are drained after every task. Limits: heap, stack,
 wall-clock budget (an interrupt handler stops runaway loops), timer count,
 virtual horizon and number of loads.
 
+Downloads overlap: the scripts a page names start loading together before
+the first one runs, and page `fetch` calls run in parallel. The page waits
+for them in real time, outside its script budget but within a network one,
+and the virtual clock stands still meanwhile.
+
+Module scripts and `defer` scripts run after the parser-inserted ones, in
+document order. Module names are absolute URLs, so `import "./x.js"` resolves
+like in a browser; sources come through the same loader as classic scripts.
+
+How long a page runs is the caller's choice (`Wait`): `idle` (the default)
+runs timers until none are due within the horizon, `load` stops after the
+`load` event, and `wait_for` stops as soon as a selector matches, which is
+often well before the page is idle.
+
+Code most pages never run lives outside the prelude, in `automation.js`
+(clicks, typing, form submission) and `webapis.js` (`FormData`,
+`AbortController`, …). Each is compiled to bytecode once per process and
+loaded into a page only when the page first needs it, because loading
+bytecode costs time in proportion to its size.
+
+## Sessions
+
+`headless_chicken_js::JsPage` keeps a page's interpreter alive between calls. A
+`Session` owns one on a dedicated thread (QuickJS is single-threaded) and
+runs steps sent over a channel: `click` dispatches the pointer events and
+then does what a browser would (follow a link, submit a form, toggle a
+checkbox); `type` sends key events and sets values through the prototype
+setter, so frameworks that track values (React) see the change. After every
+action the page settles on the virtual clock.
+
+The page never navigates itself: link clicks, form submissions and
+`location` changes are recorded, and the session loads the next document
+through `Fetcher::navigate`, which posts forms, sends `Referer`/`Origin` and
+keeps cookies in the session's `CookieJar`. Navigations bypass the shared
+HTTP cache because their responses may be personal.
+
+`Browser::stream` is a session whose virtual clock advances by one interval
+per real interval, with a screenshot after each. A page that has not changed
+reuses the last picture, and a slow page gets fewer frames, not a backlog.
+
+`headless-chicken run`, `POST /v1/run`, the `/v1/sessions` endpoints and the MCP server
+(`headless-chicken mcp`) are thin layers over `Session`.
+
 ## Rendering
 
 `Browser::screenshot` serializes the post-JavaScript DOM and hands it to
-`feathr-render`. Blitz parses it, requests stylesheets, fonts and images
-through a queue that Feathr drains in concurrent batches, resolves style and
+`headless-chicken-render`. Blitz parses it, requests stylesheets, fonts and images
+through a queue that Headless Chicken drains in concurrent batches, resolves style and
 layout, and paints with Vello's multithreaded CPU rasterizer. Rows are
 converted to RGB on a white canvas and streamed into a fast PNG encoder.
 
@@ -86,14 +129,14 @@ page uses them.
 ## Caches
 
 Three bounded caches let an agent revisit pages cheaply. They live in the
-`Browser`, so they help long-lived processes (`feathr serve`, the Rust
+`Browser`, so they help long-lived processes (`headless-chicken serve`, the Rust
 library); one-shot CLI commands keep only the HTTP cache.
 
 | Cache | Key | Skips | Budget |
 |---|---|---|---|
-| HTTP (`feathr-net`) | request URL | the download (`max-age`) or the body (`304` after `ETag`/`Last-Modified` revalidation) | 32 MB |
-| Page (`feathr`) | BLAKE3 of final URL + HTML + JS flag | parsing and JavaScript | 32 MB (estimated DOM size) |
-| Screenshot (`feathr`) | BLAKE3 of final URL + post-JS HTML, plus render options | layout, paint, PNG encoding | 32 MB of PNG |
+| HTTP (`headless-chicken-net`) | request URL | the download (`max-age`) or the body (`304` after `ETag`/`Last-Modified` revalidation) | 32 MB |
+| Page (`headless-chicken`) | BLAKE3 of final URL + HTML + JS flag | parsing and JavaScript | 32 MB (estimated DOM size) |
+| Screenshot (`headless-chicken`) | BLAKE3 of final URL + post-JS HTML, plus render options | layout, paint, PNG encoding | 32 MB of PNG |
 
 Correctness rules: `no-store` responses are never stored and `no-cache` ones
 are always revalidated; pages whose scripts made network requests or hit the
@@ -107,7 +150,7 @@ All caches evict oldest-first when over budget.
 ## `unsafe`
 
 `unsafe` is denied workspace-wide. The single exception is
-`feathr-js/src/prelude_cache.rs`, which loads prelude bytecode that the same
+`headless-chicken-js/src/prelude_cache.rs`, which loads prelude bytecode that the same
 process compiled from the embedded prelude (about 2 ms saved per JavaScript
 page). Bytecode from any other source must never be loaded.
 
@@ -132,7 +175,7 @@ with that plan attached, so the agent can skip discovery.
 | **0.1** ✅ | Fetch, parse, query, signatures, plan cache, concurrency, API, CLI |
 | **0.2** ✅ | JavaScript: QuickJS runtime, DOM bindings, virtual-time event loop, `fetch` |
 | **0.3** ✅ | Rendering: style → layout → paint (Stylo, Taffy, Vello) and full-page screenshots |
-| 0.4 | Interaction: click, type, forms, navigation history, cookies |
-| 0.5 | ES modules, more Web APIs, broader image format support |
+| **0.4** ✅ | Interaction: click, type, forms, navigation history, cookies, sessions, MCP |
+| 0.5 | Import maps, more Web APIs, broader image format support |
 | 0.6 | CDP compatibility layer so existing Puppeteer/Playwright scripts can connect |
 | 0.7 | Official SDKs (TypeScript, Python) over the native API |

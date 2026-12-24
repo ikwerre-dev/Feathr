@@ -1,6 +1,6 @@
-# Contributing to Feathr
+# Contributing to Headless Chicken
 
-Thanks for helping make Feathr lighter and faster. This guide covers how work
+Thanks for helping make Headless Chicken lighter and faster. This guide covers how work
 flows through the project, how to run it, and the code patterns we hold every
 change to.
 
@@ -8,11 +8,11 @@ By participating you agree to follow our [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Ground rules
 
-1. **Speed and memory are features.** A change that makes Feathr slower or
+1. **Speed and memory are features.** A change that makes Headless Chicken slower or
    heavier needs a reason, and a benchmark (see [Benchmarks](#benchmarks)).
 2. **No claim without a measurement.** Performance claims in PRs, docs and
    the README must link to a reproducible benchmark run.
-3. **Tests never touch the internet.** Use `feathr-testkit`'s local fixture
+3. **Tests never touch the internet.** Use `headless-chicken-testkit`'s local fixture
    server.
 4. **Small, focused PRs.** One logical change per PR; one logical change per
    commit.
@@ -23,8 +23,8 @@ Requirements: Rust stable (pinned by `rust-toolchain.toml`), Node.js 20+ (only
 for the frontend demo and benchmarks).
 
 ```bash
-git clone https://github.com/ikwerre-dev/Feathr.git
-cd Feathr
+git clone https://github.com/ikwerre-dev/headless-chicken.git
+cd headless-chicken
 make check        # fmt + clippy + tests, exactly what CI runs
 ```
 
@@ -35,7 +35,7 @@ Useful targets:
 | `make check`     | Format check, clippy (warnings are errors), tests |
 | `make test`      | Run all tests                                     |
 | `make fmt`       | Format all Rust code                              |
-| `make release`   | Build the optimized `feathr` binary               |
+| `make release`   | Build the optimized `headless-chicken` binary               |
 | `make serve`     | Run the API on `127.0.0.1:7070`                   |
 | `make frontend`  | Run the demo UI (needs `make serve` running)      |
 | `make bench`     | Compare against Lightpanda and headless Chromium  |
@@ -49,11 +49,17 @@ Useful targets:
 3. **Commit with [Conventional Commits](https://www.conventionalcommits.org):**
    `type(scope): summary`, e.g. `feat(dom): add closest()` or
    `perf(net): reuse connections across redirects`. Scopes match crate names
-   without the `feathr-` prefix (`dom`, `net`, `signature`, `server`, `cli`).
-4. **Open a PR** using the template. CI must be green.
-5. **Review:** at least one maintainer approval. Address comments with new
-   commits; maintainers squash or rebase on merge.
-6. Add a line to `CHANGELOG.md` under *Unreleased* for user-visible changes.
+   without the `headless-chicken-` prefix (`dom`, `net`, `signature`, `server`, `cli`).
+4. **Open a PR** using the template. `main` is protected, for maintainers
+   too: every change goes through a pull request. These checks must pass:
+   *Rust (ubuntu-latest)*, *Frontend* and *PR title*. *Rust (macos-latest)*
+   also runs but does not block, because GitHub's Mac machines are often busy.
+5. **Review:** a maintainer looks at every contributor's PR. Address comments
+   with new commits, and resolve each conversation.
+6. **Merge:** maintainers squash, so the PR title becomes the commit on `main`
+   and must follow Conventional Commits. The branch is deleted, and the demo
+   site deploys from `main`.
+7. Add a line to `CHANGELOG.md` under *Unreleased* for user-visible changes.
 
 ## Code patterns
 
@@ -61,9 +67,9 @@ These are enforced by review and, where possible, by lints in `Cargo.toml`.
 
 ### Structure
 - **One responsibility per crate.** `dom` knows nothing about the network;
-  `net` knows nothing about HTML. The `feathr` crate composes them. New
+  `net` knows nothing about HTML. The `headless-chicken` crate composes them. New
   subsystems (JS, rendering) get their own crate.
-- **Dependencies point inward:** `cli → server → feathr → {dom, net, js, render, signature}`.
+- **Dependencies point inward:** `cli → server → headless-chicken → {dom, net, js, render, signature}`.
   `render` and `js` never do networking themselves; they ask the caller.
   Never the other way.
 - **Public APIs return owned, serializable data** (`ElementData`, `PageReport`)
@@ -79,7 +85,7 @@ These are enforced by review and, where possible, by lints in `Cargo.toml`.
 
 ### Safety and limits
 - `unsafe` is denied workspace-wide. The only exception is the audited
-  bytecode loader in `feathr-js/src/prelude_cache.rs`. Adding another needs a
+  bytecode loader in `headless-chicken-js/src/prelude_cache.rs`. Adding another needs a
   design discussion, a `SAFETY:` comment and a benchmark proving it is worth it.
 - Anything that consumes untrusted input has a limit: body size, timeouts,
   redirects, batch size, cache capacity. Unbounded growth is a bug.

@@ -1,0 +1,32 @@
+[package]
+name = "headless-chicken-net"
+description = "Bounded, timeout-aware HTTP fetching for the Headless Chicken headless browser."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+brotli-decompressor.workspace = true
+bytes.workspace = true
+flate2.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+httpdate.workspace = true
+hyper.workspace = true
+hyper-rustls.workspace = true
+hyper-util.workspace = true
+rustls.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tower-service = "0.3.3"
+url.workspace = true
+webpki-roots.workspace = true
+
+[dev-dependencies]
+headless-chicken-testkit.workspace = true
+
+[lints]
+workspace = true
