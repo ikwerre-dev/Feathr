@@ -72,6 +72,8 @@ All notable changes to this project are documented here. The format follows
   `matchMedia` answers width, height, orientation, pointer and hover queries.
 
 ### Changed
+- Secure connections use `aws-lc-rs` instead of `ring`, which adds
+  post-quantum key exchange where the site supports it.
 - Scripts, stylesheets, fonts, images and page requests download in
   parallel, and time spent waiting for the network no longer uses up a
   page's script budget (it has its own limit, `JsConfig::network_budget`).
@@ -102,6 +104,9 @@ All notable changes to this project are documented here. The format follows
   at the core count.
 
 ### Fixed
+- `ReadableStream.tee()` kept writing to a branch the page had cancelled, and
+  failed with "The stream is closed". Next.js sites such as leerob.com then
+  showed only their error page.
 - React ignored typing, checkboxes, radio buttons and focus, so its forms
   never submitted; Angular fields never became touched and were not cleared.
   Events now have a capture phase and reach `window`, focus moves with
