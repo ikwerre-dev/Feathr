@@ -212,13 +212,44 @@ __headless_chicken_withInternals((I) => {
     }
     tee() {
       const reader = this.getReader();
-      const out = [];
-      const pump = async (c) => {
-        const { value, done } = await reader.read();
-        for (const branch of out) done ? branch.close() : branch.enqueue(value);
-        if (!done) return;
-      };
-      return [0, 1].map(() => new ReadableStream({ start: (c) => void out.push(c), pull: pump }));
+      // The branches still being read: a cancelled one gets nothing more.
+      const open = new Set();
+      const reasons = [];
+      const cancelled = defer();
+      let reading = null;
+      // Both branches may ask at once; one read serves them both.
+      const pump = () =>
+        (reading ??= reader.read().then(
+          ({ value, done }) => {
+            reading = null;
+            for (const branch of open) done ? branch.close() : branch.enqueue(value);
+            if (done) {
+              open.clear();
+              cancelled.resolve();
+            }
+          },
+          (e) => {
+            for (const branch of open) branch.error(e);
+            open.clear();
+            cancelled.resolve();
+          },
+        ));
+      return [0, 1].map((i) => {
+        let controller;
+        return new ReadableStream({
+          start(c) {
+            controller = c;
+            open.add(c);
+          },
+          pull: pump,
+          cancel(reason) {
+            reasons[i] = reason;
+            // The source stops once nobody reads either branch.
+            if (open.delete(controller) && !open.size) reader.cancel(reasons).then(cancelled.resolve, cancelled.reject);
+            return cancelled.promise;
+          },
+        });
+      });
     }
     pipeThrough({ readable, writable }, options) {
       this.pipeTo(writable, options).catch(() => {});
@@ -314,7 +345,10 @@ __headless_chicken_withInternals((I) => {
       return ReadableStream.prototype.cancel.call({ _s: this._s }, reason);
     }
     releaseLock() {
-      if (this._s) this._s.reader = null;
+      if (!this._s) return;
+      // A read left waiting would take a chunk meant for the next reader.
+      for (const r of this._s.reads.splice(0)) r.reject(new TypeError("The reader was released"));
+      this._s.reader = null;
       this._s = null;
     }
   }
