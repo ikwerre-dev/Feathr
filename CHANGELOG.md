@@ -62,6 +62,11 @@ All notable changes to this project are documented here. The format follows
   via Blitz; `headless-chicken screenshot`, `POST /v1/screenshot`, demo UI tab.
 - Benchmarks for JavaScript-rendered pages and screenshots.
 
+- Screenshot and live view sizes: `--mobile` (a phone's size, touch screen and
+  user agent) and `--zoom`, next to `--width`, `--height` and `--scale`, in the
+  CLI, the API and the demo. Page scripts now see the chosen size, and
+  `matchMedia` answers width, height, orientation, pointer and hover queries.
+
 ### Changed
 - Scripts, stylesheets, fonts, images and page requests download in
   parallel, and time spent waiting for the network no longer uses up a

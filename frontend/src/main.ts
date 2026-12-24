@@ -325,7 +325,21 @@ $<HTMLFormElement>("#batch-form").addEventListener("submit", async (event) => {
 
 let lastImageUrl: string | null = null;
 
-$<HTMLFormElement>("#shot-form").addEventListener("submit", async (event) => {
+// Choosing a screen fills in its size; changing the size makes it custom.
+const shotForm = $<HTMLFormElement>("#shot-form");
+shotForm.addEventListener("input", (event) => {
+  const field = (name: string) => shotForm.elements.namedItem(name) as HTMLInputElement;
+  const { name } = event.target as HTMLInputElement;
+  const screen = field("screen");
+  if (name === "screen" && screen.value) {
+    [field("width").value, field("height").value, field("scale").value] = screen.value.split("x");
+    field("mobile").checked = screen.value.startsWith("390x");
+  } else if (name === "width" || name === "height") {
+    screen.value = "";
+  }
+});
+
+shotForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   const form = new FormData(event.target as HTMLFormElement);
   const out = $<HTMLDivElement>("#shot-result");
@@ -334,6 +348,8 @@ $<HTMLFormElement>("#shot-form").addEventListener("submit", async (event) => {
       width: Number(form.get("width")),
       height: Number(form.get("height")),
       scale: Number(form.get("scale")),
+      zoom: Number(form.get("zoom")),
+      mobile: form.get("mobile") === "on",
       full_page: form.get("full_page") === "on",
       js: form.get("js") === "on",
       wait_for: String(form.get("wait_for") ?? "").trim() || undefined,
@@ -356,7 +372,7 @@ $<HTMLFormElement>("#shot-form").addEventListener("submit", async (event) => {
           ...["fetch_ms", "js_ms", "resources_ms", "layout_ms", "paint_ms", "encode_ms"].map((k) => h("span", {}, `${k.replace("_ms", "")} ${ms(t[k] ?? 0)}`)),
           h("strong", {}, `total ${ms(t.total_ms ?? 0)}`),
         ),
-        h("div", { class: "shot" }, h("img", { src: lastImageUrl, alt: `Screenshot of ${meta.final_url}` })),
+        h("div", { class: "shot" }, h("img", { src: lastImageUrl, alt: `Screenshot of ${meta.final_url}`, style: `max-width: ${meta.width / Number(form.get("scale"))}px` })),
       );
   });
 });
@@ -559,8 +575,9 @@ function command(): string {
   const args = {
     open: () => ["open", get("url"), ...selectors(), ...wait, ...flag(!!get("links"), "--links"), ...flag(!!get("text"), "--text"), ...flag(!get("js"), "--no-js")],
     shot: () => [
-      "screenshot", get("url"), "-o", "page.png", "--width", get("width"), "--height", get("height"),
-      ...(get("scale") === "1" ? [] : ["--scale", get("scale")]), ...wait, ...flag(!!get("full_page"), "--full-page"), ...flag(!get("js"), "--no-js"),
+      "screenshot", get("url"), "-o", "page.png", ...flag(!!get("mobile"), "--mobile"), "--width", get("width"), "--height", get("height"),
+      ...(get("scale") === (get("mobile") ? "2" : "1") ? [] : ["--scale", get("scale")]),
+      ...(get("zoom") === "1" ? [] : ["--zoom", get("zoom")]), ...wait, ...flag(!!get("full_page"), "--full-page"), ...flag(!get("js"), "--no-js"),
     ],
     live: () => ["stream", get("url"), "-i", String(Number(get("interval")) / 1000), "-o", "frames"],
     auto: () => ["run", get("url"), "@steps.json", ...wait],

@@ -188,6 +188,22 @@ fn routes() -> Router {
             }),
         )
         .route("/spa", get(|| async { html(SPA_HTML.to_owned()) }))
+        .route(
+            "/screen",
+            get(|headers: axum::http::HeaderMap| async move {
+                let agent = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok());
+                let site = if agent.is_some_and(|a| a.contains("Mobile")) {
+                    "mobile"
+                } else {
+                    "desktop"
+                };
+                (
+                    [(header::CACHE_CONTROL, "max-age=60")],
+                    html(format!("<script>const touch = 'ontouchstart' in window; \
+                        document.title = `${{innerWidth}}x${{innerHeight}}@${{devicePixelRatio}} ${{touch ? 'touch' : 'mouse'}} {site}`</script>")),
+                )
+            }),
+        )
         .route("/ticker", get(|| async { html(TICKER_HTML.to_owned()) }))
         .route(
             "/spa.js",

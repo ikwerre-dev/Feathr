@@ -62,6 +62,8 @@ export interface ScreenshotRequest extends WaitOptions {
   width: number;
   height: number;
   scale: number;
+  zoom: number;
+  mobile: boolean;
   full_page: boolean;
   js: boolean;
 }

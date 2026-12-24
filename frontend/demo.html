@@ -68,11 +68,37 @@
             <button type="submit">Capture</button>
           </div>
           <div class="fields">
-            <label>Width <input name="width" type="number" min="200" max="4000" value="1280" /></label>
-            <label>Height <input name="height" type="number" min="200" max="4000" value="800" /></label>
-            <label>Scale <input name="scale" type="number" min="0.5" max="3" step="0.5" value="1" /></label>
+            <label>Screen
+              <select name="screen">
+                <option value="1280x800x1" selected>Laptop</option>
+                <option value="1920x1080x1">Desktop</option>
+                <option value="820x1180x2">Tablet</option>
+                <option value="390x844x2">Phone</option>
+                <option value="">Custom size</option>
+              </select>
+            </label>
+            <label>Width <input name="width" type="number" min="200" max="4000" value="1280" required /></label>
+            <label>Height <input name="height" type="number" min="200" max="4000" value="800" required /></label>
+            <label>Sharpness
+              <select name="scale">
+                <option value="1" selected>1× (normal)</option>
+                <option value="2">2× (sharp)</option>
+                <option value="3">3× (very sharp)</option>
+              </select>
+            </label>
+            <label>Zoom
+              <select name="zoom">
+                <option value="0.5">50%</option>
+                <option value="0.75">75%</option>
+                <option value="1" selected>100%</option>
+                <option value="1.25">125%</option>
+                <option value="1.5">150%</option>
+                <option value="2">200%</option>
+              </select>
+            </label>
             <label>Wait for <input name="wait_for" placeholder=".loaded" /></label>
             <div class="switches">
+              <label class="switch"><input name="mobile" type="checkbox" /> Load as a phone</label>
               <label class="switch"><input name="full_page" type="checkbox" /> Full page</label>
               <label class="switch"><input name="js" type="checkbox" checked /> JavaScript</label>
             </div>

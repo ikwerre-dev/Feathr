@@ -38,7 +38,7 @@ pub use session::{
 pub use stream::{Frame, PageStream, StreamOptions};
 
 pub use headless_chicken_dom::{Document, DomError, ElementData, Link, NodeId, Visit};
-pub use headless_chicken_js::{ConsoleLine, JsConfig, JsReport, Wait, WaitUntil};
+pub use headless_chicken_js::{ConsoleLine, JsConfig, JsReport, Viewport, Wait, WaitUntil};
 pub use headless_chicken_net::{FetchConfig, FetchError};
 pub use headless_chicken_signature::{CacheHit, PlanCache, Signature};
 

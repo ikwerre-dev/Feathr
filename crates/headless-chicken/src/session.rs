@@ -580,7 +580,7 @@ impl Driver {
                 }
                 let fetcher = BatchFetcher {
                     preloads: std::sync::Mutex::new(Preloads::new(
-                        self.browser.inner.fetcher.clone(),
+                        self.browser.fetcher(),
                         self.runtime.clone(),
                     )),
                 };
@@ -666,6 +666,8 @@ impl Driver {
         // The old page's engine is released before the next one starts.
         let mut referrer = self.page.take().map(|old| old.url);
         let inner = std::sync::Arc::clone(&self.browser.inner);
+        let fetcher = self.browser.fetcher();
+        let config = self.browser.js_config();
         let mut next = Some((url, form));
         let mut status = 0;
         for _ in 0..MAX_HOPS {
@@ -674,32 +676,30 @@ impl Driver {
             };
             let response = self.runtime.block_on(async {
                 let _permit = inner.limiter.acquire().await.ok();
-                inner
-                    .fetcher
+                fetcher
                     .navigate(&url, form.as_deref(), Some(&self.jar), referrer.as_ref())
                     .await
             })?;
             status = response.status;
             let doc = Document::parse(&response.body, Some(&response.url));
             let loader = NetLoader::new(
-                inner.fetcher.clone(),
+                fetcher.clone(),
                 self.runtime.clone(),
                 &doc,
-                inner.js.max_loads,
+                config.max_loads,
             );
             let _permit = self.runtime.block_on(inner.js_limiter.acquire()).ok();
-            let mut js =
-                JsPage::load(doc, Box::new(loader), &inner.js, wait).map_err(|failed| {
-                    let (_, report) = *failed;
-                    StepError::new(
-                        "js_failed",
-                        report
-                            .errors
-                            .first()
-                            .cloned()
-                            .unwrap_or_else(|| "the JavaScript engine did not start".into()),
-                    )
-                })?;
+            let mut js = JsPage::load(doc, Box::new(loader), &config, wait).map_err(|failed| {
+                let (_, report) = *failed;
+                StepError::new(
+                    "js_failed",
+                    report
+                        .errors
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "the JavaScript engine did not start".into()),
+                )
+            })?;
             next = js.take_navigation().map(|nav| (nav.url, nav.form));
             referrer = Some(response.url.clone());
             self.page = Some(Live {

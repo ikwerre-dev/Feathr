@@ -123,6 +123,7 @@ cargo build --release
 headless-chicken open <url> [-s <css>]... [--links] [--text] [--no-js]     # one page → JSON
 headless-chicken batch urls.txt -j 64 -s h1                                 # many pages → JSON lines
 headless-chicken screenshot <url> -o page.png [--full-page] [--scale 2]     # render to PNG
+headless-chicken screenshot <url> --mobile                                # as a phone sees it
 headless-chicken stream <url> -i 2 -d 60 -o frames                          # watch it live
 headless-chicken run <url> '[{"action":"click","selector":"text=Next"}]'    # drive a page
 headless-chicken serve --addr 127.0.0.1:7070                                # HTTP API
@@ -163,7 +164,7 @@ headless-chicken run https://quotes.toscrape.com/login '[
 | `eval` | `script` | Run JavaScript, return its value as JSON |
 | `extract` | `selectors?`, `links?`, `text?` | Read data |
 | `snapshot` | | List links, buttons and fields with selectors |
-| `screenshot` | `width?`, `height?`, `full_page?`, `scale?`, `path?` | Render a PNG |
+| `screenshot` | `width?`, `height?`, `full_page?`, `scale?`, `zoom?`, `path?` | Render a PNG |
 | `back` | | Previous page |
 
 To let an agent browse, register the MCP server, for example with Claude Code:
@@ -171,6 +172,22 @@ To let an agent browse, register the MCP server, for example with Claude Code:
 ```bash
 claude mcp add headless-chicken -- /path/to/headless-chicken mcp
 ```
+
+#### Screenshot sizes
+
+`screenshot` and `stream` take the same size options in the CLI, the API and
+the Rust `RenderOptions`:
+
+| Option | Default | What it does |
+|---|---|---|
+| `width`, `height` | 1280 × 800 | Size of the window in CSS pixels |
+| `scale` | 1 | Sharpness: 2 gives twice as many pixels in each direction, with the same layout |
+| `zoom` | 1 | Page zoom: 1.5 makes everything 150% as big, in a picture of the same size |
+| `mobile` | off | Loads the page as a phone: 390 × 844 at scale 2 unless given, a touch screen and a mobile user agent |
+
+Page scripts see the chosen size (`innerWidth`, `matchMedia`,
+`devicePixelRatio`). A `screenshot` step in a session resizes only the picture:
+the page's scripts have already run.
 
 ### HTTP API
 
@@ -186,7 +203,7 @@ curl -s localhost:7070/v1/open -H 'content-type: application/json' \
 | POST | `/v1/batch` | `{urls[], selectors?, …}` → reports in order (max 1000) |
 | POST | `/v1/plans` | `{signature, plan}`: remember a page type |
 | GET | `/v1/plans/{structure}` | Read a stored plan |
-| POST | `/v1/screenshot` | `{url, width?, height?, full_page?, scale?, js?}` → `image/png` |
+| POST | `/v1/screenshot` | `{url, width?, height?, full_page?, scale?, zoom?, mobile?, js?}` → `image/png` |
 | POST | `/v1/stream` | `{url, interval_ms?, duration_ms?, width?, …}` → a live view, one PNG per tick (`multipart/x-mixed-replace`; max 8 at once, 10 minutes each) |
 | POST | `/v1/run` | `{url, steps[], wait_for?, …}` → one result per step; screenshots as `png_base64` |
 | POST | `/v1/sessions` | `{url?, wait_for?, …}` → `{id}`: a live page (max 16, ended after 10 idle minutes) |

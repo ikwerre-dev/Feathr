@@ -118,6 +118,8 @@ pub struct JsConfig {
     pub max_loads: usize,
     /// `navigator.userAgent`.
     pub user_agent: String,
+    /// The screen scripts see.
+    pub viewport: Viewport,
 }
 
 impl Default for JsConfig {
@@ -136,6 +138,31 @@ impl Default for JsConfig {
                 ")"
             )
             .to_owned(),
+            viewport: Viewport::default(),
+        }
+    }
+}
+
+/// The screen scripts see (`innerWidth`, `matchMedia`, touch support, …).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Viewport {
+    /// Width in CSS pixels.
+    pub width: u32,
+    /// Height in CSS pixels.
+    pub height: u32,
+    /// `devicePixelRatio`.
+    pub pixel_ratio: f32,
+    /// A phone: touch input and no hovering.
+    pub mobile: bool,
+}
+
+impl Default for Viewport {
+    fn default() -> Self {
+        Self {
+            width: 1280,
+            height: 800,
+            pixel_ratio: 1.0,
+            mobile: false,
         }
     }
 }
@@ -312,6 +339,7 @@ pub(crate) struct State {
     pub(crate) executed: std::collections::HashSet<NodeId>,
     pub(crate) started: Instant,
     pub(crate) user_agent: String,
+    pub(crate) viewport: Viewport,
     deadline: Rc<Cell<Instant>>,
     network_left: Duration,
     /// Stop running timers once this many have run.
@@ -369,6 +397,7 @@ impl State {
             executed: std::collections::HashSet::new(),
             started: Instant::now(),
             user_agent: config.user_agent.clone(),
+            viewport: config.viewport,
             deadline,
             network_left: config.network_budget,
             timer_limit: config.max_timers,

@@ -208,6 +208,16 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, state: Shared) -> Result<()> {
     native!("userAgent", s, move || -> String {
         s.borrow().user_agent.clone()
     });
+    // [width, height, pixel ratio, 1 for a phone].
+    native!("viewport", s, move || -> Vec<f64> {
+        let view = s.borrow().viewport;
+        vec![
+            view.width.into(),
+            view.height.into(),
+            view.pixel_ratio.into(),
+            view.mobile.into(),
+        ]
+    });
     native!("elapsed", s, move || -> f64 {
         s.borrow().started.elapsed().as_secs_f64() * 1000.0
     });

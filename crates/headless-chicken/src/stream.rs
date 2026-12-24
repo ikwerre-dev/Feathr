@@ -82,7 +82,7 @@ impl Browser {
             )));
         }
         let started = Instant::now();
-        let session = self.session()?;
+        let session = self.with_view(&options.render).session()?;
         let opened = session
             .step(Step::Goto {
                 url: url.to_owned(),

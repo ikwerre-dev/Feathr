@@ -72,7 +72,7 @@ main { position: relative; max-width: 1040px; margin: -66px auto 0; padding: 0 2
 .js-note { margin-bottom: 14px; font-size: 14px; color: var(--muted); }
 .js-note.warn, .step-error { color: var(--bad); }
 .shot { margin-top: 18px; border: 1px solid var(--line); border-radius: 11px; overflow: auto; max-height: 75vh; }
-.shot img { display: block; width: 100%; height: auto; }
+.shot img { display: block; width: 100%; height: auto; margin: 0 auto; }
 .facts { display: grid; grid-template-columns: max-content 1fr; gap: 5px 20px; margin-bottom: 14px; font-size: 14px; }
 .facts dt { color: var(--muted); }
 .card .ghost { height: 44px; padding: 0 18px; border: 1px solid var(--line); border-radius: 11px; background: none; color: var(--ink); font: 600 15px var(--sans); cursor: pointer; }
@@ -119,6 +119,7 @@ pre.value { margin: 10px 0 0; padding: 12px 14px; border-radius: 11px; backgroun
   main { padding-inline: 14px; }
   .tabs button { padding: 0 16px; font-size: 15px; }
   .fields { padding: 16px; }
+  #shot-form .fields label:not(.switch) { flex-basis: 110px; }
   .card { padding: 22px 18px; }
   .result-head { flex-wrap: wrap; }
 }

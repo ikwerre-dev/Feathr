@@ -47,8 +47,11 @@ impl ResourceFetcher for Offline {
 }
 
 /// Screenshot settings.
+///
+/// Read from JSON, every field is optional, and `mobile` changes the
+/// defaults of the others to [`RenderOptions::phone`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(from = "PartialOptions")]
 pub struct RenderOptions {
     /// Viewport width in CSS pixels.
     pub width: u32,
@@ -58,6 +61,11 @@ pub struct RenderOptions {
     pub full_page: bool,
     /// Device pixel ratio (2.0 for "retina" screenshots).
     pub scale: f32,
+    /// Page zoom, like Ctrl and + in a browser (1.5 is 150%). The picture
+    /// keeps its size, and the page has less room in it.
+    pub zoom: f32,
+    /// Load the page as a phone does: touch screen, mobile user agent.
+    pub mobile: bool,
     /// Hard cap on the output height in device pixels.
     pub max_height: u32,
     /// Maximum subresources (stylesheets, fonts, images) loaded.
@@ -71,8 +79,73 @@ impl Default for RenderOptions {
             height: 800,
             full_page: false,
             scale: 1.0,
+            zoom: 1.0,
+            mobile: false,
             max_height: 16_384,
             max_resources: 128,
+        }
+    }
+}
+
+impl RenderOptions {
+    /// A phone: 390 by 844 CSS pixels, two device pixels each.
+    pub fn phone() -> Self {
+        Self {
+            width: 390,
+            height: 844,
+            scale: 2.0,
+            mobile: true,
+            ..Self::default()
+        }
+    }
+
+    fn zoom_factor(&self) -> f32 {
+        self.zoom.clamp(0.25, 4.0)
+    }
+
+    /// The size pages see and are laid out for: the viewport divided by the
+    /// zoom.
+    pub fn layout_size(&self) -> (u32, u32) {
+        let css = |v: u32| ((v as f32 / self.zoom_factor()).round() as u32).max(1);
+        (css(self.width), css(self.height))
+    }
+
+    /// Device pixels per CSS pixel of the page: scale times zoom.
+    pub fn pixel_ratio(&self) -> f32 {
+        self.scale.clamp(0.25, 4.0) * self.zoom_factor()
+    }
+}
+
+/// [`RenderOptions`] as written by a caller, who may leave anything out.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct PartialOptions {
+    width: Option<u32>,
+    height: Option<u32>,
+    full_page: bool,
+    scale: Option<f32>,
+    zoom: Option<f32>,
+    mobile: bool,
+    max_height: Option<u32>,
+    max_resources: Option<usize>,
+}
+
+impl From<PartialOptions> for RenderOptions {
+    fn from(given: PartialOptions) -> Self {
+        let base = if given.mobile {
+            Self::phone()
+        } else {
+            Self::default()
+        };
+        Self {
+            width: given.width.unwrap_or(base.width),
+            height: given.height.unwrap_or(base.height),
+            full_page: given.full_page,
+            scale: given.scale.unwrap_or(base.scale),
+            zoom: given.zoom.unwrap_or(base.zoom),
+            mobile: given.mobile,
+            max_height: given.max_height.unwrap_or(base.max_height),
+            max_resources: given.max_resources.unwrap_or(base.max_resources),
         }
     }
 }
@@ -155,6 +228,8 @@ pub fn screenshot(
 ) -> Result<Screenshot, RenderError> {
     let scale = options.scale.clamp(0.25, 4.0);
     let device = |css: u32| (css as f32 * scale).round() as u32;
+    // Zooming packs more device pixels into each of the page's CSS pixels.
+    let ratio = options.pixel_ratio();
     let (vw, vh) = (device(options.width), device(options.height));
     if vw == 0 || vh == 0 || vw > 16_384 || vh > options.max_height {
         return Err(RenderError::InvalidSize {
@@ -170,7 +245,7 @@ pub fn screenshot(
         html,
         DocumentConfig {
             base_url: base_url.map(Url::to_string),
-            viewport: Some(Viewport::new(vw, vh, scale, ColorScheme::Light)),
+            viewport: Some(Viewport::new(vw, vh, ratio, ColorScheme::Light)),
             net_provider: Some(Arc::clone(&provider) as Arc<dyn NetProvider>),
             font_ctx: Some(fonts::context(html)),
             ..Default::default()
@@ -234,17 +309,17 @@ pub fn screenshot(
             .size
             .height
             .max(root.scroll_height())
-            .max(options.height as f32);
+            .max(vh as f32 / ratio);
         (
             vw,
-            ((css_height * scale).ceil() as u32).clamp(1, options.max_height),
+            ((css_height * ratio).ceil() as u32).clamp(1, options.max_height),
         )
     } else {
         (vw, vh)
     };
     let layout_ms = ms(layout_started.elapsed());
 
-    let (png, paint_ms, encode_ms) = paint_and_encode_strips(&mut doc, scale, width, height)?;
+    let (png, paint_ms, encode_ms) = paint_and_encode_strips(&mut doc, ratio, width, height)?;
     let _ = started;
 
     Ok(Screenshot {

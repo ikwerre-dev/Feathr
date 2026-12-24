@@ -37,6 +37,13 @@ use url::Url;
 /// Default `User-Agent` header.
 pub const DEFAULT_USER_AGENT: &str = concat!("HeadlessChicken/", env!("CARGO_PKG_VERSION"));
 
+/// The default user agent of [`Fetcher::mobile`]. Sites that have a separate
+/// phone version look for `Mobile` or `Android`.
+pub const MOBILE_USER_AGENT: &str = concat!(
+    "Mozilla/5.0 (Linux; Android 14; Mobile) HeadlessChicken/",
+    env!("CARGO_PKG_VERSION")
+);
+
 /// Content types Headless Chicken accepts as documents.
 const DOCUMENT_TYPES: &[&str] = &["text/html", "application/xhtml+xml", "text/plain"];
 
@@ -170,6 +177,7 @@ pub struct Fetcher {
     user_agent: HeaderValue,
     config: Arc<FetchConfig>,
     cache: Option<Arc<cache::HttpCache>>,
+    mobile: bool,
 }
 
 impl std::fmt::Debug for Fetcher {
@@ -218,7 +226,29 @@ impl Fetcher {
             config: Arc::new(config.clone()),
             cache: (config.cache_bytes > 0)
                 .then(|| Arc::new(cache::HttpCache::new(config.cache_bytes))),
+            mobile: false,
         })
+    }
+
+    /// The same client introducing itself as a phone, unless the
+    /// configuration sets a user agent of its own.
+    #[must_use]
+    pub fn mobile(&self) -> Self {
+        let mut phone = self.clone();
+        if self.config.user_agent == DEFAULT_USER_AGENT {
+            phone.user_agent = HeaderValue::from_static(MOBILE_USER_AGENT);
+            phone.mobile = true;
+        }
+        phone
+    }
+
+    /// The `User-Agent` this client sends.
+    pub fn user_agent(&self) -> &str {
+        if self.mobile {
+            MOBILE_USER_AGENT
+        } else {
+            &self.config.user_agent
+        }
     }
 
     /// Fetches a document with `GET`.
@@ -315,7 +345,9 @@ impl Fetcher {
 
     async fn fetch(&self, url: &Url, document_only: bool) -> Result<RawResponse, FetchError> {
         let started = Instant::now();
-        let key = url.as_str();
+        // Sites may answer phones differently.
+        let phone_key = self.mobile.then(|| format!("mobile {url}"));
+        let key = phone_key.as_deref().unwrap_or(url.as_str());
         let cached = self.cache.as_ref().and_then(|c| c.get(key));
 
         if let Some(entry) = cached.as_ref().filter(|e| e.is_fresh()) {

@@ -1822,6 +1822,46 @@
     return stub;
   }
 
+  const [viewWidth, viewHeight, pixelRatio, phone] = F.viewport();
+  const MEDIA_WORDS = {
+    all: true,
+    screen: true,
+    orientation: viewWidth > viewHeight ? "landscape" : "portrait",
+    hover: phone ? "none" : "hover",
+    "any-hover": phone ? "none" : "hover",
+    pointer: phone ? "coarse" : "fine",
+    "any-pointer": phone ? "coarse" : "fine",
+    "prefers-color-scheme": "light",
+    "prefers-reduced-motion": "no-preference",
+  };
+  // One condition of a media query, such as `(min-width: 40em)`,
+  // `(400px <= width < 900px)` or `(hover)`.
+  function mediaCondition(text) {
+    const bare = text.replace(/^\(\s*|\s*\)$/g, "");
+    const px = (v) => parseFloat(v) * (/r?em$/.test(v) ? 16 : 1);
+    const size = (name) => (name === "width" ? viewWidth : viewHeight);
+    const [name, value] = bare.split(/\s*:\s*/);
+    if (value === undefined) {
+      const range = /^(?:([\d.]+\w*)\s*(<=?|>=?)\s*)?(width|height)(?:\s*(<=?|>=?)\s*([\d.]+\w*))?$/.exec(bare);
+      if (range) {
+        const compare = (a, op, b) => (op === "<" ? a < b : op === "<=" ? a <= b : op === ">" ? a > b : a >= b);
+        const [, low, op1, dim, op2, high] = range;
+        return (!op1 || compare(px(low), op1, size(dim))) && (!op2 || compare(size(dim), op2, px(high)));
+      }
+      const word = MEDIA_WORDS[bare];
+      return word === true || (word !== undefined && word !== "none");
+    }
+    const limit = /^(min-|max-)?(?:device-)?(width|height)$/.exec(name);
+    if (!limit) return MEDIA_WORDS[name] === value;
+    const [, bound, dim] = limit;
+    return bound === "min-" ? size(dim) >= px(value) : bound === "max-" ? size(dim) <= px(value) : size(dim) === px(value);
+  }
+  const mediaMatches = (query) =>
+    query.toLowerCase().split(",").some((part) => {
+      const [, prefix, rest] = /^\s*(?:(not|only)\s+)?(.*?)\s*$/s.exec(part);
+      return rest.split(/\s+and\s+/).every(mediaCondition) !== (prefix === "not");
+    });
+
   const globals = {
     AbortController: lazyClass("AbortController"),
     AbortSignal: lazyClass("AbortSignal", ["abort", "timeout", "any"]),
@@ -1862,13 +1902,13 @@
       userAgent: F.userAgent(),
       language: "en-US",
       languages: ["en-US", "en"],
-      platform: "Linux x86_64",
+      platform: phone ? "Linux armv8l" : "Linux x86_64",
       vendor: "",
       onLine: true,
       cookieEnabled: true,
       webdriver: false,
       hardwareConcurrency: 4,
-      maxTouchPoints: 0,
+      maxTouchPoints: phone ? 5 : 0,
       sendBeacon: () => true,
       clipboard: { writeText: () => Promise.resolve(), readText: () => Promise.resolve("") },
       serviceWorker: undefined,
@@ -1887,12 +1927,13 @@
       forward() {},
       go() {},
     },
-    screen: { width: 1280, height: 800, availWidth: 1280, availHeight: 800, colorDepth: 24, pixelDepth: 24 },
-    innerWidth: 1280,
-    innerHeight: 800,
-    outerWidth: 1280,
-    outerHeight: 800,
-    devicePixelRatio: 1,
+    screen: { width: viewWidth, height: viewHeight, availWidth: viewWidth, availHeight: viewHeight, colorDepth: 24, pixelDepth: 24 },
+    innerWidth: viewWidth,
+    innerHeight: viewHeight,
+    outerWidth: viewWidth,
+    outerHeight: viewHeight,
+    devicePixelRatio: pixelRatio,
+    ...(phone ? { ontouchstart: null, ontouchmove: null, ontouchend: null } : {}),
     scrollX: 0,
     scrollY: 0,
     pageXOffset: 0,
@@ -1929,7 +1970,7 @@
     atob,
     btoa,
     getComputedStyle: (el) => el.style,
-    matchMedia: (q) => ({ matches: false, media: String(q), onchange: null, ...noopListenerTarget }),
+    matchMedia: (q) => ({ matches: mediaMatches(String(q)), media: String(q), onchange: null, ...noopListenerTarget }),
     getSelection: () => ({ rangeCount: 0, removeAllRanges() {}, addRange() {}, toString: () => "" }),
     scrollTo() {},
     scrollBy() {},

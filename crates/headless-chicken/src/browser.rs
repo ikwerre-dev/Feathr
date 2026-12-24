@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use headless_chicken_dom::Document;
-use headless_chicken_js::{JsConfig, JsReport, Wait};
+use headless_chicken_js::{JsConfig, JsReport, Viewport, Wait};
 use headless_chicken_net::{FetchConfig, Fetcher};
 use headless_chicken_signature::{PlanCache, Signature};
 use tokio::runtime::Handle;
@@ -84,6 +84,8 @@ pub(crate) struct Inner {
 #[derive(Clone)]
 pub struct Browser {
     pub(crate) inner: Arc<Inner>,
+    /// The screen pages see.
+    view: Viewport,
 }
 
 impl std::fmt::Debug for Browser {
@@ -146,9 +148,9 @@ impl Page {
 impl Browser {
     /// Creates a browser.
     pub fn new(config: BrowserConfig) -> Result<Self, Error> {
-        let mut js = config.js;
-        js.user_agent.clone_from(&config.fetch.user_agent);
+        let js = config.js;
         Ok(Self {
+            view: js.viewport,
             inner: Arc::new(Inner {
                 fetcher: Fetcher::new(&config.fetch)?,
                 limiter: Semaphore::new(config.max_concurrency.max(1)),
@@ -201,6 +203,40 @@ impl Browser {
         self.open_waiting(url, javascript, &Wait::default()).await
     }
 
+    /// The same browser with the screen of `render`: pages opened with it see
+    /// that width, height and pixel ratio, and a phone if it is `mobile`.
+    /// [`Browser::screenshot`] and [`Browser::stream`] do this themselves.
+    #[must_use]
+    pub fn with_view(&self, render: &headless_chicken_render::RenderOptions) -> Self {
+        let (width, height) = render.layout_size();
+        Self {
+            inner: Arc::clone(&self.inner),
+            view: Viewport {
+                width,
+                height,
+                pixel_ratio: render.pixel_ratio(),
+                mobile: render.mobile,
+            },
+        }
+    }
+
+    pub(crate) fn fetcher(&self) -> Fetcher {
+        if self.view.mobile {
+            self.inner.fetcher.mobile()
+        } else {
+            self.inner.fetcher.clone()
+        }
+    }
+
+    pub(crate) fn js_config(&self) -> JsConfig {
+        let mut config = self.inner.js.clone();
+        config.viewport = self.view;
+        self.fetcher()
+            .user_agent()
+            .clone_into(&mut config.user_agent);
+        config
+    }
+
     /// Like [`Browser::open_with`], letting the page run as `wait` asks:
     /// stop right after `load`, or run until a selector appears.
     pub async fn open_waiting(
@@ -234,10 +270,13 @@ impl Browser {
         // memory. Closed only if the semaphore is dropped, which cannot
         // happen while `self` is alive.
         let _permit = self.inner.limiter.acquire().await.ok();
-        let response = self.inner.fetcher.get(&parsed).await?;
+        let fetcher = self.fetcher();
+        let response = fetcher.get(&parsed).await?;
 
         let cache_key = self.inner.pages.enabled().then(|| {
-            crate::page_cache::key(response.url.as_str(), &response.body, javascript, wait)
+            // Without scripts, a page is the same on every screen.
+            let view = javascript.then_some(&self.view);
+            crate::page_cache::key(response.url.as_str(), &response.body, view, wait)
         });
         if let Some(content) = cache_key.as_ref().and_then(|k| self.inner.pages.get(k)) {
             return Ok(Page {
@@ -265,14 +304,9 @@ impl Browser {
         let mut js_report = None;
         let mut js_time = Duration::ZERO;
         if javascript && headless_chicken_js::has_scripts(&document) {
-            let config = self.inner.js.clone();
+            let config = self.js_config();
             // Before waiting for an engine slot: scripts download meanwhile.
-            let loader = NetLoader::new(
-                self.inner.fetcher.clone(),
-                Handle::current(),
-                &document,
-                config.max_loads,
-            );
+            let loader = NetLoader::new(fetcher, Handle::current(), &document, config.max_loads);
             let _js_permit = self.inner.js_limiter.acquire().await.ok();
             let js_started = Instant::now();
             let wait = wait.clone();
@@ -378,8 +412,9 @@ impl Browser {
         options: &ScreenshotOptions,
     ) -> Result<ScreenshotResult, Error> {
         let started = Instant::now();
-        let mut preloads = Preloads::new(self.inner.fetcher.clone(), Handle::current());
-        let page = self
+        let browser = self.with_view(&options.render);
+        let mut preloads = Preloads::new(browser.fetcher(), Handle::current());
+        let page = browser
             .open_inner(
                 url,
                 options.js.unwrap_or(self.inner.javascript),
@@ -686,6 +721,28 @@ mod tests {
         assert!(report.js.is_none());
         assert!(report.matches["li.item"].is_empty());
         assert_eq!(report.title.as_deref(), Some("Loading…"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pages_see_the_screen_of_the_screenshot() {
+        let server = FixtureServer::start().await;
+        let url = server.url("/screen");
+        let browser = browser();
+        let shot = |json: &str| {
+            let options: ScreenshotOptions = serde_json::from_str(json).unwrap();
+            let (browser, url) = (browser.clone(), url.clone());
+            async move { browser.screenshot(url.as_str(), &options).await.unwrap() }
+        };
+        let desktop = shot("{}").await;
+        assert_eq!(desktop.title.as_deref(), Some("1280x800@1 mouse desktop"));
+        let phone = shot(r#"{"mobile": true}"#).await;
+        assert_eq!(phone.title.as_deref(), Some("390x844@2 touch mobile"));
+        assert_eq!((phone.width, phone.height), (780, 1688));
+        let zoomed = shot(r#"{"zoom": 2}"#).await;
+        assert_eq!(zoomed.title.as_deref(), Some("640x400@2 mouse desktop"));
+        assert_eq!((zoomed.width, zoomed.height), (1280, 800));
+        // The phone's copy of the page was not cached for everyone.
+        assert_eq!(shot("{}").await.title, desktop.title);
     }
 
     #[tokio::test(flavor = "multi_thread")]

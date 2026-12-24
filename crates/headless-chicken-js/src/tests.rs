@@ -806,3 +806,33 @@ fn requests_overlap_and_network_waits_are_not_script_time() {
     assert!(!report.timed_out);
     assert_eq!(report.network_loads, 4);
 }
+
+#[test]
+fn scripts_see_the_viewport() {
+    let config = JsConfig {
+        viewport: Viewport {
+            width: 390,
+            height: 844,
+            pixel_ratio: 2.0,
+            mobile: true,
+        },
+        ..JsConfig::default()
+    };
+    let (_, report) = run_with(
+        r#"<script>
+        console.log(innerWidth, innerHeight, devicePixelRatio, screen.width, navigator.maxTouchPoints);
+        const yes = ["(max-width: 600px)", "(min-width:20em) and (max-width: 40em)", "(orientation: portrait)",
+            "(pointer: coarse)", "(hover: none)", "print, screen and (width < 400px)", "(300px <= width <= 390px)",
+            "not print", "only screen", "(any-pointer)", ""];
+        const no = ["(min-width: 768px)", "(orientation: landscape)", "(hover)", "(hover: hover)", "print",
+            "(prefers-color-scheme: dark)", "(width >= 400px)", "not screen", "(made-up: thing)", "(made-up)"];
+        console.log(yes.filter((q) => !matchMedia(q).matches).join() || "yes");
+        console.log(no.filter((q) => matchMedia(q).matches).join() || "no");
+        </script>"#,
+        Box::new(NoNetwork),
+        &config,
+    );
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let lines: Vec<_> = report.console.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(lines, ["390 844 2 390 5", "yes", "no"]);
+}

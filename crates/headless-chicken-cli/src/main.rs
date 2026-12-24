@@ -65,15 +65,8 @@ enum Command {
         /// Capture the whole page, not just the viewport.
         #[arg(long)]
         full_page: bool,
-        /// Viewport width in CSS pixels.
-        #[arg(long, default_value_t = 1280)]
-        width: u32,
-        /// Viewport height in CSS pixels.
-        #[arg(long, default_value_t = 800)]
-        height: u32,
-        /// Device pixel ratio, e.g. 2 for retina.
-        #[arg(long, default_value_t = 1.0)]
-        scale: f32,
+        #[command(flatten)]
+        size: SizeArgs,
         /// Don't run page JavaScript.
         #[arg(long)]
         no_js: bool,
@@ -97,12 +90,8 @@ enum Command {
         /// Directory for the frames.
         #[arg(short, long, default_value = "frames")]
         out_dir: std::path::PathBuf,
-        /// Viewport width in CSS pixels.
-        #[arg(long, default_value_t = 1280)]
-        width: u32,
-        /// Viewport height in CSS pixels.
-        #[arg(long, default_value_t = 800)]
-        height: u32,
+        #[command(flatten)]
+        size: SizeArgs,
         #[command(flatten)]
         net: NetArgs,
     },
@@ -183,6 +172,46 @@ struct ExtractArgs {
     no_js: bool,
     #[command(flatten)]
     wait: WaitArgs,
+}
+
+/// The size of the picture and of the page in it.
+#[derive(clap::Args)]
+struct SizeArgs {
+    /// Take the picture as a phone: 390 by 844 at scale 2 unless given,
+    /// a touch screen and a mobile user agent.
+    #[arg(long)]
+    mobile: bool,
+    /// Viewport width in CSS pixels [default: 1280].
+    #[arg(long)]
+    width: Option<u32>,
+    /// Viewport height in CSS pixels [default: 800].
+    #[arg(long)]
+    height: Option<u32>,
+    /// Device pixels per CSS pixel, 0.25 to 4; 2 gives a sharper picture with
+    /// twice the width and height [default: 1].
+    #[arg(long)]
+    scale: Option<f32>,
+    /// Page zoom, 0.25 to 4; 1.5 makes everything on the page 150% as big in
+    /// a picture of the same size.
+    #[arg(long, default_value_t = 1.0)]
+    zoom: f32,
+}
+
+impl From<SizeArgs> for RenderOptions {
+    fn from(args: SizeArgs) -> Self {
+        let base = if args.mobile {
+            Self::phone()
+        } else {
+            Self::default()
+        };
+        Self {
+            width: args.width.unwrap_or(base.width),
+            height: args.height.unwrap_or(base.height),
+            scale: args.scale.unwrap_or(base.scale),
+            zoom: args.zoom,
+            ..base
+        }
+    }
 }
 
 #[derive(Args)]
@@ -353,9 +382,7 @@ fn main() -> Result<()> {
             url,
             output,
             full_page,
-            width,
-            height,
-            scale,
+            size,
             no_js,
             wait,
             net,
@@ -366,11 +393,8 @@ fn main() -> Result<()> {
             let browser = browser(&net, 1, false)?;
             let options = ScreenshotOptions {
                 render: RenderOptions {
-                    width,
-                    height,
                     full_page,
-                    scale,
-                    ..Default::default()
+                    ..size.into()
                 },
                 js: no_js.then_some(false),
                 wait: wait.into(),
@@ -390,8 +414,7 @@ fn main() -> Result<()> {
             interval,
             duration,
             out_dir,
-            width,
-            height,
+            size,
             net,
         } => {
             let rt = tokio::runtime::Builder::new_multi_thread()
@@ -401,11 +424,7 @@ fn main() -> Result<()> {
             let options = StreamOptions {
                 interval_ms: (interval * 1000.0) as u64,
                 duration_ms: (duration * 1000.0) as u64,
-                render: RenderOptions {
-                    width,
-                    height,
-                    ..Default::default()
-                },
+                render: size.into(),
             };
             rt.block_on(async {
                 let mut stream = browser.stream(&url, &options).await?;
