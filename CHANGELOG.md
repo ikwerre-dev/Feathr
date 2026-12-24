@@ -72,6 +72,8 @@ All notable changes to this project are documented here. The format follows
   `matchMedia` answers width, height, orientation, pointer and hover queries.
 
 ### Changed
+- Secure connections use `aws-lc-rs` instead of `ring`, which adds
+  post-quantum key exchange where the site supports it.
 - Scripts, stylesheets, fonts, images and page requests download in
   parallel, and time spent waiting for the network no longer uses up a
   page's script budget (it has its own limit, `JsConfig::network_budget`).
