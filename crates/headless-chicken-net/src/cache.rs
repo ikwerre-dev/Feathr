@@ -65,7 +65,8 @@ impl CacheMeta {
         }
         self.max_age
             .filter(|age| !age.is_zero())
-            .map(|age| now + age)
+            // A year stands in for "forever"; larger numbers can overflow.
+            .map(|age| now + age.min(Duration::from_secs(365 * 24 * 3600)))
     }
 
     fn has_validators(&self) -> bool {
@@ -175,5 +176,24 @@ impl HttpCache {
 
     pub(crate) fn len(&self) -> usize {
         self.inner.lock().map(|i| i.entries.len()).unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn any_max_age_is_safe() {
+        for (value, fresh) in [
+            ("max-age=18446744073709551615", true),
+            ("max-age=0", false),
+            ("max-age=99999999999999999999999", false),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(CACHE_CONTROL, http::HeaderValue::from_static(value));
+            let meta = CacheMeta::from_headers(&headers);
+            assert_eq!(meta.fresh_until(Instant::now()).is_some(), fresh, "{value}");
+        }
     }
 }
