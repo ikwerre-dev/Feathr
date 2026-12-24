@@ -22,7 +22,8 @@ use tokio::sync::{mpsc, oneshot};
 use url::Url;
 
 use crate::Error;
-use crate::browser::{BatchFetcher, Browser, NetLoader};
+use crate::browser::Browser;
+use crate::loader::{BatchFetcher, NetLoader, Preloads};
 
 /// Most steps accepted by one [`Browser::run`].
 pub const MAX_STEPS: usize = 200;
@@ -339,6 +340,7 @@ impl Session {
                     jar: CookieJar::new(),
                     page: None,
                     history: Vec::new(),
+                    last_shot: None,
                 };
                 while let Some(job) = queue.blocking_recv() {
                     let result = driver.run(job.step);
@@ -382,6 +384,13 @@ struct Driver {
     jar: CookieJar,
     page: Option<Live>,
     history: Vec<Url>,
+    /// The last screenshot and a hash of the HTML it shows, so a page that
+    /// has not changed is not drawn again.
+    last_shot: Option<(
+        blake3::Hash,
+        RenderOptions,
+        headless_chicken_render::Screenshot,
+    )>,
 }
 
 /// What a step produced besides success.
@@ -390,6 +399,21 @@ struct Outcome {
     status: Option<u16>,
     navigated: bool,
     result: StepResult,
+}
+
+fn screenshot_outcome(shot: &headless_chicken_render::Screenshot) -> Outcome {
+    Outcome {
+        result: StepResult {
+            screenshot: Some(ShotInfo {
+                width: shot.width,
+                height: shot.height,
+                bytes: shot.png.len(),
+            }),
+            png: Some(shot.png.clone()),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
 }
 
 impl Driver {
@@ -538,11 +562,27 @@ impl Driver {
             Step::Screenshot { render, .. } => {
                 let (html, base) = {
                     let page = self.page()?;
-                    (page.js.document().to_html(), page.url.clone())
+                    (
+                        crate::loader::render_html(&page.js.document()),
+                        page.url.clone(),
+                    )
                 };
+                let mut hash = blake3::Hasher::new();
+                hash.update(base.as_str().as_bytes());
+                hash.update(html.as_bytes());
+                let hash = hash.finalize();
+                if let Some((_, _, shot)) = self
+                    .last_shot
+                    .as_ref()
+                    .filter(|(h, r, _)| *h == hash && *r == render)
+                {
+                    return Ok(screenshot_outcome(shot));
+                }
                 let fetcher = BatchFetcher {
-                    fetcher: self.browser.inner.fetcher.clone(),
-                    runtime: self.runtime.clone(),
+                    preloads: std::sync::Mutex::new(Preloads::new(
+                        self.browser.fetcher(),
+                        self.runtime.clone(),
+                    )),
                 };
                 let _permit = self
                     .runtime
@@ -551,18 +591,10 @@ impl Driver {
                 let shot =
                     headless_chicken_render::screenshot(&html, Some(&base), &fetcher, &render)
                         .map_err(Error::from)?;
-                Ok(Outcome {
-                    result: StepResult {
-                        screenshot: Some(ShotInfo {
-                            width: shot.width,
-                            height: shot.height,
-                            bytes: shot.png.len(),
-                        }),
-                        png: Some(shot.png),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                })
+                let outcome = screenshot_outcome(&shot);
+                // A missing file may load next time, so don't settle for it.
+                self.last_shot = (shot.resources_failed == 0).then_some((hash, render, shot));
+                Ok(outcome)
             }
             Step::Back => {
                 let previous = self
@@ -634,6 +666,8 @@ impl Driver {
         // The old page's engine is released before the next one starts.
         let mut referrer = self.page.take().map(|old| old.url);
         let inner = std::sync::Arc::clone(&self.browser.inner);
+        let fetcher = self.browser.fetcher();
+        let config = self.browser.js_config();
         let mut next = Some((url, form));
         let mut status = 0;
         for _ in 0..MAX_HOPS {
@@ -642,30 +676,30 @@ impl Driver {
             };
             let response = self.runtime.block_on(async {
                 let _permit = inner.limiter.acquire().await.ok();
-                inner
-                    .fetcher
+                fetcher
                     .navigate(&url, form.as_deref(), Some(&self.jar), referrer.as_ref())
                     .await
             })?;
             status = response.status;
             let doc = Document::parse(&response.body, Some(&response.url));
-            let loader = NetLoader {
-                fetcher: inner.fetcher.clone(),
-                runtime: self.runtime.clone(),
-            };
+            let loader = NetLoader::new(
+                fetcher.clone(),
+                self.runtime.clone(),
+                &doc,
+                config.max_loads,
+            );
             let _permit = self.runtime.block_on(inner.js_limiter.acquire()).ok();
-            let mut js =
-                JsPage::load(doc, Box::new(loader), &inner.js, wait).map_err(|failed| {
-                    let (_, report) = *failed;
-                    StepError::new(
-                        "js_failed",
-                        report
-                            .errors
-                            .first()
-                            .cloned()
-                            .unwrap_or_else(|| "the JavaScript engine did not start".into()),
-                    )
-                })?;
+            let mut js = JsPage::load(doc, Box::new(loader), &config, wait).map_err(|failed| {
+                let (_, report) = *failed;
+                StepError::new(
+                    "js_failed",
+                    report
+                        .errors
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "the JavaScript engine did not start".into()),
+                )
+            })?;
             next = js.take_navigation().map(|nav| (nav.url, nav.form));
             referrer = Some(response.url.clone());
             self.page = Some(Live {

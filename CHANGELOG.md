@@ -7,6 +7,27 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- `Intl` and the `toLocale…` methods, in English: dates with time zones,
+  numbers, currencies, plurals, lists, relative times, sorting and text
+  segments. Other languages are accepted and written in English. Pages that
+  used `Intl` crashed before. Also `Window` and `DOMRect`.
+- Live view: `Browser::stream`, `headless-chicken stream` and
+  `POST /v1/stream` keep a page running in real time and send a PNG every
+  tick (`multipart/x-mixed-replace` over HTTP). The demo has a Live tab.
+- `--block-private` (`FetchConfig::block_private`): refuse addresses that are
+  not on the public internet, checked at connection time.
+- `headless-chicken serve --live-per-day N`: seconds of live view per client
+  address and day.
+- `headless-chicken serve --rate-limit N`: a request budget per client address,
+  with `Retry-After` and `x-ratelimit-*` headers.
+- `Dockerfile` for the demo website and API in one container, with
+  `headless-chicken serve --web-dir DIR` and `--client-ip-header NAME`.
+- Web APIs that React, Next.js and Motion pages rely on: streams,
+  `MessageChannel`, `Blob`, `File`, Web Animations, `AbortSignal.timeout`
+  and `any`, live `attributes`, `compareDocumentPosition`, SVG namespaces,
+  and an `IntersectionObserver` that reports elements as visible.
+- Page `fetch` sends request headers and gives response bodies as streams,
+  bytes or blobs. Unhandled promise rejections are reported in `js.errors`.
 - Landing page for the frontend (`/`): a scroll-driven rooster head, chicken
   sounds with a mute button, copyable commands and interactive benchmark
   charts. The API demo moved to `/demo.html`.
@@ -45,7 +66,15 @@ All notable changes to this project are documented here. The format follows
   via Blitz; `headless-chicken screenshot`, `POST /v1/screenshot`, demo UI tab.
 - Benchmarks for JavaScript-rendered pages and screenshots.
 
+- Screenshot and live view sizes: `--mobile` (a phone's size, touch screen and
+  user agent) and `--zoom`, next to `--width`, `--height` and `--scale`, in the
+  CLI, the API and the demo. Page scripts now see the chosen size, and
+  `matchMedia` answers width, height, orientation, pointer and hover queries.
+
 ### Changed
+- Scripts, stylesheets, fonts, images and page requests download in
+  parallel, and time spent waiting for the network no longer uses up a
+  page's script budget (it has its own limit, `JsConfig::network_budget`).
 - Renamed the project from Feathr to Headless Chicken. The binary and crates are
   now `headless-chicken` and `headless-chicken-*`, environment variables start
   with `HEADLESS_CHICKEN_`, the screenshot header is
@@ -73,6 +102,17 @@ All notable changes to this project are documented here. The format follows
   at the core count.
 
 ### Fixed
+- React ignored typing, checkboxes, radio buttons and focus, so its forms
+  never submitted; Angular fields never became touched and were not cleared.
+  Events now have a capture phase and reach `window`, focus moves with
+  `blur`/`focusin`/`focusout`, clicks send pointer events, and promise jobs
+  and short timers run between the events of an action.
+- Next.js pages stopped before React started, silently.
+- SVG icons using `currentColor` vanished when the text color was `oklch()`
+  or `lab()`, as on every Tailwind 4 site.
+- `z-index` content was drawn outside an `overflow: hidden` parent.
+- Input and textarea placeholders are drawn in screenshots.
+- `xmlns` attributes were serialized as `:xmlns`.
 - Classic scripts run in sloppy mode, as in browsers.
 - Screenshot cache keyed by the full post-JavaScript HTML instead of the
   visible text only (style changes returned stale screenshots), and bounded

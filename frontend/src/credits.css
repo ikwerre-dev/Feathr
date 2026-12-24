@@ -1,0 +1,11 @@
+@import "./base.css";
+
+body { background: #faf6f2; }
+main { max-width: 680px; margin: 0 auto; padding: 32px 24px 80px; }
+.back { color: var(--ink); text-decoration: none; font: 400 24px var(--serif); }
+h1 { font: 400 clamp(52px, 9vw, 84px)/1 var(--serif); letter-spacing: -.015em; margin: 72px 0 16px; }
+dl { margin: 40px 0; }
+dt { font-weight: 700; margin-top: 22px; }
+dd { color: var(--muted); overflow-wrap: anywhere; }
+summary { cursor: pointer; font-weight: 600; padding: 8px 0; }
+details p { color: var(--muted); font-size: 14px; margin-top: 10px; }

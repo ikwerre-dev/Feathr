@@ -12,6 +12,7 @@
 
 mod cache;
 mod cookies;
+mod guard;
 
 pub use cookies::{CookieJar, MAX_COOKIE_BYTES, MAX_COOKIES};
 
@@ -29,11 +30,19 @@ use http_body_util::{BodyExt, Full};
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::connect::dns::GaiResolver;
 use hyper_util::rt::TokioExecutor;
 use url::Url;
 
 /// Default `User-Agent` header.
 pub const DEFAULT_USER_AGENT: &str = concat!("HeadlessChicken/", env!("CARGO_PKG_VERSION"));
+
+/// The default user agent of [`Fetcher::mobile`]. Sites that have a separate
+/// phone version look for `Mobile` or `Android`.
+pub const MOBILE_USER_AGENT: &str = concat!(
+    "Mozilla/5.0 (Linux; Android 14; Mobile) HeadlessChicken/",
+    env!("CARGO_PKG_VERSION")
+);
 
 /// Content types Headless Chicken accepts as documents.
 const DOCUMENT_TYPES: &[&str] = &["text/html", "application/xhtml+xml", "text/plain"];
@@ -55,6 +64,10 @@ pub struct FetchConfig {
     pub max_redirects: usize,
     /// In-memory HTTP cache budget in bytes; 0 disables caching.
     pub cache_bytes: usize,
+    /// Refuse to connect to private, loopback, link-local and other
+    /// non-public addresses, by name, by number or through a redirect. For
+    /// servers that open URLs for people outside the network.
+    pub block_private: bool,
 }
 
 impl Default for FetchConfig {
@@ -66,6 +79,7 @@ impl Default for FetchConfig {
             max_body_bytes: 10 * 1024 * 1024,
             max_redirects: 10,
             cache_bytes: 32 * 1024 * 1024,
+            block_private: false,
         }
     }
 }
@@ -76,6 +90,10 @@ pub enum FetchError {
     /// Only `http` and `https` URLs can be fetched.
     #[error("unsupported URL scheme `{0}` (only http and https are allowed)")]
     UnsupportedScheme(String),
+    /// The address is not on the public internet and
+    /// [`FetchConfig::block_private`] is set.
+    #[error("this address is on a private network, which is off limits here")]
+    PrivateAddress,
     /// The request did not finish within the configured timeout.
     #[error("request timed out")]
     Timeout,
@@ -133,7 +151,8 @@ pub struct RawResponse {
 }
 
 impl RawResponse {
-    fn into_text(self) -> Response {
+    /// Decodes the body as UTF-8, replacing invalid sequences.
+    pub fn into_text(self) -> Response {
         let bytes = self.body.len();
         let body = match String::from_utf8(self.body) {
             Ok(text) => text,
@@ -154,10 +173,11 @@ impl RawResponse {
 /// A reusable, connection-pooling HTTP client. Cheap to clone.
 #[derive(Clone)]
 pub struct Fetcher {
-    client: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
+    client: Client<HttpsConnector<HttpConnector<guard::Resolver>>, Full<Bytes>>,
     user_agent: HeaderValue,
     config: Arc<FetchConfig>,
     cache: Option<Arc<cache::HttpCache>>,
+    mobile: bool,
 }
 
 impl std::fmt::Debug for Fetcher {
@@ -182,7 +202,10 @@ fn tls_config() -> Result<rustls::ClientConfig, FetchError> {
 impl Fetcher {
     /// Builds a fetcher with the given limits.
     pub fn new(config: &FetchConfig) -> Result<Self, FetchError> {
-        let mut http = HttpConnector::new();
+        let mut http = HttpConnector::new_with_resolver(guard::Resolver {
+            system: GaiResolver::new(),
+            block_private: config.block_private,
+        });
         http.enforce_http(false);
         http.set_nodelay(true);
         http.set_connect_timeout(Some(config.connect_timeout));
@@ -203,7 +226,29 @@ impl Fetcher {
             config: Arc::new(config.clone()),
             cache: (config.cache_bytes > 0)
                 .then(|| Arc::new(cache::HttpCache::new(config.cache_bytes))),
+            mobile: false,
         })
+    }
+
+    /// The same client introducing itself as a phone, unless the
+    /// configuration sets a user agent of its own.
+    #[must_use]
+    pub fn mobile(&self) -> Self {
+        let mut phone = self.clone();
+        if self.config.user_agent == DEFAULT_USER_AGENT {
+            phone.user_agent = HeaderValue::from_static(MOBILE_USER_AGENT);
+            phone.mobile = true;
+        }
+        phone
+    }
+
+    /// The `User-Agent` this client sends.
+    pub fn user_agent(&self) -> &str {
+        if self.mobile {
+            MOBILE_USER_AGENT
+        } else {
+            &self.config.user_agent
+        }
     }
 
     /// Fetches a document with `GET`.
@@ -225,6 +270,24 @@ impl Fetcher {
         self.fetch(url, false).await
     }
 
+    /// Like [`Fetcher::get_resource`], sending `headers` too. Responses can
+    /// depend on those, so requests with any bypass the HTTP cache. They are
+    /// dropped when a redirect leaves the origin.
+    pub async fn get_with_headers(
+        &self,
+        url: &Url,
+        headers: &[(String, String)],
+    ) -> Result<Response, FetchError> {
+        if headers.is_empty() {
+            return self.get_resource(url).await;
+        }
+        let request = Navigation {
+            headers,
+            ..Navigation::default()
+        };
+        self.uncached(url, false, &request).await
+    }
+
     /// Loads a document the way a user's navigation does: `form` (an
     /// `application/x-www-form-urlencoded` body) makes it a `POST`, and
     /// `jar` sends and stores cookies on every hop, redirects included.
@@ -241,15 +304,25 @@ impl Fetcher {
         jar: Option<&CookieJar>,
         referrer: Option<&Url>,
     ) -> Result<Response, FetchError> {
-        let started = Instant::now();
         let request = Navigation {
             form,
             jar,
             referrer,
+            headers: &[],
         };
+        self.uncached(url, true, &request).await
+    }
+
+    async fn uncached(
+        &self,
+        url: &Url,
+        document_only: bool,
+        request: &Navigation<'_>,
+    ) -> Result<Response, FetchError> {
+        let started = Instant::now();
         match tokio::time::timeout(
             self.config.timeout,
-            self.fetch_inner(url, true, None, &request),
+            self.fetch_inner(url, document_only, None, request),
         )
         .await
         {
@@ -272,7 +345,9 @@ impl Fetcher {
 
     async fn fetch(&self, url: &Url, document_only: bool) -> Result<RawResponse, FetchError> {
         let started = Instant::now();
-        let key = url.as_str();
+        // Sites may answer phones differently.
+        let phone_key = self.mobile.then(|| format!("mobile {url}"));
+        let key = phone_key.as_deref().unwrap_or(url.as_str());
         let cached = self.cache.as_ref().and_then(|c| c.get(key));
 
         if let Some(entry) = cached.as_ref().filter(|e| e.is_fresh()) {
@@ -332,6 +407,9 @@ impl Fetcher {
             if !matches!(current.scheme(), "http" | "https") {
                 return Err(FetchError::UnsupportedScheme(current.scheme().to_owned()));
             }
+            if self.config.block_private && guard::names_private_address(&current) {
+                return Err(FetchError::PrivateAddress);
+            }
             let mut builder = match &form {
                 // An explicit length: over HTTP/2 some servers read an
                 // empty body without one.
@@ -361,24 +439,33 @@ impl Fetcher {
                     builder = builder.header(IF_MODIFIED_SINCE, modified.as_str());
                 }
             }
+            let mut accept = if document_only {
+                DOCUMENT_ACCEPT
+            } else {
+                "*/*"
+            };
+            if current.origin() == url.origin() {
+                for (name, value) in navigation.headers {
+                    if name.eq_ignore_ascii_case("accept") {
+                        accept = value;
+                    } else {
+                        builder = builder.header(name, value);
+                    }
+                }
+            }
             let request = builder
                 .header(USER_AGENT, self.user_agent.clone())
-                .header(
-                    ACCEPT,
-                    if document_only {
-                        DOCUMENT_ACCEPT
-                    } else {
-                        "*/*"
-                    },
-                )
+                .header(ACCEPT, accept)
                 .header(ACCEPT_ENCODING, "gzip, deflate, br")
                 .body(Full::new(form.clone().unwrap_or_default()))
                 .map_err(|e| FetchError::Http(e.to_string()))?;
-            let response = self
-                .client
-                .request(request)
-                .await
-                .map_err(|e| FetchError::Http(error_chain(&e)))?;
+            let response = self.client.request(request).await.map_err(|e| {
+                if guard::was_blocked(&e) {
+                    FetchError::PrivateAddress
+                } else {
+                    FetchError::Http(error_chain(&e))
+                }
+            })?;
             let status = response.status();
             if let Some(jar) = navigation.jar {
                 for value in response.headers().get_all(SET_COOKIE) {
@@ -474,6 +561,7 @@ struct Navigation<'a> {
     form: Option<&'a str>,
     jar: Option<&'a CookieJar>,
     referrer: Option<&'a Url>,
+    headers: &'a [(String, String)],
 }
 
 /// The `Referer` browsers send by default: the full URL (without
@@ -571,6 +659,29 @@ mod tests {
 
     fn fetcher() -> Fetcher {
         Fetcher::new(&FetchConfig::default()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn private_addresses_are_refused_by_name_and_by_number() {
+        let server = FixtureServer::start().await;
+        let port = server.url("/").port().unwrap();
+        let guarded = Fetcher::new(&FetchConfig {
+            block_private: true,
+            ..Default::default()
+        })
+        .unwrap();
+        for host in [
+            "127.0.0.1",
+            "localhost",
+            "2130706433",
+            "0x7f.1",
+            "[::ffff:127.0.0.1]",
+        ] {
+            let url = Url::parse(&format!("http://{host}:{port}/article")).unwrap();
+            let err = guarded.get(&url).await.unwrap_err();
+            assert!(matches!(err, FetchError::PrivateAddress), "{host}: {err}");
+        }
+        assert!(fetcher().get(&server.url("/article")).await.is_ok());
     }
 
     #[tokio::test]

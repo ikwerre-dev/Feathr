@@ -55,7 +55,8 @@ pub(crate) fn serialize(tree: &Tree, root: NodeId, include_root: bool) -> String
                     out.push_str(el.local());
                     for attr in &el.attrs {
                         out.push(' ');
-                        if let Some(prefix) = &attr.name.prefix {
+                        // The parser gives `xmlns` an empty prefix.
+                        if let Some(prefix) = attr.name.prefix.as_ref().filter(|p| !p.is_empty()) {
                             out.push_str(prefix);
                             out.push(':');
                         }

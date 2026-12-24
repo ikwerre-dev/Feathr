@@ -19,10 +19,12 @@
 //! ```
 
 mod browser;
+mod loader;
 mod page_cache;
 mod report;
 mod screenshot_cache;
 mod session;
+mod stream;
 
 pub use browser::{Browser, BrowserConfig, Page};
 pub use headless_chicken_render::{RenderError, RenderOptions};
@@ -33,9 +35,10 @@ pub use session::{
     MAX_HOPS, MAX_SNAPSHOT_ELEMENTS, MAX_STEPS, RunReport, Session, ShotInfo, SnapshotElement,
     Step, StepError, StepResult,
 };
+pub use stream::{Frame, PageStream, StreamOptions};
 
 pub use headless_chicken_dom::{Document, DomError, ElementData, Link, NodeId, Visit};
-pub use headless_chicken_js::{ConsoleLine, JsConfig, JsReport, Wait, WaitUntil};
+pub use headless_chicken_js::{ConsoleLine, JsConfig, JsReport, Viewport, Wait, WaitUntil};
 pub use headless_chicken_net::{FetchConfig, FetchError};
 pub use headless_chicken_signature::{CacheHit, PlanCache, Signature};
 
@@ -74,6 +77,7 @@ impl Error {
             Self::InvalidUrl { .. } => "invalid_url",
             Self::Dom(DomError::InvalidSelector { .. }) => "invalid_selector",
             Self::Fetch(FetchError::UnsupportedScheme(_)) => "unsupported_scheme",
+            Self::Fetch(FetchError::PrivateAddress) => "private_address",
             Self::Fetch(FetchError::Timeout) => "timeout",
             Self::Fetch(FetchError::TooLarge { .. }) => "too_large",
             Self::Fetch(FetchError::NotADocument(_)) => "not_a_document",

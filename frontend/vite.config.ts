@@ -5,8 +5,8 @@ import { defineConfig } from "vite";
 const target = "http://127.0.0.1:7070";
 
 export default defineConfig({
-  // Two pages: the landing page (/) and the API demo (/demo.html).
-  build: { rollupOptions: { input: ["index.html", "demo.html"] } },
+  // The landing page (/), the API demo (/demo.html) and image credits.
+  build: { rollupOptions: { input: ["index.html", "demo.html", "credits.html"] } },
   server: {
     port: 5173,
     proxy: {

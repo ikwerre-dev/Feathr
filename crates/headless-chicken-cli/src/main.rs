@@ -9,8 +9,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use headless_chicken::{
-    Browser, BrowserConfig, Extract, FetchConfig, RenderOptions, ScreenshotOptions, Step, Wait,
-    WaitUntil,
+    Browser, BrowserConfig, Extract, FetchConfig, RenderOptions, ScreenshotOptions, Step,
+    StreamOptions, Wait, WaitUntil,
 };
 
 // mimalloc: faster multi-threaded allocation and lower fragmentation than
@@ -65,20 +65,33 @@ enum Command {
         /// Capture the whole page, not just the viewport.
         #[arg(long)]
         full_page: bool,
-        /// Viewport width in CSS pixels.
-        #[arg(long, default_value_t = 1280)]
-        width: u32,
-        /// Viewport height in CSS pixels.
-        #[arg(long, default_value_t = 800)]
-        height: u32,
-        /// Device pixel ratio, e.g. 2 for retina.
-        #[arg(long, default_value_t = 1.0)]
-        scale: f32,
+        #[command(flatten)]
+        size: SizeArgs,
         /// Don't run page JavaScript.
         #[arg(long)]
         no_js: bool,
         #[command(flatten)]
         wait: WaitArgs,
+        #[command(flatten)]
+        net: NetArgs,
+    },
+    /// Watch a page live: keep it running and save a PNG each time it changes.
+    ///
+    /// Prints one line of JSON per frame.
+    Stream {
+        /// URL to watch.
+        url: String,
+        /// Seconds between frames.
+        #[arg(short, long, default_value_t = 1.0)]
+        interval: f64,
+        /// Seconds to watch for.
+        #[arg(short, long, default_value_t = 60.0)]
+        duration: f64,
+        /// Directory for the frames.
+        #[arg(short, long, default_value = "frames")]
+        out_dir: std::path::PathBuf,
+        #[command(flatten)]
+        size: SizeArgs,
         #[command(flatten)]
         net: NetArgs,
     },
@@ -121,6 +134,25 @@ enum Command {
         /// Maximum pages in flight at once.
         #[arg(short = 'j', long, default_value_t = 64)]
         concurrency: usize,
+        /// Requests each client address may make per minute (default: no
+        /// limit). A batch counts once per URL, a live view as five.
+        #[arg(long, value_name = "N")]
+        rate_limit: Option<u32>,
+        /// Seconds of live view each client address gets per day (default: no
+        /// limit).
+        #[arg(long, value_name = "SECONDS")]
+        live_per_day: Option<u32>,
+        /// Tell clients apart by the last X-Forwarded-For entry. Only when
+        /// the server is reachable solely through a proxy that sets it.
+        #[arg(long)]
+        trust_proxy: bool,
+        /// Tell clients apart by this header, for hosts that set one
+        /// themselves (e.g. X-Pxxl-Client-IP). Same caveat as --trust-proxy.
+        #[arg(long, value_name = "NAME")]
+        client_ip_header: Option<String>,
+        /// Also serve the website in this directory, with the API under /api.
+        #[arg(long, value_name = "DIR")]
+        web_dir: Option<std::path::PathBuf>,
     },
 }
 
@@ -140,6 +172,46 @@ struct ExtractArgs {
     no_js: bool,
     #[command(flatten)]
     wait: WaitArgs,
+}
+
+/// The size of the picture and of the page in it.
+#[derive(clap::Args)]
+struct SizeArgs {
+    /// Take the picture as a phone: 390 by 844 at scale 2 unless given,
+    /// a touch screen and a mobile user agent.
+    #[arg(long)]
+    mobile: bool,
+    /// Viewport width in CSS pixels [default: 1280].
+    #[arg(long)]
+    width: Option<u32>,
+    /// Viewport height in CSS pixels [default: 800].
+    #[arg(long)]
+    height: Option<u32>,
+    /// Device pixels per CSS pixel, 0.25 to 4; 2 gives a sharper picture with
+    /// twice the width and height [default: 1].
+    #[arg(long)]
+    scale: Option<f32>,
+    /// Page zoom, 0.25 to 4; 1.5 makes everything on the page 150% as big in
+    /// a picture of the same size.
+    #[arg(long, default_value_t = 1.0)]
+    zoom: f32,
+}
+
+impl From<SizeArgs> for RenderOptions {
+    fn from(args: SizeArgs) -> Self {
+        let base = if args.mobile {
+            Self::phone()
+        } else {
+            Self::default()
+        };
+        Self {
+            width: args.width.unwrap_or(base.width),
+            height: args.height.unwrap_or(base.height),
+            scale: args.scale.unwrap_or(base.scale),
+            zoom: args.zoom,
+            ..base
+        }
+    }
 }
 
 #[derive(Args)]
@@ -187,6 +259,10 @@ struct NetArgs {
     /// Disable the HTTP, page and screenshot caches.
     #[arg(long)]
     no_cache: bool,
+    /// Refuse addresses that are not on the public internet (localhost, the
+    /// local network, cloud metadata). Use it when others choose the URLs.
+    #[arg(long)]
+    block_private: bool,
 }
 
 impl From<ExtractArgs> for Extract {
@@ -207,6 +283,7 @@ impl From<ExtractArgs> for Extract {
 fn browser(net: &NetArgs, concurrency: usize, long_lived: bool) -> Result<Browser> {
     let mut fetch = FetchConfig {
         timeout: Duration::from_secs(net.timeout),
+        block_private: net.block_private,
         ..Default::default()
     };
     if let Some(ua) = &net.user_agent {
@@ -305,9 +382,7 @@ fn main() -> Result<()> {
             url,
             output,
             full_page,
-            width,
-            height,
-            scale,
+            size,
             no_js,
             wait,
             net,
@@ -318,11 +393,8 @@ fn main() -> Result<()> {
             let browser = browser(&net, 1, false)?;
             let options = ScreenshotOptions {
                 render: RenderOptions {
-                    width,
-                    height,
                     full_page,
-                    scale,
-                    ..Default::default()
+                    ..size.into()
                 },
                 js: no_js.then_some(false),
                 wait: wait.into(),
@@ -336,6 +408,41 @@ fn main() -> Result<()> {
                 &serde_json::json!({ "output": output, "screenshot": shot }),
             )?;
             writeln!(out)?;
+        }
+        Command::Stream {
+            url,
+            interval,
+            duration,
+            out_dir,
+            size,
+            net,
+        } => {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            let browser = browser(&net, 1, false)?;
+            let options = StreamOptions {
+                interval_ms: (interval * 1000.0) as u64,
+                duration_ms: (duration * 1000.0) as u64,
+                render: size.into(),
+            };
+            rt.block_on(async {
+                let mut stream = browser.stream(&url, &options).await?;
+                std::fs::create_dir_all(&out_dir)
+                    .with_context(|| format!("creating {}", out_dir.display()))?;
+                while let Some(frame) = stream.next().await {
+                    let frame = frame?;
+                    let mut json = serde_json::to_value(&frame)?;
+                    if frame.changed {
+                        let path = out_dir.join(format!("frame-{:04}.png", frame.number));
+                        std::fs::write(&path, &frame.png)
+                            .with_context(|| format!("writing {}", path.display()))?;
+                        json["path"] = serde_json::json!(path);
+                    }
+                    writeln!(io::stdout(), "{json}")?;
+                }
+                anyhow::Ok(())
+            })?;
         }
         Command::Run {
             url,
@@ -401,13 +508,28 @@ fn main() -> Result<()> {
             addr,
             net,
             concurrency,
+            rate_limit,
+            live_per_day,
+            trust_proxy,
+            client_ip_header,
+            web_dir,
         } => {
+            let client_ip_header = client_ip_header
+                .map(|name| name.parse().context("--client-ip-header"))
+                .transpose()?;
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
             rt.block_on(headless_chicken_server::serve(
                 addr,
                 browser(&net, concurrency, true)?,
+                headless_chicken_server::ServerOptions {
+                    rate_limit,
+                    live_per_day,
+                    trust_proxy,
+                    client_ip_header,
+                    web_dir,
+                },
             ))
             .with_context(|| format!("serving on {addr}"))?;
         }

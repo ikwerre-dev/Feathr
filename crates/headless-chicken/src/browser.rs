@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use headless_chicken_dom::Document;
-use headless_chicken_js::{JsConfig, JsReport, ResourceLoader, Wait};
+use headless_chicken_js::{JsConfig, JsReport, Viewport, Wait};
 use headless_chicken_net::{FetchConfig, Fetcher};
 use headless_chicken_signature::{PlanCache, Signature};
 use tokio::runtime::Handle;
@@ -14,6 +14,7 @@ use tokio::task::JoinSet;
 use url::Url;
 
 use crate::Error;
+use crate::loader::{BatchFetcher, NetLoader, Preloads};
 use crate::page_cache::PageContent;
 use crate::report::{
     Extract, PageReport, PlanMatch, ScreenshotOptions, ScreenshotResult, ScreenshotTimings, Timings,
@@ -83,6 +84,8 @@ pub(crate) struct Inner {
 #[derive(Clone)]
 pub struct Browser {
     pub(crate) inner: Arc<Inner>,
+    /// The screen pages see.
+    view: Viewport,
 }
 
 impl std::fmt::Debug for Browser {
@@ -142,28 +145,12 @@ impl Page {
     }
 }
 
-/// Loads page subresources from the JavaScript thread by blocking on the
-/// shared async fetcher.
-pub(crate) struct NetLoader {
-    pub(crate) fetcher: Fetcher,
-    pub(crate) runtime: Handle,
-}
-
-impl ResourceLoader for NetLoader {
-    fn load(&mut self, url: &Url) -> Result<(u16, String), String> {
-        self.runtime
-            .block_on(self.fetcher.get_resource(url))
-            .map(|r| (r.status, r.body))
-            .map_err(|e| e.to_string())
-    }
-}
-
 impl Browser {
     /// Creates a browser.
     pub fn new(config: BrowserConfig) -> Result<Self, Error> {
-        let mut js = config.js;
-        js.user_agent.clone_from(&config.fetch.user_agent);
+        let js = config.js;
         Ok(Self {
+            view: js.viewport,
             inner: Arc::new(Inner {
                 fetcher: Fetcher::new(&config.fetch)?,
                 limiter: Semaphore::new(config.max_concurrency.max(1)),
@@ -216,6 +203,40 @@ impl Browser {
         self.open_waiting(url, javascript, &Wait::default()).await
     }
 
+    /// The same browser with the screen of `render`: pages opened with it see
+    /// that width, height and pixel ratio, and a phone if it is `mobile`.
+    /// [`Browser::screenshot`] and [`Browser::stream`] do this themselves.
+    #[must_use]
+    pub fn with_view(&self, render: &headless_chicken_render::RenderOptions) -> Self {
+        let (width, height) = render.layout_size();
+        Self {
+            inner: Arc::clone(&self.inner),
+            view: Viewport {
+                width,
+                height,
+                pixel_ratio: render.pixel_ratio(),
+                mobile: render.mobile,
+            },
+        }
+    }
+
+    pub(crate) fn fetcher(&self) -> Fetcher {
+        if self.view.mobile {
+            self.inner.fetcher.mobile()
+        } else {
+            self.inner.fetcher.clone()
+        }
+    }
+
+    pub(crate) fn js_config(&self) -> JsConfig {
+        let mut config = self.inner.js.clone();
+        config.viewport = self.view;
+        self.fetcher()
+            .user_agent()
+            .clone_into(&mut config.user_agent);
+        config
+    }
+
     /// Like [`Browser::open_with`], letting the page run as `wait` asks:
     /// stop right after `load`, or run until a selector appears.
     pub async fn open_waiting(
@@ -223,6 +244,18 @@ impl Browser {
         url: &str,
         javascript: bool,
         wait: &Wait,
+    ) -> Result<Page, Error> {
+        self.open_inner(url, javascript, wait, None).await
+    }
+
+    /// Opens a page. With `render`, also starts downloading what a render
+    /// of it will need, while its scripts run.
+    async fn open_inner(
+        &self,
+        url: &str,
+        javascript: bool,
+        wait: &Wait,
+        render: Option<&mut Preloads>,
     ) -> Result<Page, Error> {
         if let Some(css) = &wait.wait_for {
             // Fail before fetching rather than after running the page.
@@ -237,10 +270,13 @@ impl Browser {
         // memory. Closed only if the semaphore is dropped, which cannot
         // happen while `self` is alive.
         let _permit = self.inner.limiter.acquire().await.ok();
-        let response = self.inner.fetcher.get(&parsed).await?;
+        let fetcher = self.fetcher();
+        let response = fetcher.get(&parsed).await?;
 
         let cache_key = self.inner.pages.enabled().then(|| {
-            crate::page_cache::key(response.url.as_str(), &response.body, javascript, wait)
+            // Without scripts, a page is the same on every screen.
+            let view = javascript.then_some(&self.view);
+            crate::page_cache::key(response.url.as_str(), &response.body, view, wait)
         });
         if let Some(content) = cache_key.as_ref().and_then(|k| self.inner.pages.get(k)) {
             return Ok(Page {
@@ -261,16 +297,18 @@ impl Browser {
         let mut document = Document::parse(&response.body, Some(&response.url));
         let mut parse_time = parse_started.elapsed();
 
+        if let Some(preloads) = render {
+            preloads.start(crate::loader::render_urls(&document));
+        }
+
         let mut js_report = None;
         let mut js_time = Duration::ZERO;
         if javascript && headless_chicken_js::has_scripts(&document) {
+            let config = self.js_config();
+            // Before waiting for an engine slot: scripts download meanwhile.
+            let loader = NetLoader::new(fetcher, Handle::current(), &document, config.max_loads);
             let _js_permit = self.inner.js_limiter.acquire().await.ok();
             let js_started = Instant::now();
-            let loader = NetLoader {
-                fetcher: self.inner.fetcher.clone(),
-                runtime: Handle::current(),
-            };
-            let config = self.inner.js.clone();
             let wait = wait.clone();
             let (doc, report) = tokio::task::spawn_blocking(move || {
                 headless_chicken_js::run_page(document, Box::new(loader), &config, &wait)
@@ -374,11 +412,14 @@ impl Browser {
         options: &ScreenshotOptions,
     ) -> Result<ScreenshotResult, Error> {
         let started = Instant::now();
-        let page = self
-            .open_waiting(
+        let browser = self.with_view(&options.render);
+        let mut preloads = Preloads::new(browser.fetcher(), Handle::current());
+        let page = browser
+            .open_inner(
                 url,
                 options.js.unwrap_or(self.inner.javascript),
                 &options.wait,
+                Some(&mut preloads),
             )
             .await?;
 
@@ -388,7 +429,7 @@ impl Browser {
         // The key hashes the exact post-JavaScript HTML and final URL, so any
         // change to markup, inline styles or stylesheet links is a miss.
         // (Visible text alone is not enough: CSS changes alter pixels.)
-        let html = page.content.document.to_html();
+        let html = crate::loader::render_html(&page.content.document);
         let cache_key = if self.inner.screenshots.enabled() {
             let mut digest = blake3::Hasher::new();
             digest.update(page.final_url.as_str().as_bytes());
@@ -426,8 +467,7 @@ impl Browser {
         let base = page.final_url.clone();
         let render = options.render.clone();
         let fetcher = BatchFetcher {
-            fetcher: self.inner.fetcher.clone(),
-            runtime: Handle::current(),
+            preloads: std::sync::Mutex::new(preloads),
         };
 
         let _permit = self.inner.render_limiter.acquire().await.ok();
@@ -516,34 +556,6 @@ impl Browser {
 
 fn cores() -> usize {
     std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get)
-}
-
-/// Loads screenshot subresources concurrently from the rendering thread.
-pub(crate) struct BatchFetcher {
-    pub(crate) fetcher: Fetcher,
-    pub(crate) runtime: Handle,
-}
-
-impl headless_chicken_render::ResourceFetcher for BatchFetcher {
-    fn fetch(&self, urls: &[Url]) -> Vec<Result<Vec<u8>, String>> {
-        self.runtime.block_on(async {
-            let mut tasks = JoinSet::new();
-            for (index, url) in urls.iter().cloned().enumerate() {
-                let fetcher = self.fetcher.clone();
-                tasks.spawn(async move { (index, fetcher.get_bytes(&url).await) });
-            }
-            let mut results: Vec<Result<Vec<u8>, String>> =
-                urls.iter().map(|_| Err("not loaded".to_owned())).collect();
-            while let Some(Ok((index, result))) = tasks.join_next().await {
-                results[index] = match result {
-                    Ok(r) if r.status < 400 => Ok(r.body),
-                    Ok(r) => Err(format!("HTTP {}", r.status)),
-                    Err(e) => Err(e.to_string()),
-                };
-            }
-            results
-        })
-    }
 }
 
 pub(crate) fn ms(duration: Duration) -> f64 {
@@ -709,6 +721,28 @@ mod tests {
         assert!(report.js.is_none());
         assert!(report.matches["li.item"].is_empty());
         assert_eq!(report.title.as_deref(), Some("Loading…"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pages_see_the_screen_of_the_screenshot() {
+        let server = FixtureServer::start().await;
+        let url = server.url("/screen");
+        let browser = browser();
+        let shot = |json: &str| {
+            let options: ScreenshotOptions = serde_json::from_str(json).unwrap();
+            let (browser, url) = (browser.clone(), url.clone());
+            async move { browser.screenshot(url.as_str(), &options).await.unwrap() }
+        };
+        let desktop = shot("{}").await;
+        assert_eq!(desktop.title.as_deref(), Some("1280x800@1 mouse desktop"));
+        let phone = shot(r#"{"mobile": true}"#).await;
+        assert_eq!(phone.title.as_deref(), Some("390x844@2 touch mobile"));
+        assert_eq!((phone.width, phone.height), (780, 1688));
+        let zoomed = shot(r#"{"zoom": 2}"#).await;
+        assert_eq!(zoomed.title.as_deref(), Some("640x400@2 mouse desktop"));
+        assert_eq!((zoomed.width, zoomed.height), (1280, 800));
+        // The phone's copy of the page was not cached for everyone.
+        assert_eq!(shot("{}").await.title, desktop.title);
     }
 
     #[tokio::test(flavor = "multi_thread")]

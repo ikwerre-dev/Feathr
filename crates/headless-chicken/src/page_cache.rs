@@ -1,7 +1,7 @@
 //! A bounded cache of processed pages, keyed by what was downloaded.
 //!
-//! The key is a BLAKE3 hash of the final URL, the response body and whether
-//! JavaScript was enabled. A hit reuses the parsed (and script-mutated)
+//! The key is a BLAKE3 hash of the final URL, the response body, whether
+//! JavaScript was enabled and the screen its scripts see. A hit reuses the parsed (and script-mutated)
 //! document and its signature, so parsing and JavaScript are skipped. Only
 //! deterministic results are stored: pages whose scripts made network
 //! requests or hit the time budget are never cached, because the same HTML
@@ -43,17 +43,23 @@ pub(crate) struct PageCache {
 pub(crate) fn key(
     final_url: &str,
     body: &str,
-    javascript: bool,
+    view: Option<&headless_chicken_js::Viewport>,
     wait: &headless_chicken_js::Wait,
 ) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(final_url.as_bytes());
-    hasher.update(&[0, u8::from(javascript)]);
+    hasher.update(&[0, u8::from(view.is_some())]);
+    if let Some(view) = view {
+        hasher.update(&view.width.to_le_bytes());
+        hasher.update(&view.height.to_le_bytes());
+        hasher.update(&view.pixel_ratio.to_le_bytes());
+        hasher.update(&[u8::from(view.mobile)]);
+    }
     // A different wait can leave a different DOM.
     hasher.update(&[u8::from(
         wait.wait_until == headless_chicken_js::WaitUntil::Load,
     )]);
-    hasher.update(&wait.wait_ms.map_or(u64::MAX, |ms| ms).to_le_bytes());
+    hasher.update(&wait.wait_ms.unwrap_or(u64::MAX).to_le_bytes());
     if let Some(css) = &wait.wait_for {
         hasher.update(css.as_bytes());
     }

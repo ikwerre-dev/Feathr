@@ -128,7 +128,10 @@ export function play(cue: Cue) {
 export function initSound(el: HTMLButtonElement) {
   button = el;
   render();
+  // The button calls for attention until it is used, or was turned off before.
+  button.dataset.used = String(muted);
   button.addEventListener("click", () => {
+    button.dataset.used = "true";
     muted = audible();
     try {
       localStorage.setItem(KEY, muted ? "1" : "0");

@@ -138,6 +138,9 @@ const TOOLS: &[Tool] = &[
                 json!({
                     "width": { "type": "integer", "description": "Viewport width in CSS px (default 1280)" },
                     "height": { "type": "integer", "description": "Viewport height in CSS px (default 800)" },
+                    "scale": { "type": "number", "description": "Device pixels per CSS px, 0.25 to 4 (default 1); 2 is sharper" },
+                    "zoom": { "type": "number", "description": "Page zoom, 0.25 to 4 (default 1)" },
+                    "mobile": { "type": "boolean", "description": "Phone size, 390x844 at scale 2 unless given" },
                     "full_page": { "type": "boolean", "description": "Capture the whole page" }
                 }),
                 &[],

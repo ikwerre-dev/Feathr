@@ -1,28 +1,15 @@
-@import "@fontsource/instrument-serif/400.css";
-@import "@fontsource/instrument-serif/400-italic.css";
-@import "@fontsource-variable/figtree/index.css";
+@import "./base.css";
 
-:root {
-  --ink: #17120f; --muted: #6d645e; --line: #e9e3dd; --red: #d3172e; --night: #0b0808;
-  --serif: "Instrument Serif", "Times New Roman", serif;
-  --sans: "Figtree Variable", system-ui, sans-serif;
-  color-scheme: light;
-}
-* { box-sizing: border-box; }
-html { scroll-behavior: smooth; }
-body { margin: 0; background: #fff; color: var(--ink); font: 17px/1.5 var(--sans); -webkit-font-smoothing: antialiased; }
-h1, h2, h3, p, ul, dl, dd { margin: 0; padding: 0; }
-a { color: var(--red); text-underline-offset: 3px; }
-:focus-visible { outline: 3px solid var(--red); outline-offset: 3px; border-radius: 6px; }
-
-.pill { background: var(--red); color: #fff; text-decoration: none; font-size: 14px; font-weight: 700; padding: 6px 20px; border-radius: 99px; }
-.pill:hover { background: #b51026; }
-.pill.big { font-size: 17px; padding: 13px 30px; }
-
-/* The rooster is one fixed canvas; section backgrounds slide underneath it. */
-#stage { position: fixed; inset: 0; width: 100vw; height: 100vh; z-index: 1; pointer-events: none; }
+/* The rooster is one canvas that sticks to the screen for the first three
+   sections; their backgrounds slide underneath it. */
+.story { position: relative; }
+.stage { position: absolute; inset: 0; z-index: 1; pointer-events: none; }
+#stage { position: sticky; top: 0; display: block; width: 100%; height: 100vh; }
+/* What moves on scroll gets its own layer, so it is moved and not redrawn. */
+.hello, .wheel, .wheel li { will-change: transform, opacity; }
+.split, .step { will-change: opacity; }
 .hello {
-  position: fixed; inset: 0; z-index: 2; display: grid; place-content: center; justify-items: center; gap: 18px;
+  position: fixed; inset: 0 0 auto; height: 100vh; z-index: 2; display: grid; place-content: center; justify-items: center; gap: 18px;
   color: #fff; text-align: center; pointer-events: none; padding: 0 20px;
 }
 .hello h1 { font: 400 clamp(40px, 5.4vw, 76px)/1.02 var(--serif); letter-spacing: -.015em; }
@@ -51,6 +38,16 @@ a { color: var(--red); text-underline-offset: 3px; }
 .sound .waves, .sound[data-on="true"] .cross, .sound[data-on="true"] span { display: none; }
 .sound[data-on="true"] .waves { display: inline; }
 .sound[data-on="true"] { padding: 0 11px; }
+/* Rings spread out and fade until the sound is on or the button was used. */
+.sound:not([data-on="true"], [data-used="true"])::before, .sound:not([data-on="true"], [data-used="true"])::after {
+  content: ""; position: absolute; inset: -1px; border-radius: 99px; padding: 3px; pointer-events: none;
+  background: linear-gradient(100deg, #ffb347, #e8293f 55%, #ff7a9c);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
+  will-change: transform, opacity; animation: ring 2.6s ease-out infinite;
+}
+.sound:not([data-on="true"], [data-used="true"])::after { animation-delay: 1.3s; animation-fill-mode: backwards; }
+@keyframes ring { from { transform: none; opacity: .9; } to { transform: scale(1.32, 2); opacity: 0; } }
 
 .hero { height: 480vh; position: relative; }
 .sky {
@@ -69,7 +66,11 @@ a { color: var(--red); text-underline-offset: 3px; }
   color: #fff; font: 400 clamp(26px, 3.3vw, 46px)/1.1 var(--serif); text-shadow: 0 1px 24px rgb(20 50 110 / .35);
 }
 .split span:first-child { text-align: right; }
-.chevron { position: fixed; z-index: 2; left: 50%; bottom: 26px; width: 16px; height: 16px; margin-left: -8px; border: solid rgb(255 255 255 / .75); border-width: 0 2px 2px 0; rotate: 45deg; animation: nudge 1.8s ease-in-out infinite; }
+.scroll-cue {
+  position: fixed; z-index: 2; left: 0; right: 0; bottom: 28px; display: grid; justify-items: center; gap: 8px;
+  color: rgb(255 255 255 / .8); font-size: 15px; font-weight: 600; pointer-events: none;
+}
+.scroll-cue i { width: 14px; height: 14px; border: solid; border-width: 0 2px 2px 0; rotate: 45deg; animation: nudge 1.8s ease-in-out infinite; }
 @keyframes nudge { 50% { translate: 0 7px; } }
 
 .pin { position: sticky; top: 0; height: 100vh; overflow: hidden; }
@@ -112,11 +113,20 @@ a { color: var(--red); text-underline-offset: 3px; }
 .dots i { width: 9px; height: 9px; border-radius: 50%; background: #ddd5ce; transition: background .2s; }
 .dots i.on { background: var(--red); }
 
+.live { position: relative; padding: 120px max(16px, calc(50vw - 520px)) 130px; color: #fff; overflow: hidden; background: linear-gradient(#2f6fd0 0%, #6aa6ea 52%, #f6c9a4 92%, #ffe3b8 100%); }
+.live .clouds { z-index: 0; }
+.live > :not(.clouds) { position: relative; }
+.live h2 { font: 400 clamp(44px, 6vw, 84px)/1 var(--serif); letter-spacing: -.015em; text-align: center; }
+.live .lede { color: #fff; max-width: 34em; margin-inline: auto; }
+.live .window { box-shadow: 0 30px 70px -20px rgb(20 40 90 / .55); }
+.try { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; margin: 26px 0 0; padding: 0; list-style: none; }
+.try button { border: 0; cursor: pointer; height: 44px; padding: 0 18px; border-radius: 99px; background: rgb(23 18 15 / .82); color: #fff; font: 600 15px var(--sans); }
+.try button:hover { background: var(--ink); }
+
 .why, .get { position: relative; padding: 130px max(24px, calc(50vw - 520px)); }
 .why { background: var(--night); color: #fff; }
 .why h2, .get h2 { font-size: clamp(38px, 5.4vw, 72px); line-height: 1.02; letter-spacing: -.04em; text-align: center; }
 .lede { text-align: center; color: #cbbdb2; margin: 14px 0 44px; font-size: 20px; }
-[hidden] { display: none !important; }
 .tabs, .runs { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
 .tabs button, .runs button { border: 0; cursor: pointer; border-radius: 99px; font: 600 16px var(--sans); height: 46px; padding: 0 20px; background: #231b18; color: #e4d8cf; }
 .tabs button:hover, .runs button:hover { background: #382c27; }
@@ -161,10 +171,17 @@ pre code { font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
 .cta a:not(.pill) { text-decoration: none; }
 footer { position: relative; background: #faf6f2; border-top: 1px solid var(--line); text-align: center; color: var(--muted); font-size: 13px; padding: 24px 24px 84px; }
 footer a { color: inherit; }
+footer .by { font-size: 17px; margin-bottom: 6px; }
+footer .by a { color: var(--ink); font-weight: 700; }
 footer .pxxl { display: flex; align-items: center; gap: 9px; width: fit-content; margin: 8px auto 22px; padding: 11px 22px; border-radius: 99px; background: var(--night); color: #fff; font-size: 16px; text-decoration: none; }
 footer .pxxl:hover { background: #3a2c26; }
 
 @media (max-width: 760px) {
+  /* Shorter than on a computer: a swipe moves less than a trackpad does. */
+  .hero { height: 320vh; }
+  .what { height: 400vh; }
+  .how { height: 360vh; }
+  .scroll-cue { bottom: 84px; } /* clear of the sound button */
   .split { grid-template-columns: 1fr; grid-template-rows: 1fr 1fr; row-gap: 46vh; text-align: center; font-size: 32px; }
   .split span:first-child { text-align: center; align-self: end; }
   .split span:last-child { align-self: start; }
@@ -185,6 +202,7 @@ footer .pxxl:hover { background: #3a2c26; }
 }
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
-  .clouds, .chevron, .hello del::after, .hello ins { animation: none; }
+  .clouds, .scroll-cue i, .hello del::after, .hello ins { animation: none; }
   .track i { transition: none; }
+  .sound::before, .sound::after { display: none; }
 }
