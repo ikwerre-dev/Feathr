@@ -61,8 +61,15 @@ pub(crate) struct Limiter {
 }
 
 /// The address a request is counted against.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ClientAddr(IpAddr);
+
+#[cfg(test)]
+impl ClientAddr {
+    pub(crate) const fn from_ip(address: IpAddr) -> Self {
+        Self(address)
+    }
+}
 
 /// A live view being counted; dropping it frees the place.
 pub(crate) struct StreamSlot(Arc<Limiter>, IpAddr);

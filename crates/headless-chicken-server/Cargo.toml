@@ -16,7 +16,7 @@ headless-chicken.workspace = true
 http-body-util = { workspace = true, features = ["channel"] }
 serde.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["signal"] }
 tower-http.workspace = true
 tracing.workspace = true
 

@@ -26,10 +26,12 @@
 mod guard;
 mod limit;
 mod plans;
+mod sessions;
+mod shutdown;
 
-use std::collections::HashMap;
+use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
@@ -42,30 +44,30 @@ use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use base64::Engine;
 use headless_chicken::{
-    Browser, Error, Extract, FetchError, PageReport, ScreenshotOptions, Session, Signature, Step,
-    StepResult, StreamOptions, Wait,
+    Browser, Error, Extract, FetchError, Frame, PageReport, PageStream, ScreenshotOptions,
+    Signature, Step, StepResult, StreamOptions, Wait,
 };
-use http_body_util::channel::Channel;
+use http_body_util::channel::{Channel, Sender};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tower_http::services::ServeDir;
 
 pub use limit::ServerOptions;
-use limit::{ClientAddr, Limiter};
+use limit::{ClientAddr, Limiter, StreamSlot};
 use plans::{ClientPlans, MAX_PLAN_BYTES};
+pub use sessions::{MAX_SESSIONS, SESSION_IDLE, SESSIONS_PER_CLIENT};
+use sessions::{REAP_INTERVAL, Sessions, session_not_found, spawn_reaper};
+use shutdown::{ShutdownCoordinator, ShutdownSignal, os_signal};
 
 /// Largest number of URLs accepted by one `/v1/batch` request.
 pub const MAX_BATCH: usize = 1000;
 
-/// Most live sessions at once.
-pub const MAX_SESSIONS: usize = 16;
-/// Most live sessions one client may have on a server with a rate limit.
-pub const SESSIONS_PER_CLIENT: usize = 3;
 /// Most live views at once.
 pub const MAX_STREAMS: usize = 8;
-/// Sessions unused for this long are ended.
-pub const SESSION_IDLE: Duration = Duration::from_secs(600);
+
+/// Longest wait to flush a stream's closing boundary after shutdown begins.
+const STREAM_CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
 
 #[derive(Clone)]
 struct AppState {
@@ -76,93 +78,12 @@ struct AppState {
     runs: Arc<Semaphore>,
     plans: Arc<ClientPlans>,
     limiter: Arc<Limiter>,
+    shutdown: ShutdownSignal,
 }
 
 impl FromRef<AppState> for Browser {
     fn from_ref(state: &AppState) -> Self {
         state.browser.clone()
-    }
-}
-
-/// Live sessions by id. Idle ones are dropped whenever the map is used,
-/// which ends their threads.
-#[derive(Default)]
-struct Sessions(Mutex<HashMap<String, OpenSession>>);
-
-struct OpenSession {
-    session: Session,
-    used: Instant,
-    owner: ClientAddr,
-}
-
-impl Sessions {
-    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, OpenSession>> {
-        let mut map = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        map.retain(|_, s| s.used.elapsed() < SESSION_IDLE);
-        map
-    }
-
-    /// Adds a session, of which each client may have `most`.
-    fn insert(&self, session: Session, owner: ClientAddr, most: usize) -> Result<String, ApiError> {
-        let id = session_id()?;
-        let mut map = self.map();
-        if map.values().filter(|s| s.owner == owner).count() >= most {
-            return Err(ApiError {
-                retry_after: None,
-                status: StatusCode::TOO_MANY_REQUESTS,
-                body: ApiErrorBody {
-                    code: "too_many_sessions",
-                    message: format!("at most {most} sessions each; end one first"),
-                },
-            });
-        }
-        if map.len() >= MAX_SESSIONS {
-            return Err(ApiError {
-                retry_after: None,
-                status: StatusCode::TOO_MANY_REQUESTS,
-                body: ApiErrorBody {
-                    code: "too_many_sessions",
-                    message: format!("at most {MAX_SESSIONS} sessions; end one first"),
-                },
-            });
-        }
-        let open = OpenSession {
-            session,
-            used: Instant::now(),
-            owner,
-        };
-        map.insert(id.clone(), open);
-        Ok(id)
-    }
-
-    fn get(&self, id: &str) -> Result<Session, ApiError> {
-        let mut map = self.map();
-        let open = map.get_mut(id).ok_or_else(session_not_found)?;
-        open.used = Instant::now();
-        Ok(open.session.clone())
-    }
-
-    fn remove(&self, id: &str) -> bool {
-        self.map().remove(id).is_some()
-    }
-}
-
-/// 128 random bits from the operating system. Whoever knows the id controls
-/// the session.
-fn session_id() -> Result<String, ApiError> {
-    let mut bits = [0u8; 16];
-    getrandom::fill(&mut bits).map_err(|e| Error::Session(e.to_string()))?;
-    Ok(format!("{:032x}", u128::from_ne_bytes(bits)))
-}
-
-fn session_not_found() -> ApiError {
-    ApiError {
-        retry_after: None,
-        status: StatusCode::NOT_FOUND,
-        body: ApiErrorBody {
-            code: "session_not_found",
-            message: "no such session (it may have expired)".into(),
-        },
     }
 }
 
@@ -174,15 +95,25 @@ pub fn router(browser: Browser) -> Router {
 /// Builds the API router with server settings. Rate limits tell clients
 /// apart by address, so serve it with connection info, as [`serve`] does.
 pub fn router_with(browser: Browser, options: ServerOptions) -> Router {
+    build_router(browser, options, Arc::default(), ShutdownSignal::never())
+}
+
+fn build_router(
+    browser: Browser,
+    options: ServerOptions,
+    sessions: Arc<Sessions>,
+    shutdown: ShutdownSignal,
+) -> Router {
     let web_dir = options.web_dir.clone();
     let limiter = Arc::new(Limiter::new(options));
     let state = AppState {
         browser,
-        sessions: Arc::default(),
+        sessions,
         streams: Arc::new(Semaphore::new(MAX_STREAMS)),
         runs: Arc::new(Semaphore::new(MAX_SESSIONS)),
         plans: Arc::default(),
         limiter: Arc::clone(&limiter),
+        shutdown,
     };
     let api = Router::new()
         .route("/v1/open", post(open))
@@ -209,27 +140,96 @@ pub fn router_with(browser: Browser, options: ServerOptions) -> Router {
     app.layer(from_fn(guard::headers))
 }
 
-/// Serves the API until the process is stopped.
+/// Serves the API until `SIGINT` or `SIGTERM` is received, then drains
+/// active requests, closes live streams, and ends open sessions.
 ///
 /// On a loopback address it only answers requests for `localhost` or the
 /// address itself, unless the options say that a proxy is in front.
+///
+/// # Errors
+///
+/// Returns an I/O error if binding `addr` fails or the underlying listener errors.
 pub async fn serve(
     addr: SocketAddr,
     browser: Browser,
     options: ServerOptions,
 ) -> std::io::Result<()> {
+    serve_with_shutdown(addr, browser, options, os_signal()).await
+}
+
+/// Serves the API until `shutdown` resolves, then drains active requests,
+/// closes live streams, and ends open sessions.
+///
+/// On a loopback address it only answers requests for `localhost` or the
+/// address itself, unless the options say that a proxy is in front.
+///
+/// # Errors
+///
+/// Returns an I/O error if binding `addr` fails or the underlying listener errors.
+pub async fn serve_with_shutdown<F>(
+    addr: SocketAddr,
+    browser: Browser,
+    options: ServerOptions,
+    shutdown: F,
+) -> std::io::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!(addr = %listener.local_addr()?, "headless-chicken API listening");
+    serve_listener(
+        listener,
+        browser,
+        options,
+        Arc::default(),
+        REAP_INTERVAL,
+        shutdown,
+    )
+    .await
+}
+
+pub(crate) async fn serve_listener<F>(
+    listener: tokio::net::TcpListener,
+    browser: Browser,
+    options: ServerOptions,
+    sessions: Arc<Sessions>,
+    reap_interval: Duration,
+    shutdown: F,
+) -> std::io::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let bound_addr = listener.local_addr()?;
+    tracing::info!(addr = %bound_addr, "headless-chicken API listening");
     let proxied = options.trust_proxy || options.client_ip_header.is_some();
-    let mut app = router_with(browser, options);
-    if listener.local_addr()?.ip().is_loopback() && !proxied {
+    let coordinator = ShutdownCoordinator::new();
+    let mut app = build_router(
+        browser,
+        options,
+        Arc::clone(&sessions),
+        coordinator.signal(),
+    );
+    if bound_addr.ip().is_loopback() && !proxied {
         app = app.layer(from_fn(guard::local_host));
     }
-    axum::serve(
+    let reaper = spawn_reaper(
+        Arc::downgrade(&sessions),
+        reap_interval,
+        coordinator.signal(),
+    );
+    let axum_shutdown = async move {
+        shutdown.await;
+        coordinator.trigger();
+    };
+    let serve_result = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .await
+    .with_graceful_shutdown(axum_shutdown)
+    .await;
+    let _ = reaper.await;
+    let drained_sessions = sessions.clear();
+    tracing::info!(drained_sessions, "headless-chicken API stopped");
+    serve_result
 }
 
 /// Request body for `/v1/open`.
@@ -458,11 +458,87 @@ pub struct StreamRequest {
 ///
 /// A `POST` like the rest of the API, although browsers could show a `GET`
 /// in an `<img>`: then so could any website, making this server open pages.
+fn shutting_down() -> ApiError {
+    ApiError {
+        retry_after: Some(1),
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        body: ApiErrorBody {
+            code: "shutting_down",
+            message: "server is shutting down".into(),
+        },
+    }
+}
+
+fn encode_stream_part(frame: &Frame) -> Bytes {
+    let frame_metadata = serde_json::to_string(frame).unwrap_or_default();
+    // Header values are ASCII; titles may not be.
+    let ascii_metadata: String = frame_metadata
+        .chars()
+        .map(|character| if character.is_ascii() { character } else { '?' })
+        .collect();
+    let mut part = format!(
+        "--frame\r\ncontent-type: image/png\r\ncontent-length: {}\r\nx-headless-chicken-frame: {ascii_metadata}\r\n\r\n",
+        frame.png.len()
+    )
+    .into_bytes();
+    part.extend_from_slice(&frame.png);
+    part.extend_from_slice(b"\r\n");
+    part.into()
+}
+
+async fn forward_stream_frames(
+    mut frames: PageStream,
+    mut sender: Sender<Bytes, std::convert::Infallible>,
+    slot: StreamSlot,
+    permit: OwnedSemaphorePermit,
+    mut shutdown: ShutdownSignal,
+) {
+    let _permit = permit;
+    let mut previous_frame_at: Option<Instant> = None;
+    loop {
+        let next_frame = tokio::select! {
+            biased;
+            () = shutdown.wait() => break,
+            frame_result = frames.next() => frame_result,
+        };
+        let Some(Ok(frame)) = next_frame else {
+            break;
+        };
+        // Time counts from the first picture, not while the page opens.
+        let now = Instant::now();
+        let watched = previous_frame_at
+            .replace(now)
+            .map_or(Duration::ZERO, |previous| now - previous);
+        let used_up = slot.watch(watched) == Some(Duration::ZERO);
+        let part = encode_stream_part(&frame);
+        let send_result = tokio::select! {
+            biased;
+            () = shutdown.wait() => break,
+            sent = sender.send_data(part) => sent,
+        };
+        if send_result.is_err() {
+            return;
+        }
+        if used_up {
+            break;
+        }
+    }
+    // Bound the closing write so a stalled reader cannot hang graceful shutdown.
+    let _ = tokio::time::timeout(
+        STREAM_CLOSE_TIMEOUT,
+        sender.send_data(Bytes::from_static(b"--frame--\r\n")),
+    )
+    .await;
+}
+
 async fn stream(
     State(state): State<AppState>,
     Extension(client): Extension<ClientAddr>,
-    Json(req): Json<StreamRequest>,
+    Json(request): Json<StreamRequest>,
 ) -> Result<Response, ApiError> {
+    if state.shutdown.is_triggered() {
+        return Err(shutting_down());
+    }
     let permit = Arc::clone(&state.streams)
         .try_acquire_owned()
         .map_err(|_| ApiError {
@@ -474,40 +550,16 @@ async fn stream(
             },
         })?;
     let slot = state.limiter.start_stream(client)?;
-    let mut frames = state.browser.stream(&req.url, &req.options).await?;
-    let (mut sender, body) = Channel::<Bytes, std::convert::Infallible>::new(1);
+    let frames = state.browser.stream(&request.url, &request.options).await?;
+    let (sender, body) = Channel::<Bytes, std::convert::Infallible>::new(1);
     let live_left = slot.watch(Duration::ZERO);
-    tokio::spawn(async move {
-        let _permit = permit;
-        let mut last: Option<Instant> = None;
-        while let Some(Ok(frame)) = frames.next().await {
-            // Time counts from the first picture, not while the page opens.
-            let now = Instant::now();
-            let watched = last.replace(now).map_or(Duration::ZERO, |t| now - t);
-            let used_up = slot.watch(watched) == Some(Duration::ZERO);
-            let info = serde_json::to_string(&frame).unwrap_or_default();
-            // Header values are ASCII; titles may not be.
-            let info: String = info
-                .chars()
-                .map(|c| if c.is_ascii() { c } else { '?' })
-                .collect();
-            let mut part = format!(
-                "--frame\r\ncontent-type: image/png\r\ncontent-length: {}\r\nx-headless-chicken-frame: {info}\r\n\r\n",
-                frame.png.len()
-            )
-            .into_bytes();
-            part.extend_from_slice(&frame.png);
-            part.extend_from_slice(b"\r\n");
-            if sender.send_data(part.into()).await.is_err() {
-                return; // The client went away.
-            }
-            if used_up {
-                break;
-            }
-        }
-        // Nothing to do if the client left before the end.
-        let _ = sender.send_data(Bytes::from_static(b"--frame--\r\n")).await;
-    });
+    tokio::spawn(forward_stream_frames(
+        frames,
+        sender,
+        slot,
+        permit,
+        state.shutdown.clone(),
+    ));
     let headers = [
         (CONTENT_TYPE, "multipart/x-mixed-replace; boundary=frame"),
         (CACHE_CONTROL, "no-store"),
@@ -577,20 +629,25 @@ async fn start_session(
     Extension(client): Extension<ClientAddr>,
     body: Option<Json<SessionRequest>>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    let req = body.map(|Json(r)| r).unwrap_or_default();
+    if state.shutdown.is_triggered() {
+        return Err(shutting_down());
+    }
+    let request = body.map(|Json(payload)| payload).unwrap_or_default();
     let session = state.browser.session()?;
-    let most = if state.limiter.is_public() {
+    let max_per_client = if state.limiter.is_public() {
         SESSIONS_PER_CLIENT
     } else {
         MAX_SESSIONS
     };
-    let id = state.sessions.insert(session.clone(), client, most)?;
-    let opened = match req.url {
+    let session_id = state
+        .sessions
+        .insert(session.clone(), client, max_per_client)?;
+    let opened = match request.url {
         Some(url) => Some(step_json(
             session
                 .step(Step::Goto {
                     url,
-                    wait: req.wait,
+                    wait: request.wait,
                 })
                 .await,
         )),
@@ -598,24 +655,28 @@ async fn start_session(
     };
     Ok((
         StatusCode::CREATED,
-        Json(json!({ "id": id, "step": opened })),
+        Json(json!({ "id": session_id, "step": opened })),
     ))
 }
 
 async fn session_step(
     State(state): State<AppState>,
-    Path(id): Path<String>,
+    Extension(client): Extension<ClientAddr>,
+    Path(session_id): Path<String>,
     Json(step): Json<Step>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let session = state.sessions.get(&id)?;
+    let required_owner = state.limiter.is_public().then_some(client);
+    let session = state.sessions.get(&session_id, required_owner)?;
     Ok(Json(step_json(session.step(step).await)))
 }
 
 async fn end_session(
     State(state): State<AppState>,
-    Path(id): Path<String>,
+    Extension(client): Extension<ClientAddr>,
+    Path(session_id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    if state.sessions.remove(&id) {
+    let required_owner = state.limiter.is_public().then_some(client);
+    if state.sessions.remove(&session_id, required_owner) {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(session_not_found())
