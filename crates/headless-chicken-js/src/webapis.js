@@ -46,10 +46,10 @@ __headless_chicken_withInternals((I) => {
     }
   }
   class FormData {
-    constructor(form) {
+    constructor(form, submitter = null) {
       this._e = [];
       if (form) {
-        for (const pair of I.automation().formFields(form, null).split("&")) {
+        for (const pair of I.automation().formFields(form, submitter).split("&")) {
           if (!pair) continue;
           const [k, v = ""] = pair.split("=").map((x) => decodeURIComponent(x.replace(/\+/g, " ")));
           this._e.push([k, v]);

@@ -93,6 +93,11 @@ All notable changes to this project are documented here. The format follows
   at the core count.
 
 ### Fixed
+- React ignored typing, checkboxes, radio buttons and focus, so its forms
+  never submitted; Angular fields never became touched and were not cleared.
+  Events now have a capture phase and reach `window`, focus moves with
+  `blur`/`focusin`/`focusout`, clicks send pointer events, and promise jobs
+  and short timers run between the events of an action.
 - Next.js pages stopped before React started, silently.
 - SVG icons using `currentColor` vanished when the text color was `oklch()`
   or `lab()`, as on every Tailwind 4 site.

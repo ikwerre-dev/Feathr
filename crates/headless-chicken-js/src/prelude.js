@@ -63,8 +63,43 @@
       this.detail = init.detail ?? null;
     }
   }
-  class UIEvent extends Event {}
-  class MouseEvent extends UIEvent {}
+  class UIEvent extends Event {
+    constructor(type, init = {}) {
+      super(type, init);
+      this.view = init.view ?? null;
+      this.detail = init.detail ?? 0;
+    }
+  }
+  function readModifiers(event, init) {
+    event.altKey = !!init.altKey;
+    event.ctrlKey = !!init.ctrlKey;
+    event.metaKey = !!init.metaKey;
+    event.shiftKey = !!init.shiftKey;
+  }
+  class MouseEvent extends UIEvent {
+    constructor(type, init = {}) {
+      super(type, init);
+      this.button = init.button ?? 0;
+      this.buttons = init.buttons ?? 0;
+      this.clientX = this.pageX = this.x = init.clientX ?? 0;
+      this.clientY = this.pageY = this.y = init.clientY ?? 0;
+      this.screenX = init.screenX ?? 0;
+      this.screenY = init.screenY ?? 0;
+      this.relatedTarget = init.relatedTarget ?? null;
+      readModifiers(this, init);
+    }
+  }
+  class PointerEvent extends MouseEvent {
+    constructor(type, init = {}) {
+      super(type, init);
+      this.pointerId = init.pointerId ?? 0;
+      this.pointerType = init.pointerType ?? "";
+      this.isPrimary = !!init.isPrimary;
+      this.width = init.width ?? 1;
+      this.height = init.height ?? 1;
+      this.pressure = init.pressure ?? 0;
+    }
+  }
   // A function, not a table: a table would be built on every page.
   function keyCodeOf(key) {
     switch (key) {
@@ -88,15 +123,23 @@
       this.code = init.code ?? "";
       this.keyCode = this.which = init.keyCode ?? keyCodeOf(this.key);
       this.charCode = type === "keypress" && this.key.length === 1 ? this.key.charCodeAt(0) : 0;
-      for (const k of ["altKey", "ctrlKey", "metaKey", "shiftKey", "repeat"]) this[k] = !!init[k];
+      this.repeat = !!init.repeat;
+      this.isComposing = !!init.isComposing;
+      readModifiers(this, init);
     }
   }
-  class FocusEvent extends UIEvent {}
+  class FocusEvent extends UIEvent {
+    constructor(type, init = {}) {
+      super(type, init);
+      this.relatedTarget = init.relatedTarget ?? null;
+    }
+  }
   class InputEvent extends UIEvent {
     constructor(type, init = {}) {
       super(type, init);
       this.data = init.data ?? null;
       this.inputType = init.inputType ?? "";
+      this.isComposing = !!init.isComposing;
     }
   }
 
@@ -121,9 +164,14 @@
     return m.get(key);
   }
 
-  function invoke(target, event) {
+  // Runs a target's listeners for one phase. `on…` handlers belong to the
+  // bubble phase.
+  function invoke(target, event, capture) {
+    const list = listenerStore.get(target === window ? windowTarget : target)?.get(event.type);
+    if (capture && !list) return;
     event.currentTarget = target;
-    const handler = target["on" + event.type] ?? inlineHandler(target, event.type);
+    const name = "on" + event.type;
+    const handler = capture ? null : name in target ? target[name] : inlineHandler(target, event.type);
     if (typeof handler === "function") {
       try {
         if (handler.call(target, event) === false) event.preventDefault();
@@ -131,11 +179,11 @@
         reportError(e);
       }
     }
-    const list = listenersOf(target).get(event.type);
     if (!list) return;
     for (const entry of [...list]) {
       if (event._stopNow) break;
-      if (entry.once) list.splice(list.indexOf(entry), 1);
+      if (entry.capture !== capture || entry.removed) continue;
+      if (entry.once) dropListener(list, entry);
       try {
         if (typeof entry.fn === "function") entry.fn.call(target, event);
         else entry.fn.handleEvent(event);
@@ -145,21 +193,32 @@
     }
   }
 
+  function dropListener(list, entry) {
+    entry.removed = true;
+    const i = list.indexOf(entry);
+    if (i >= 0) list.splice(i, 1);
+  }
+  const isCapture = (opts) => (typeof opts === "object" ? !!opts?.capture : !!opts);
+
   class EventTarget {
     addEventListener(type, fn, opts) {
       if (!fn) return;
-      const once = typeof opts === "object" && !!opts?.once;
+      const capture = isCapture(opts);
+      const { once, signal } = (typeof opts === "object" && opts) || {};
+      if (signal?.aborted) return;
       const m = listenersOf(this);
       if (!m.has(type)) m.set(type, []);
       const list = m.get(type);
-      if (!list.some((e) => e.fn === fn)) list.push({ fn, once });
+      if (list.some((e) => e.fn === fn && e.capture === capture)) return;
+      const entry = { fn, once: !!once, capture, removed: false };
+      list.push(entry);
+      signal?.addEventListener("abort", () => dropListener(list, entry), { once: true });
     }
-    removeEventListener(type, fn) {
-      const list = listenersOf(this).get(type);
-      if (list) {
-        const i = list.findIndex((e) => e.fn === fn);
-        if (i >= 0) list.splice(i, 1);
-      }
+    removeEventListener(type, fn, opts) {
+      const list = listenerStore.get(this)?.get(type);
+      const capture = isCapture(opts);
+      const entry = list?.find((e) => e.fn === fn && e.capture === capture);
+      if (entry) dropListener(list, entry);
     }
     dispatchEvent(event) {
       event.target = this;
@@ -173,12 +232,16 @@
         if (path[path.length - 1] instanceof Document && event.type !== "load") path.push(window);
       }
       event._path = path;
+      event.eventPhase = 1;
+      for (let i = path.length - 1; i > 0 && !event._stop; i--) invoke(path[i], event, true);
       event.eventPhase = 2;
-      invoke(this, event);
+      if (!event._stop) invoke(this, event, true);
+      if (!event._stop) invoke(this, event, false);
       if (event.bubbles) {
         event.eventPhase = 3;
-        for (let i = 1; i < path.length && !event._stop; i++) invoke(path[i], event);
+        for (let i = 1; i < path.length && !event._stop; i++) invoke(path[i], event, false);
       }
+      event._stop = event._stopNow = false;
       event.eventPhase = 0;
       event.currentTarget = null;
       return !event.defaultPrevented;
@@ -579,6 +642,27 @@
   // Only for elements made by `createElementNS`; parsed ones are looked up.
   const namespaces = new WeakMap();
 
+  // The common handler properties exist (as null) on every node: libraries test for
+  // support with `"oninput" in document`.
+  const handlers = new WeakMap();
+  for (const type of (
+    "blur change click error focus input invalid keydown keyup load mousedown mouseup paste pointerdown pointerup reset scroll submit"
+  ).split(" ")) {
+    Object.defineProperty(Node.prototype, "on" + type, {
+      get() {
+        const own = handlers.get(this);
+        return own && type in own ? own[type] : inlineHandler(this, type);
+      },
+      set(fn) {
+        let own = handlers.get(this);
+        if (!own) handlers.set(this, (own = Object.create(null)));
+        own[type] = typeof fn === "function" ? fn : null;
+      },
+      configurable: true,
+      enumerable: true,
+    });
+  }
+
   class Element extends Node {
     get nodeName() {
       return this.tagName;
@@ -782,12 +866,15 @@
     scrollIntoView() {}
     scrollTo() {}
     focus() {
+      if (activeElement === this || !isFocusable(this) || !this.isConnected) return;
+      const from = activeElement;
+      if (from) leaveFocus(from, this);
       activeElement = this;
-      this.dispatchEvent(new FocusEvent("focus"));
+      this.dispatchEvent(new FocusEvent("focus", { relatedTarget: from }));
+      this.dispatchEvent(new FocusEvent("focusin", { bubbles: true, relatedTarget: from }));
     }
     blur() {
-      if (activeElement === this) activeElement = null;
-      this.dispatchEvent(new FocusEvent("blur"));
+      if (activeElement === this) leaveFocus(this, null);
     }
     click() {
       automation().activate(this);
@@ -950,7 +1037,7 @@
     select() {}
     setSelectionRange() {}
   }
-  reflect(HTMLInputElement, ["type", "name", "placeholder", "autocomplete", "min", "max", "step", "pattern"]);
+  reflect(HTMLInputElement, ["name", "placeholder", "autocomplete", "min", "max", "step", "pattern"]);
   reflectBool(HTMLInputElement, ["disabled", "required", "readOnly", "multiple"]);
   class HTMLTextAreaElement extends HTMLElement {
     get value() {
@@ -971,6 +1058,19 @@
     }
   }
   reflect(HTMLTextAreaElement, ["name", "placeholder"]);
+  // Controls have a type even without the attribute; React ignores typing
+  // into an input whose type is unknown.
+  const typed = (C, get) =>
+    Object.defineProperty(C.prototype, "type", {
+      get,
+      set(v) {
+        this.setAttribute("type", v);
+      },
+      configurable: true,
+    });
+  const typeAttr = (el, fallback) => (el.getAttribute("type") || fallback).toLowerCase();
+  typed(HTMLInputElement, function () { return typeAttr(this, "text"); });
+  typed(HTMLTextAreaElement, () => "textarea");
   reflectBool(HTMLTextAreaElement, ["disabled", "required", "readOnly"]);
   class HTMLOptionElement extends HTMLElement {
     get value() {
@@ -1018,13 +1118,15 @@
     }
   }
   reflect(HTMLSelectElement, ["name"]);
+  typed(HTMLSelectElement, function () { return this.hasAttribute("multiple") ? "select-multiple" : "select-one"; });
   reflectBool(HTMLSelectElement, ["disabled", "required", "multiple"]);
   class HTMLButtonElement extends HTMLElement {
     get form() {
       return this.closest("form");
     }
   }
-  reflect(HTMLButtonElement, ["type", "name", "value"]);
+  reflect(HTMLButtonElement, ["name", "value"]);
+  typed(HTMLButtonElement, function () { return typeAttr(this, "submit"); });
   reflectBool(HTMLButtonElement, ["disabled"]);
   class HTMLFormElement extends HTMLElement {
     get elements() {
@@ -1126,6 +1228,19 @@
 
   // ------------------------------------------------------------- document
   let activeElement = null;
+  function isFocusable(el) {
+    if (/^(input|select|textarea|button)$/.test(el.localName)) return !el.hasAttribute("disabled");
+    if (el.localName === "a" || el.localName === "area") return el.hasAttribute("href") || el.hasAttribute("tabindex");
+    if (el.localName === "summary" || el.localName === "iframe" || el.hasAttribute("tabindex")) return true;
+    const editable = el.getAttribute("contenteditable");
+    return editable !== null && editable !== "false";
+  }
+  function leaveFocus(el, relatedTarget) {
+    activeElement = null;
+    if (!el.isConnected) return;
+    el.dispatchEvent(new FocusEvent("blur", { relatedTarget }));
+    el.dispatchEvent(new FocusEvent("focusout", { bubbles: true, relatedTarget }));
+  }
   let readyState = "loading";
   let currentScript = null;
   let cookieJar = new Map();
@@ -1776,6 +1891,7 @@
     URL,
     Event,
     MouseEvent,
+    PointerEvent,
     KeyboardEvent,
     InputEvent,
     EventTarget,
@@ -1947,14 +2063,9 @@
     removeEventListener: (...a) => windowTarget.removeEventListener(...a),
     dispatchEvent: (e) => {
       e.target = window;
-      invoke(windowTarget, e);
-      if (typeof window["on" + e.type] === "function") {
-        try {
-          window["on" + e.type](e);
-        } catch (err) {
-          reportError(err);
-        }
-      }
+      e._path = [window];
+      invoke(window, e, true);
+      if (!e._stop) invoke(window, e, false);
       return !e.defaultPrevented;
     },
     MutationObserver: Observer,
@@ -1978,6 +2089,7 @@
     CustomEvent,
     UIEvent,
     MouseEvent,
+    PointerEvent,
     KeyboardEvent,
     FocusEvent,
     InputEvent,
@@ -2020,7 +2132,16 @@
   globalThis.onerror = null;
   globalThis.onload = null;
 
-  globalThis.__headless_chicken_act = (kind, h, arg) => automation().act(kind, h, arg);
+  // Starts an action and returns a function that runs it to its next pause:
+  // 1 where a browser runs promise jobs, 2 where the user's next key or
+  // button press lets short timers run too, 0 when it is done.
+  globalThis.__headless_chicken_act = (kind, h, arg) => {
+    const steps = automation().act(kind, h, arg);
+    return () => {
+      const { done, value } = steps.next();
+      return done ? 0 : (value ?? 1);
+    };
+  };
   // Returns [url, method, body] for a navigation the page asked for.
   globalThis.__headless_chicken_takeNavigation = () => {
     let nav = pendingNav;

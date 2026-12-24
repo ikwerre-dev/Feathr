@@ -487,6 +487,183 @@ fn prevented_submissions_stay_on_the_page() {
 }
 
 #[test]
+fn events_have_a_capture_phase() {
+    let (_, report) = run(r##"<div id=a><p id=b></p></div><script>
+        const log = [];
+        const add = (el, name) => {
+            el.addEventListener("x", () => log.push(name + " bubble"));
+            el.addEventListener("x", () => log.push(name + " capture"), true);
+        };
+        const [a, b] = [document.getElementById("a"), document.getElementById("b")];
+        add(document, "doc"); add(a, "a"); add(b, "b");
+        const gone = () => log.push("removed");
+        a.addEventListener("x", gone, true);
+        a.removeEventListener("x", gone);
+        a.removeEventListener("x", gone, { capture: true });
+        const stop = new AbortController();
+        a.addEventListener("x", gone, { signal: stop.signal });
+        stop.abort();
+        b.dispatchEvent(new Event("x", { bubbles: true }));
+        console.log(log.join(", "));
+        log.length = 0;
+        b.dispatchEvent(new Event("x"));
+        a.addEventListener("x", (e) => e.stopPropagation(), true);
+        b.dispatchEvent(new Event("x", { bubbles: true }));
+        console.log(log.join(", "));
+    </script>"##);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(
+        report.console[0].text,
+        "doc capture, a capture, b capture, b bubble, a bubble, doc bubble"
+    );
+    assert_eq!(
+        report.console[1].text,
+        "doc capture, a capture, b capture, b bubble, doc capture, a capture"
+    );
+}
+
+#[test]
+fn frameworks_can_detect_events_and_control_types() {
+    let (_, report) = run(
+        r##"<input><button onclick="1"></button><select></select><textarea></textarea><script>
+        const input = document.querySelector("input");
+        const button = document.querySelector("button");
+        const before = typeof button.onclick;
+        button.onclick = null;
+        console.log("oninput" in document, "onfocus" in input, input.oninput, before, button.onclick);
+        console.log(...["input", "button", "select", "textarea"].map((s) => document.querySelector(s).type));
+    </script>"##,
+    );
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.console[0].text, "true true null function null");
+    assert_eq!(report.console[1].text, "text submit select-one textarea");
+}
+
+/// What React does: it shadows `value` and `checked` on each control and
+/// ignores events after which they did not change.
+#[test]
+fn changes_are_visible_to_instance_trackers() {
+    let mut page = live(
+        r##"<input id=t><input id=c type=checkbox><p id=out></p><script>
+        const seen = [];
+        for (const [id, prop, event] of [["t", "value", "input"], ["c", "checked", "click"]]) {
+            const el = document.getElementById(id);
+            const native = Object.getOwnPropertyDescriptor(el.constructor.prototype, prop);
+            let last = el[prop];
+            Object.defineProperty(el, prop, {
+                configurable: true,
+                get() { return native.get.call(this); },
+                set(v) { last = v; native.set.call(this, v); },
+            });
+            document.addEventListener(event, (e) => {
+                if (e.target !== el || el[prop] === last) return;
+                last = el[prop];
+                seen.push(last);
+                document.getElementById("out").textContent = seen.join();
+            }, true);
+        }
+        </script>"##,
+    );
+    page.act("type", Some("#t"), "ab").unwrap();
+    page.act("click", Some("#c"), "").unwrap();
+    page.act("uncheck", Some("#c"), "").unwrap();
+    assert_eq!(text_of(&page, "#out"), "a,ab,true,false");
+}
+
+#[test]
+fn focus_moves_with_clicks_and_typing() {
+    let mut page = live(
+        r##"<input id=a><input id=b><p id=text>text</p><p id=out></p><script>
+        const log = [];
+        for (const type of ["focusin", "focusout"]) {
+            document.addEventListener(type, (e) => {
+                log.push(`${type} ${e.target.id} ${e.relatedTarget?.id ?? "-"}`);
+                document.getElementById("out").textContent = log.join(", ");
+            });
+        }
+        </script>"##,
+    );
+    page.act("type", Some("#a"), "x").unwrap();
+    page.act("click", Some("#b"), "").unwrap();
+    page.act("click", Some("#text"), "").unwrap();
+    assert_eq!(
+        text_of(&page, "#out"),
+        "focusin a -, focusout a b, focusin b a, focusout b -"
+    );
+}
+
+#[test]
+fn events_bubble_to_window_listeners() {
+    let mut page = live(
+        r##"<button id=b>B</button><p id=out></p><script>
+        const log = [];
+        const add = (name) => () => {
+            log.push(name);
+            document.getElementById("out").textContent = log.join();
+        };
+        window.addEventListener("click", add("capture"), true);
+        window.addEventListener("click", add("bubble"));
+        document.getElementById("b").addEventListener("click", add("target"));
+        </script>"##,
+    );
+    page.act("click", Some("#b"), "").unwrap();
+    assert_eq!(text_of(&page, "#out"), "capture,target,bubble");
+}
+
+/// Angular redraws on a short timer; without it, a field emptied right
+/// after typing is never seen to change.
+#[test]
+fn short_timers_run_between_key_presses_and_long_ones_do_not() {
+    let mut page = live(
+        r##"<input id=t><p id=out></p><script>
+        const seen = [];
+        document.getElementById("t").addEventListener("input", (e) => {
+            setTimeout(() => {
+                seen.push(e.target.value);
+                document.getElementById("out").textContent = seen.join();
+            }, 5);
+            clearTimeout(window.late);
+            window.late = setTimeout(() => {
+                seen.push("done");
+                document.getElementById("out").textContent = seen.join();
+            }, 300);
+        });
+        </script>"##,
+    );
+    page.act("type", Some("#t"), "abc").unwrap();
+    assert_eq!(text_of(&page, "#out"), "a,ab,abc,done");
+}
+
+/// Frameworks apply state changes in promise jobs, so a handler must see
+/// what the previous event changed.
+#[test]
+fn promise_jobs_run_between_the_events_of_an_action() {
+    let mut page = live(
+        r##"<form><input id=name><button id=go disabled>Go</button></form><p id=out></p>
+        <button id=menu>Menu</button><script>
+        const $ = (id) => document.getElementById(id);
+        $("name").addEventListener("input", () => {
+            Promise.resolve().then(() => { $("go").disabled = $("name").value.length < 3; });
+        });
+        document.querySelector("form").addEventListener("submit", (e) => {
+            e.preventDefault();
+            $("out").textContent = "sent " + $("name").value;
+        });
+        $("menu").addEventListener("pointerdown", (e) => {
+            Promise.resolve().then(() => { $("menu").dataset.state = "open"; });
+        });
+        $("menu").addEventListener("click", () => { $("menu").textContent = $("menu").dataset.state ?? "closed"; });
+        </script>"##,
+    );
+    page.act("type", Some("#name"), "ab\n").unwrap();
+    assert_eq!(text_of(&page, "#out"), "", "still disabled");
+    page.act("type", Some("#name"), "c\n").unwrap();
+    assert_eq!(text_of(&page, "#out"), "sent abc");
+    page.act("click", Some("#menu"), "").unwrap();
+    assert_eq!(text_of(&page, "#menu"), "open");
+}
+
+#[test]
 fn eval_returns_json_and_awaits_promises() {
     let mut page = live("<h1>Hi</h1>");
     assert_eq!(

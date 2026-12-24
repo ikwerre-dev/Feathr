@@ -796,6 +796,36 @@ impl JsPage {
         found()
     }
 
+    /// Runs the timers a page gets to between two key presses: those due
+    /// within a frame. Never waits for the network.
+    fn run_short_timers(&self, ctx: &rquickjs::Ctx<'_>) {
+        const FRAME_MS: f64 = 17.0;
+        let globals = ctx.globals();
+        let Ok(run_next) = globals.get::<_, Function<'_>>("__headless_chicken_runNextTimer") else {
+            return;
+        };
+        let now: f64 = globals
+            .get::<_, Function<'_>>("__headless_chicken_vnow")
+            .and_then(|f| f.call(()))
+            .unwrap_or(0.0);
+        while !self.state.borrow().expired()
+            && self.state.borrow().report.timers_run < self.state.borrow().timer_limit
+        {
+            let until = if self.state.borrow().in_flight > 0 {
+                -1.0
+            } else {
+                now + FRAME_MS
+            };
+            match run_next.call::<_, i32>((until,)).catch(ctx) {
+                Ok(1) => {}
+                Ok(_) => return,
+                Err(err) => self.state.borrow_mut().error(err.to_string()),
+            }
+            self.state.borrow_mut().report.timers_run += 1;
+            drain(ctx, &self.state);
+        }
+    }
+
     fn note_timeout(&self) {
         if self.interrupted.get() || Instant::now() >= self.deadline.get() {
             self.state.borrow_mut().report.timed_out = true;
@@ -859,7 +889,21 @@ impl JsPage {
             let result = ctx
                 .globals()
                 .get::<_, Function<'_>>("__headless_chicken_act")
-                .and_then(|f| f.call::<_, ()>((action, handle, arg)))
+                .and_then(|f| f.call::<_, Function<'_>>((action, handle, arg)))
+                .and_then(|advance| {
+                    // Promise jobs run between events, as in a browser.
+                    loop {
+                        let pause: i32 = advance.call(())?;
+                        if pause == 0 {
+                            break;
+                        }
+                        drain(&ctx, &self.state);
+                        if pause == 2 {
+                            self.run_short_timers(&ctx);
+                        }
+                    }
+                    Ok(())
+                })
                 .catch(&ctx)
                 .map_err(|e| ActError::Script(e.to_string()));
             drain(&ctx, &self.state);
