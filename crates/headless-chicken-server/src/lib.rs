@@ -23,10 +23,11 @@
 //! not be exposed to untrusted networks. It binds to localhost by default and
 //! deliberately sends no CORS headers.
 
+mod guard;
 mod limit;
+mod plans;
 
 use std::collections::HashMap;
-use std::hash::{BuildHasher, Hasher};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -35,6 +36,7 @@ use axum::body::Bytes;
 use axum::extract::{FromRef, Path, State};
 use axum::http::StatusCode;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
+use axum::middleware::from_fn;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
@@ -51,12 +53,15 @@ use tower_http::services::ServeDir;
 
 pub use limit::ServerOptions;
 use limit::{ClientAddr, Limiter};
+use plans::{ClientPlans, MAX_PLAN_BYTES};
 
 /// Largest number of URLs accepted by one `/v1/batch` request.
 pub const MAX_BATCH: usize = 1000;
 
 /// Most live sessions at once.
 pub const MAX_SESSIONS: usize = 16;
+/// Most live sessions one client may have on a server with a rate limit.
+pub const SESSIONS_PER_CLIENT: usize = 3;
 /// Most live views at once.
 pub const MAX_STREAMS: usize = 8;
 /// Sessions unused for this long are ended.
@@ -67,6 +72,9 @@ struct AppState {
     browser: Browser,
     sessions: Arc<Sessions>,
     streams: Arc<Semaphore>,
+    /// Places for `/v1/run`, which works like a short session.
+    runs: Arc<Semaphore>,
+    plans: Arc<ClientPlans>,
     limiter: Arc<Limiter>,
 }
 
@@ -79,17 +87,35 @@ impl FromRef<AppState> for Browser {
 /// Live sessions by id. Idle ones are dropped whenever the map is used,
 /// which ends their threads.
 #[derive(Default)]
-struct Sessions(Mutex<HashMap<String, (Session, Instant)>>);
+struct Sessions(Mutex<HashMap<String, OpenSession>>);
+
+struct OpenSession {
+    session: Session,
+    used: Instant,
+    owner: ClientAddr,
+}
 
 impl Sessions {
-    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, (Session, Instant)>> {
+    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, OpenSession>> {
         let mut map = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        map.retain(|_, (_, used)| used.elapsed() < SESSION_IDLE);
+        map.retain(|_, s| s.used.elapsed() < SESSION_IDLE);
         map
     }
 
-    fn insert(&self, session: Session) -> Result<String, ApiError> {
+    /// Adds a session, of which each client may have `most`.
+    fn insert(&self, session: Session, owner: ClientAddr, most: usize) -> Result<String, ApiError> {
+        let id = session_id()?;
         let mut map = self.map();
+        if map.values().filter(|s| s.owner == owner).count() >= most {
+            return Err(ApiError {
+                retry_after: None,
+                status: StatusCode::TOO_MANY_REQUESTS,
+                body: ApiErrorBody {
+                    code: "too_many_sessions",
+                    message: format!("at most {most} sessions each; end one first"),
+                },
+            });
+        }
         if map.len() >= MAX_SESSIONS {
             return Err(ApiError {
                 retry_after: None,
@@ -100,16 +126,20 @@ impl Sessions {
                 },
             });
         }
-        let id = session_id();
-        map.insert(id.clone(), (session, Instant::now()));
+        let open = OpenSession {
+            session,
+            used: Instant::now(),
+            owner,
+        };
+        map.insert(id.clone(), open);
         Ok(id)
     }
 
     fn get(&self, id: &str) -> Result<Session, ApiError> {
         let mut map = self.map();
-        let (session, used) = map.get_mut(id).ok_or_else(session_not_found)?;
-        *used = Instant::now();
-        Ok(session.clone())
+        let open = map.get_mut(id).ok_or_else(session_not_found)?;
+        open.used = Instant::now();
+        Ok(open.session.clone())
     }
 
     fn remove(&self, id: &str) -> bool {
@@ -117,14 +147,12 @@ impl Sessions {
     }
 }
 
-/// 128 random bits from the standard library's per-process random keys.
-fn session_id() -> String {
-    let random = || {
-        std::collections::hash_map::RandomState::new()
-            .build_hasher()
-            .finish()
-    };
-    format!("{:016x}{:016x}", random(), random())
+/// 128 random bits from the operating system. Whoever knows the id controls
+/// the session.
+fn session_id() -> Result<String, ApiError> {
+    let mut bits = [0u8; 16];
+    getrandom::fill(&mut bits).map_err(|e| Error::Session(e.to_string()))?;
+    Ok(format!("{:032x}", u128::from_ne_bytes(bits)))
 }
 
 fn session_not_found() -> ApiError {
@@ -152,6 +180,8 @@ pub fn router_with(browser: Browser, options: ServerOptions) -> Router {
         browser,
         sessions: Arc::default(),
         streams: Arc::new(Semaphore::new(MAX_STREAMS)),
+        runs: Arc::new(Semaphore::new(MAX_SESSIONS)),
+        plans: Arc::default(),
         limiter: Arc::clone(&limiter),
     };
     let api = Router::new()
@@ -166,18 +196,23 @@ pub fn router_with(browser: Browser, options: ServerOptions) -> Router {
         .route("/v1/sessions/{id}/steps", post(session_step))
         .route("/v1/sessions/{id}", delete(end_session))
         .layer(axum::middleware::from_fn_with_state(limiter, limit::count))
+        .layer(from_fn(guard::same_site))
         .route("/health", get(health))
         .with_state(state);
-    match web_dir {
+    let app = match web_dir {
         Some(dir) => api
             .clone()
             .nest("/api", api)
             .fallback_service(ServeDir::new(dir)),
         None => api,
-    }
+    };
+    app.layer(from_fn(guard::headers))
 }
 
 /// Serves the API until the process is stopped.
+///
+/// On a loopback address it only answers requests for `localhost` or the
+/// address itself, unless the options say that a proxy is in front.
 pub async fn serve(
     addr: SocketAddr,
     browser: Browser,
@@ -185,7 +220,11 @@ pub async fn serve(
 ) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(addr = %listener.local_addr()?, "headless-chicken API listening");
-    let app = router_with(browser, options);
+    let proxied = options.trust_proxy || options.client_ip_header.is_some();
+    let mut app = router_with(browser, options);
+    if listener.local_addr()?.ip().is_loopback() && !proxied {
+        app = app.layer(from_fn(guard::local_host));
+    }
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -305,11 +344,23 @@ async fn health() -> Json<serde_json::Value> {
     Json(json!({ "status": "ok", "version": env!("CARGO_PKG_VERSION") }))
 }
 
+impl AppState {
+    /// On a public server, a report only carries plans of the same client.
+    fn own_plan(&self, client: ClientAddr, mut report: PageReport) -> PageReport {
+        if self.limiter.is_public() {
+            report.plan = self.plans.find(client, &report.signature);
+        }
+        report
+    }
+}
+
 async fn open(
-    State(browser): State<Browser>,
+    State(state): State<AppState>,
+    Extension(client): Extension<ClientAddr>,
     Json(req): Json<OpenRequest>,
 ) -> Result<Json<PageReport>, ApiError> {
-    Ok(Json(browser.report(&req.url, &req.extract).await?))
+    let report = state.browser.report(&req.url, &req.extract).await?;
+    Ok(Json(state.own_plan(client, report)))
 }
 
 async fn batch(
@@ -340,7 +391,7 @@ async fn batch(
         .map(|(url, result)| match result {
             Ok(report) => BatchItem {
                 url,
-                report: Some(report),
+                report: Some(state.own_plan(client, report)),
                 error: None,
             },
             Err(err) => BatchItem {
@@ -493,10 +544,14 @@ fn step_json(mut result: StepResult) -> serde_json::Value {
 }
 
 async fn run(
-    State(browser): State<Browser>,
+    State(state): State<AppState>,
+    Extension(client): Extension<ClientAddr>,
     Json(req): Json<RunRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let report = browser.run(&req.url, &req.wait, req.steps).await?;
+    state.limiter.charge(client, 1, req.steps.len() / 10)?;
+    // Closed only if the semaphore is dropped, which `state` prevents.
+    let _place = state.runs.acquire().await.ok();
+    let report = state.browser.run(&req.url, &req.wait, req.steps).await?;
     Ok(Json(json!({
         "ok": report.ok,
         "url": report.url,
@@ -519,11 +574,17 @@ pub struct SessionRequest {
 
 async fn start_session(
     State(state): State<AppState>,
+    Extension(client): Extension<ClientAddr>,
     body: Option<Json<SessionRequest>>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let req = body.map(|Json(r)| r).unwrap_or_default();
     let session = state.browser.session()?;
-    let id = state.sessions.insert(session.clone())?;
+    let most = if state.limiter.is_public() {
+        SESSIONS_PER_CLIENT
+    } else {
+        MAX_SESSIONS
+    };
+    let id = state.sessions.insert(session.clone(), client, most)?;
     let opened = match req.url {
         Some(url) => Some(step_json(
             session
@@ -561,16 +622,47 @@ async fn end_session(
     }
 }
 
-async fn store_plan(State(browser): State<Browser>, Json(req): Json<PlanRequest>) -> StatusCode {
-    browser.plans().insert(&req.signature, req.plan);
-    StatusCode::NO_CONTENT
+async fn store_plan(
+    State(state): State<AppState>,
+    Extension(client): Extension<ClientAddr>,
+    Json(req): Json<PlanRequest>,
+) -> Result<StatusCode, ApiError> {
+    let Signature {
+        structure,
+        content,
+        simhash,
+    } = &req.signature;
+    // Real signatures are hashes of a few dozen characters.
+    let hashes = [structure, content, simhash].iter().all(|s| s.len() <= 128);
+    if !hashes || req.plan.to_string().len() > MAX_PLAN_BYTES {
+        return Err(ApiError {
+            retry_after: None,
+            status: StatusCode::PAYLOAD_TOO_LARGE,
+            body: ApiErrorBody {
+                code: "plan_too_large",
+                message: format!("plans are limited to {MAX_PLAN_BYTES} bytes of JSON"),
+            },
+        });
+    }
+    if state.limiter.is_public() {
+        state.plans.insert(client, req.signature, req.plan);
+    } else {
+        state.browser.plans().insert(&req.signature, req.plan);
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn load_plan(
-    State(browser): State<Browser>,
+    State(state): State<AppState>,
+    Extension(client): Extension<ClientAddr>,
     Path(structure): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    browser.plans().get(&structure).map(Json).ok_or(ApiError {
+    let plan = if state.limiter.is_public() {
+        state.plans.get(client, &structure)
+    } else {
+        state.browser.plans().get(&structure)
+    };
+    plan.map(Json).ok_or(ApiError {
         retry_after: None,
         status: StatusCode::NOT_FOUND,
         body: ApiErrorBody {
@@ -1016,5 +1108,84 @@ mod tests {
 
         let (status, _) = call(&app, "GET", "/v1/plans/unknown", json!(null)).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn strangers_cannot_see_or_use_up_what_others_have() {
+        let server = FixtureServer::start().await;
+        let app = router_with(
+            Browser::new(BrowserConfig::default()).unwrap(),
+            ServerOptions {
+                rate_limit: Some(30),
+                client_ip_header: Some("x-client".parse().unwrap()),
+                ..Default::default()
+            },
+        );
+        let send = async |ip: &str, uri: &str, body: serde_json::Value| {
+            let request = Request::post(uri)
+                .header("content-type", "application/json")
+                .header("x-client", ip)
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+            (status, json)
+        };
+        let page = json!({ "url": server.url("/article").as_str() });
+        let (_, report) = send("10.0.0.1", "/v1/open", page.clone()).await;
+        let plan = json!({ "signature": report["signature"], "plan": "mine" });
+        let (stored, _) = send("10.0.0.1", "/v1/plans", plan).await;
+        assert_eq!(stored, StatusCode::NO_CONTENT);
+        let (_, own) = send("10.0.0.1", "/v1/open", page.clone()).await;
+        assert_eq!(own["plan"]["plan"], "mine");
+        assert_eq!(own["plan"]["exact"], true);
+        let (_, other) = send("10.0.0.2", "/v1/open", page).await;
+        assert!(other["plan"].is_null(), "{other:#}");
+
+        let huge = json!({ "signature": report["signature"], "plan": "x".repeat(20_000) });
+        let (status, _) = send("10.0.0.1", "/v1/plans", huge).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+
+        for _ in 0..SESSIONS_PER_CLIENT {
+            let (status, body) = send("10.0.0.1", "/v1/sessions", json!({})).await;
+            assert_eq!(status, StatusCode::CREATED);
+            assert_eq!(body["id"].as_str().unwrap().len(), 32);
+        }
+        let (status, _) = send("10.0.0.1", "/v1/sessions", json!({})).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        let (status, _) = send("10.0.0.2", "/v1/sessions", json!({})).await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+
+    #[tokio::test]
+    async fn other_websites_are_refused() {
+        let app = app().layer(from_fn(guard::local_host));
+        let status = async |host: &str, site: Option<&str>| {
+            let mut request = Request::post("/v1/sessions").header("host", host);
+            if let Some(site) = site {
+                request = request.header("sec-fetch-site", site);
+            }
+            let request = request.body(Body::empty()).unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+            response.status()
+        };
+        assert_eq!(status("127.0.0.1:7070", None).await, StatusCode::CREATED);
+        let own = status("localhost:7070", Some("same-origin")).await;
+        assert_eq!(own, StatusCode::CREATED);
+        for site in ["cross-site", "same-site"] {
+            let refused = status("localhost:7070", Some(site)).await;
+            assert_eq!(refused, StatusCode::FORBIDDEN);
+        }
+    }
+
+    #[tokio::test]
+    async fn rebound_names_are_refused() {
+        let app = app().layer(from_fn(guard::local_host));
+        let request = Request::get("/health").header("host", "evil.test:7070");
+        let response = app.oneshot(request.body(Body::empty()).unwrap()).await;
+        assert_eq!(response.unwrap().status(), StatusCode::FORBIDDEN);
     }
 }

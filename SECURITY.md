@@ -28,6 +28,8 @@ server-side fetcher:
 - `--rate-limit N` caps requests per client address and minute. Behind a
   proxy add `--trust-proxy`, or every visitor shares one budget. It limits
   load only: it does not stop requests to internal addresses.
+  With it, each address also has at most 3 sessions and only sees its own
+  plans.
 - `--client-ip-header NAME` counts visitors by a header your host sets. Name
   only one that the host always overwrites, or visitors can pick their address.
 - `--block-private` refuses every address outside the public internet, for
@@ -36,7 +38,9 @@ server-side fetcher:
   cannot know your own public addresses: services on those stay reachable.
 - The API intentionally sends **no CORS headers**, so web pages you visit
   cannot drive a local Headless Chicken server from your browser. Do not add a
-  permissive CORS layer.
+  permissive CORS layer. It also refuses requests that browsers mark as
+  coming from another site, and on a loopback address requests for a host
+  other than `localhost`, so DNS rebinding does not reach it.
 - Built-in limits: http/https only, request timeout, redirect limit, 10 MiB
   body cap (enforced after decompression too), 1000 URLs per batch, bounded
   plan cache, 128 subresources per screenshot. Lower them for untrusted

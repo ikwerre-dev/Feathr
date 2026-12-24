@@ -11,6 +11,7 @@ authors.workspace = true
 [dependencies]
 axum.workspace = true
 base64.workspace = true
+getrandom = "0.4"
 headless-chicken.workspace = true
 http-body-util = { workspace = true, features = ["channel"] }
 serde.workspace = true

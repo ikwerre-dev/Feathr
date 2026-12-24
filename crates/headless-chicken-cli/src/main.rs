@@ -135,7 +135,9 @@ enum Command {
         #[arg(short = 'j', long, default_value_t = 64)]
         concurrency: usize,
         /// Requests each client address may make per minute (default: no
-        /// limit). A batch counts once per URL, a live view as five.
+        /// limit). A batch counts once per URL, a live view as five, a run
+        /// once more for every ten steps. For servers open to strangers: also
+        /// limits each to 3 sessions and keeps their plans apart.
         #[arg(long, value_name = "N")]
         rate_limit: Option<u32>,
         /// Seconds of live view each client address gets per day (default: no

@@ -1134,6 +1134,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "base64",
+ "getrandom 0.4.4",
  "headless-chicken",
  "headless-chicken-testkit",
  "http-body-util",

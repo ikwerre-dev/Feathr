@@ -23,7 +23,10 @@ pub(crate) const STREAMS_PER_CLIENT: usize = 2;
 #[derive(Debug, Clone, Default)]
 pub struct ServerOptions {
     /// Requests each client address may make per minute; `None` for no
-    /// limit. A batch counts once per URL and a live view as five.
+    /// limit. A batch counts once per URL, a live view as five and a run once
+    /// more for every ten steps. With a limit, clients also have at most
+    /// [`SESSIONS_PER_CLIENT`](crate::SESSIONS_PER_CLIENT) sessions and only
+    /// get back plans of their own.
     pub rate_limit: Option<u32>,
     /// Seconds of live view each client address gets per day (UTC), counted
     /// from the first picture; `None` for no limit.
@@ -58,7 +61,7 @@ pub(crate) struct Limiter {
 }
 
 /// The address a request is counted against.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ClientAddr(IpAddr);
 
 /// A live view being counted; dropping it frees the place.
@@ -97,6 +100,12 @@ impl Limiter {
             client_ip_header: options.client_ip_header,
             clients: Mutex::default(),
         }
+    }
+
+    /// Whether clients are strangers to each other, who must not be able to
+    /// use everything up or see each other's data.
+    pub(crate) fn is_public(&self) -> bool {
+        self.per_minute.is_some()
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<IpAddr, Client>> {
