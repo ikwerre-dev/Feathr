@@ -185,3 +185,72 @@ fn probe_render_stages() {
         );
     }
 }
+
+#[test]
+fn z_indexed_content_stays_inside_its_clip() {
+    let html = r#"<style>
+      body { margin: 0 } div { height: 20px }
+      .clip { overflow: hidden; width: 50px; display: flex }
+      .wide { flex: none; width: 200px; background: rgb(255, 0, 0); z-index: 1 }
+    </style>
+    <div class="clip"><div class="wide"></div></div>
+    <div class="clip"><div class="wide" style="position: absolute"></div></div>"#;
+    let options = RenderOptions {
+        width: 100,
+        height: 40,
+        ..Default::default()
+    };
+    let shot = screenshot(html, None, &Offline, &options).unwrap();
+    let (w, _, rgb) = decode(&shot.png);
+    assert_eq!(pixel(&rgb, w, 25, 10), [255, 0, 0]);
+    assert_eq!(pixel(&rgb, w, 75, 10), [255, 255, 255], "clipped");
+    assert_eq!(pixel(&rgb, w, 75, 30), [255, 0, 0], "not its container");
+}
+
+#[test]
+fn svg_icons_inherit_modern_colors() {
+    let html = r#"<style>body { margin: 0; color: oklch(62.796% .25768 29.234) }</style>
+      <svg width="20" height="20" viewBox="0 0 20 20"><path fill="currentColor" d="M0 0h20v20H0z"/></svg>"#;
+    let options = RenderOptions {
+        width: 40,
+        height: 40,
+        ..Default::default()
+    };
+    let shot = screenshot(html, None, &Offline, &options).unwrap();
+    let (w, _, rgb) = decode(&shot.png);
+    assert_eq!(pixel(&rgb, w, 10, 10), [255, 0, 0]);
+}
+
+#[test]
+fn zoom_enlarges_the_page_but_not_the_picture() {
+    let html =
+        "<body style='margin:0'><div style='width:100px;height:300px;background:#f00'></div>";
+    let shoot = |options: &RenderOptions| screenshot(html, None, &Offline, options).unwrap();
+    let base = RenderOptions {
+        width: 400,
+        height: 200,
+        full_page: true,
+        ..RenderOptions::default()
+    };
+    let normal = shoot(&base);
+    let zoomed = shoot(&RenderOptions {
+        zoom: 2.0,
+        ..base.clone()
+    });
+    assert_eq!((normal.width, normal.height), (400, 300));
+    assert_eq!((zoomed.width, zoomed.height), (400, 600));
+    let sharp = shoot(&RenderOptions { scale: 2.0, ..base });
+    assert_eq!((sharp.width, sharp.height), (800, 600));
+}
+
+#[test]
+fn mobile_changes_only_the_sizes_left_out() {
+    let read = |json: &str| serde_json::from_str::<RenderOptions>(json).unwrap();
+    assert_eq!(read("{}"), RenderOptions::default());
+    assert_eq!(read(r#"{"mobile": true}"#), RenderOptions::phone());
+    let wide = read(r#"{"mobile": true, "width": 430, "zoom": 1.25}"#);
+    assert_eq!((wide.width, wide.height, wide.scale), (430, 844, 2.0));
+    assert_eq!(wide.layout_size(), (344, 675));
+    let odd = read(r#"{"zoom": 0}"#);
+    assert_eq!(odd.layout_size(), (5120, 3200));
+}

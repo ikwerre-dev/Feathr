@@ -70,6 +70,11 @@ waiting. Microtasks are drained after every task. Limits: heap, stack,
 wall-clock budget (an interrupt handler stops runaway loops), timer count,
 virtual horizon and number of loads.
 
+Downloads overlap: the scripts a page names start loading together before
+the first one runs, and page `fetch` calls run in parallel. The page waits
+for them in real time, outside its script budget but within a network one,
+and the virtual clock stands still meanwhile.
+
 Module scripts and `defer` scripts run after the parser-inserted ones, in
 document order. Module names are absolute URLs, so `import "./x.js"` resolves
 like in a browser; sources come through the same loader as classic scripts.
@@ -100,6 +105,10 @@ The page never navigates itself: link clicks, form submissions and
 through `Fetcher::navigate`, which posts forms, sends `Referer`/`Origin` and
 keeps cookies in the session's `CookieJar`. Navigations bypass the shared
 HTTP cache because their responses may be personal.
+
+`Browser::stream` is a session whose virtual clock advances by one interval
+per real interval, with a screenshot after each. A page that has not changed
+reuses the last picture, and a slow page gets fewer frames, not a backlog.
 
 `headless-chicken run`, `POST /v1/run`, the `/v1/sessions` endpoints and the MCP server
 (`headless-chicken mcp`) are thin layers over `Session`.

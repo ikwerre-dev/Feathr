@@ -20,5 +20,7 @@ Read `CONTRIBUTING.md` (workflow and code patterns) and
 - Every untrusted input needs a limit; tree algorithms must be iterative.
 - Tests use `headless-chicken-testkit`, never the public internet.
 - Conventional Commits, one logical change per commit.
+- Never commit or push to `main`. Branch, push, open a pull request with the
+  template, and leave merging to a maintainer.
 - Don't state performance numbers that you have not measured with `make bench`.
 - Never add AI attribution to commits or PRs (no `Co-Authored-By: Claude` trailers, no "Generated with" lines).

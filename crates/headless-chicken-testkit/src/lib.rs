@@ -189,6 +189,23 @@ fn routes() -> Router {
         )
         .route("/spa", get(|| async { html(SPA_HTML.to_owned()) }))
         .route(
+            "/screen",
+            get(|headers: axum::http::HeaderMap| async move {
+                let agent = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok());
+                let site = if agent.is_some_and(|a| a.contains("Mobile")) {
+                    "mobile"
+                } else {
+                    "desktop"
+                };
+                (
+                    [(header::CACHE_CONTROL, "max-age=60")],
+                    html(format!("<script>const touch = 'ontouchstart' in window; \
+                        document.title = `${{innerWidth}}x${{innerHeight}}@${{devicePixelRatio}} ${{touch ? 'touch' : 'mouse'}} {site}`</script>")),
+                )
+            }),
+        )
+        .route("/ticker", get(|| async { html(TICKER_HTML.to_owned()) }))
+        .route(
             "/spa.js",
             get(|| async { ([(header::CONTENT_TYPE, "application/javascript")], SPA_JS) }),
         )
@@ -301,6 +318,16 @@ const APP_RENDER_JS: &str = r#"export function render(state) {
 }"#;
 
 const COMPRESSED_HTML: &str = "<!doctype html><title>Compressed</title><p>compressed fixture</p>";
+
+/// Changes twice, 100 ms apart, then stays the same.
+const TICKER_HTML: &str = r#"<title>Tick 0</title><h1>0</h1><script>
+let n = 0;
+const id = setInterval(() => {
+  document.title = "Tick " + ++n;
+  document.querySelector("h1").textContent = "x".repeat(n * 3);
+  if (n === 2) clearInterval(id);
+}, 150);
+</script>"#;
 
 fn encoded(encoding: &'static str, body: Vec<u8>) -> impl IntoResponse {
     (

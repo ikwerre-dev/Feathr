@@ -6,7 +6,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use rquickjs::{Ctx, Exception, Function, Object, Result};
+use jiff::{Timestamp, tz::TimeZone};
+use rquickjs::{Ctx, Exception, Function, Object, Result, TypedArray};
 use url::Url;
 
 use crate::State;
@@ -121,7 +122,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, state: Shared) -> Result<()> {
             && st.doc.tag_name(c) == Some("script")
             && st.doc.is_inclusive_descendant(c, st.doc.document_id())
         {
-            st.pending_scripts.push(c);
+            st.queue_script(c);
         }
         ok
     });
@@ -199,6 +200,16 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, state: Shared) -> Result<()> {
     native!("console", s, move |level: String, text: String| {
         s.borrow_mut().console(&level, &text);
     });
+    // [width, height, pixel ratio, 1 for a phone].
+    native!("viewport", s, move || -> Vec<f64> {
+        let view = s.borrow().viewport;
+        vec![
+            view.width.into(),
+            view.height.into(),
+            view.pixel_ratio.into(),
+            view.mobile.into(),
+        ]
+    });
     native!("baseUrl", s, move || -> String {
         s.borrow()
             .doc
@@ -207,6 +218,24 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, state: Shared) -> Result<()> {
     });
     native!("userAgent", s, move || -> String {
         s.borrow().user_agent.clone()
+    });
+    // [name, seconds east of UTC, abbreviation] of a time zone at a moment;
+    // no name means the zone of this machine.
+    native!("zone", _s, move |name: Option<String>,
+                              ms: f64|
+          -> Option<Vec<String>> {
+        let zone = match name.as_deref() {
+            Some(name) if name.eq_ignore_ascii_case("utc") => TimeZone::UTC,
+            Some(name) => TimeZone::get(name).ok()?,
+            None => TimeZone::system(),
+        };
+        let at = Timestamp::from_millisecond(ms as i64).unwrap_or_default();
+        let info = zone.to_offset_info(at);
+        Some(vec![
+            zone.iana_name().unwrap_or("UTC").to_owned(),
+            info.offset().seconds().to_string(),
+            info.abbreviation().to_owned(),
+        ])
     });
     native!("elapsed", s, move || -> f64 {
         s.borrow().started.elapsed().as_secs_f64() * 1000.0
@@ -245,22 +274,41 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, state: Shared) -> Result<()> {
             u.password().unwrap_or("").to_owned(),
         ])
     });
-    // Returns [status, body] or null when the request failed.
-    native!("fetch", s, move |url: String| -> Option<Vec<String>> {
+    // Starts a request and returns its id. The result arrives later through
+    // `__headless_chicken_fetched`.
+    native!("fetch", s, move |url: String,
+                              headers: Vec<String>|
+          -> u32 {
         let mut st = s.borrow_mut();
         let resolved = st
             .doc
             .base_url()
             .and_then(|b| b.join(&url).ok())
-            .or_else(|| Url::parse(&url).ok())?;
-        match st.load(&resolved) {
-            Ok((status, body)) => Some(vec![status.to_string(), body]),
-            Err(err) => {
-                st.console("warn", &format!("fetch {resolved} failed: {err}"));
-                None
-            }
+            .or_else(|| Url::parse(&url).ok());
+        let mut headers = headers.into_iter();
+        let mut pairs = Vec::new();
+        while let (Some(name), Some(value)) = (headers.next(), headers.next()) {
+            pairs.push((name, value));
         }
+        st.start_fetch(resolved, url, pairs)
     });
+    native!("error", s, move |message: String| {
+        s.borrow_mut().error(message);
+    });
+    api.set(
+        "encode",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, text: String| {
+            TypedArray::<u8>::new(ctx, text.into_bytes())
+        })?,
+    )?;
+    // Takes a plain array: reading a typed array's memory needs `unsafe`.
+    api.set(
+        "decode",
+        Function::new(ctx.clone(), |bytes: Vec<u8>| -> String {
+            let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+            String::from_utf8_lossy(bytes).into_owned()
+        })?,
+    )?;
 
     // Evaluates a lazily loaded part of the prelude (see `prelude_cache`).
     api.set(

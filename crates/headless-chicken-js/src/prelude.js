@@ -63,8 +63,43 @@
       this.detail = init.detail ?? null;
     }
   }
-  class UIEvent extends Event {}
-  class MouseEvent extends UIEvent {}
+  class UIEvent extends Event {
+    constructor(type, init = {}) {
+      super(type, init);
+      this.view = init.view ?? null;
+      this.detail = init.detail ?? 0;
+    }
+  }
+  function readModifiers(event, init) {
+    event.altKey = !!init.altKey;
+    event.ctrlKey = !!init.ctrlKey;
+    event.metaKey = !!init.metaKey;
+    event.shiftKey = !!init.shiftKey;
+  }
+  class MouseEvent extends UIEvent {
+    constructor(type, init = {}) {
+      super(type, init);
+      this.button = init.button ?? 0;
+      this.buttons = init.buttons ?? 0;
+      this.clientX = this.pageX = this.x = init.clientX ?? 0;
+      this.clientY = this.pageY = this.y = init.clientY ?? 0;
+      this.screenX = init.screenX ?? 0;
+      this.screenY = init.screenY ?? 0;
+      this.relatedTarget = init.relatedTarget ?? null;
+      readModifiers(this, init);
+    }
+  }
+  class PointerEvent extends MouseEvent {
+    constructor(type, init = {}) {
+      super(type, init);
+      this.pointerId = init.pointerId ?? 0;
+      this.pointerType = init.pointerType ?? "";
+      this.isPrimary = !!init.isPrimary;
+      this.width = init.width ?? 1;
+      this.height = init.height ?? 1;
+      this.pressure = init.pressure ?? 0;
+    }
+  }
   // A function, not a table: a table would be built on every page.
   function keyCodeOf(key) {
     switch (key) {
@@ -88,15 +123,23 @@
       this.code = init.code ?? "";
       this.keyCode = this.which = init.keyCode ?? keyCodeOf(this.key);
       this.charCode = type === "keypress" && this.key.length === 1 ? this.key.charCodeAt(0) : 0;
-      for (const k of ["altKey", "ctrlKey", "metaKey", "shiftKey", "repeat"]) this[k] = !!init[k];
+      this.repeat = !!init.repeat;
+      this.isComposing = !!init.isComposing;
+      readModifiers(this, init);
     }
   }
-  class FocusEvent extends UIEvent {}
+  class FocusEvent extends UIEvent {
+    constructor(type, init = {}) {
+      super(type, init);
+      this.relatedTarget = init.relatedTarget ?? null;
+    }
+  }
   class InputEvent extends UIEvent {
     constructor(type, init = {}) {
       super(type, init);
       this.data = init.data ?? null;
       this.inputType = init.inputType ?? "";
+      this.isComposing = !!init.isComposing;
     }
   }
 
@@ -121,9 +164,14 @@
     return m.get(key);
   }
 
-  function invoke(target, event) {
+  // Runs a target's listeners for one phase. `on…` handlers belong to the
+  // bubble phase.
+  function invoke(target, event, capture) {
+    const list = listenerStore.get(target === window ? windowTarget : target)?.get(event.type);
+    if (capture && !list) return;
     event.currentTarget = target;
-    const handler = target["on" + event.type] ?? inlineHandler(target, event.type);
+    const name = "on" + event.type;
+    const handler = capture ? null : name in target ? target[name] : inlineHandler(target, event.type);
     if (typeof handler === "function") {
       try {
         if (handler.call(target, event) === false) event.preventDefault();
@@ -131,11 +179,11 @@
         reportError(e);
       }
     }
-    const list = listenersOf(target).get(event.type);
     if (!list) return;
     for (const entry of [...list]) {
       if (event._stopNow) break;
-      if (entry.once) list.splice(list.indexOf(entry), 1);
+      if (entry.capture !== capture || entry.removed) continue;
+      if (entry.once) dropListener(list, entry);
       try {
         if (typeof entry.fn === "function") entry.fn.call(target, event);
         else entry.fn.handleEvent(event);
@@ -145,21 +193,32 @@
     }
   }
 
+  function dropListener(list, entry) {
+    entry.removed = true;
+    const i = list.indexOf(entry);
+    if (i >= 0) list.splice(i, 1);
+  }
+  const isCapture = (opts) => (typeof opts === "object" ? !!opts?.capture : !!opts);
+
   class EventTarget {
     addEventListener(type, fn, opts) {
       if (!fn) return;
-      const once = typeof opts === "object" && !!opts?.once;
+      const capture = isCapture(opts);
+      const { once, signal } = (typeof opts === "object" && opts) || {};
+      if (signal?.aborted) return;
       const m = listenersOf(this);
       if (!m.has(type)) m.set(type, []);
       const list = m.get(type);
-      if (!list.some((e) => e.fn === fn)) list.push({ fn, once });
+      if (list.some((e) => e.fn === fn && e.capture === capture)) return;
+      const entry = { fn, once: !!once, capture, removed: false };
+      list.push(entry);
+      signal?.addEventListener("abort", () => dropListener(list, entry), { once: true });
     }
-    removeEventListener(type, fn) {
-      const list = listenersOf(this).get(type);
-      if (list) {
-        const i = list.findIndex((e) => e.fn === fn);
-        if (i >= 0) list.splice(i, 1);
-      }
+    removeEventListener(type, fn, opts) {
+      const list = listenerStore.get(this)?.get(type);
+      const capture = isCapture(opts);
+      const entry = list?.find((e) => e.fn === fn && e.capture === capture);
+      if (entry) dropListener(list, entry);
     }
     dispatchEvent(event) {
       event.target = this;
@@ -173,12 +232,16 @@
         if (path[path.length - 1] instanceof Document && event.type !== "load") path.push(window);
       }
       event._path = path;
+      event.eventPhase = 1;
+      for (let i = path.length - 1; i > 0 && !event._stop; i--) invoke(path[i], event, true);
       event.eventPhase = 2;
-      invoke(this, event);
+      if (!event._stop) invoke(this, event, true);
+      if (!event._stop) invoke(this, event, false);
       if (event.bubbles) {
         event.eventPhase = 3;
-        for (let i = 1; i < path.length && !event._stop; i++) invoke(path[i], event);
+        for (let i = 1; i < path.length && !event._stop; i++) invoke(path[i], event, false);
       }
+      event._stop = event._stopNow = false;
       event.eventPhase = 0;
       event.currentTarget = null;
       return !event.defaultPrevented;
@@ -305,6 +368,22 @@
     isEqualNode(other) {
       return !!other && this.nodeType === other.nodeType && this.outerHTML === other.outerHTML;
     }
+    compareDocumentPosition(other) {
+      if (other === this) return 0;
+      const path = (h) => {
+        const out = [];
+        for (; h; h = F.parent(h)) out.unshift(h);
+        return out;
+      };
+      const [a, b] = [path(this.__h), path(handle(other))];
+      if (a[0] !== b[0]) return 1 | 32 | (a[0] < b[0] ? 4 : 2);
+      let i = 0;
+      while (i < a.length && a[i] === b[i]) i++;
+      if (i === a.length) return 16 | 4; // `other` is inside this node
+      if (i === b.length) return 8 | 2;
+      const siblings = F.children(a[i - 1]);
+      return siblings.indexOf(a[i]) < siblings.indexOf(b[i]) ? 4 : 2;
+    }
     isSameNode(other) {
       return this === other;
     }
@@ -315,7 +394,7 @@
     }
     normalize() {}
   }
-  for (const [k, v] of Object.entries({ ELEMENT_NODE: 1, TEXT_NODE: 3, COMMENT_NODE: 8, DOCUMENT_NODE: 9, DOCUMENT_FRAGMENT_NODE: 11 })) {
+  for (const [k, v] of Object.entries({ ELEMENT_NODE: 1, TEXT_NODE: 3, COMMENT_NODE: 8, DOCUMENT_NODE: 9, DOCUMENT_FRAGMENT_NODE: 11, DOCUMENT_POSITION_DISCONNECTED: 1, DOCUMENT_POSITION_PRECEDING: 2, DOCUMENT_POSITION_FOLLOWING: 4, DOCUMENT_POSITION_CONTAINS: 8, DOCUMENT_POSITION_CONTAINED_BY: 16 })) {
     Node[k] = v;
     Node.prototype[k] = v;
   }
@@ -509,10 +588,79 @@
       },
     );
   }
+  const attrNode = (el, name) => ({
+    name,
+    localName: name,
+    nodeName: name,
+    nodeType: 2,
+    specified: true,
+    namespaceURI: null,
+    ownerElement: el,
+    get value() {
+      return el.getAttribute(name) ?? "";
+    },
+    set value(v) {
+      el.setAttribute(name, v);
+    },
+    get nodeValue() {
+      return this.value;
+    },
+  });
+  // Live, like `NamedNodeMap`: frameworks remove attributes until it is empty.
+  function attributeMap(el) {
+    const at = (i) => {
+      const name = el.getAttributeNames()[i];
+      return name === undefined ? undefined : attrNode(el, name);
+    };
+    const api = {
+      item: (i) => at(i) ?? null,
+      getNamedItem: (n) => el.getAttributeNode(n),
+      setNamedItem: (a) => el.setAttributeNode(a),
+      removeNamedItem: (n) => el.removeAttribute(n),
+      *[Symbol.iterator]() {
+        for (const name of el.getAttributeNames()) yield attrNode(el, name);
+      },
+    };
+    return new Proxy(api, {
+      get(t, k) {
+        if (k === "length") return el.getAttributeNames().length;
+        if (typeof k === "string" && /^\d+$/.test(k)) return at(Number(k));
+        return k in t ? t[k] : typeof k === "string" ? (el.getAttributeNode(k) ?? undefined) : undefined;
+      },
+      has: (t, k) => k in t || k === "length" || (typeof k === "string" && (/^\d+$/.test(k) ? Number(k) < el.getAttributeNames().length : el.hasAttribute(k))),
+    });
+  }
   function cached(el, key, make) {
     let c = attrCache.get(el);
     if (!c) attrCache.set(el, (c = {}));
     return c[key] ?? (c[key] = make(el));
+  }
+
+  const HTML_NS = "http://www.w3.org/1999/xhtml";
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const MATH_NS = "http://www.w3.org/1998/Math/MathML";
+  // Only for elements made by `createElementNS`; parsed ones are looked up.
+  const namespaces = new WeakMap();
+
+  // The common handler properties exist (as null) on every node: libraries test for
+  // support with `"oninput" in document`.
+  const handlers = new WeakMap();
+  for (const type of (
+    "blur change click error focus input invalid keydown keyup load mousedown mouseup paste pointerdown pointerup reset scroll submit"
+  ).split(" ")) {
+    Object.defineProperty(Node.prototype, "on" + type, {
+      get() {
+        const own = handlers.get(this);
+        return own && type in own ? own[type] : inlineHandler(this, type);
+      },
+      set(fn) {
+        let own = handlers.get(this);
+        if (!own) handlers.set(this, (own = Object.create(null)));
+        own[type] = typeof fn === "function" ? fn : null;
+      },
+      configurable: true,
+      enumerable: true,
+    });
   }
 
   class Element extends Node {
@@ -526,7 +674,11 @@
       return F.tag(this.__h) ?? "";
     }
     get namespaceURI() {
-      return "http://www.w3.org/1999/xhtml";
+      const made = namespaces.get(this);
+      if (made) return made;
+      const tag = this.localName;
+      if (tag === "math") return MATH_NS;
+      return tag === "svg" || (tag !== "foreignobject" && this.parentElement?.closest("svg,foreignobject")?.localName === "svg") ? SVG_NS : HTML_NS;
     }
     get id() {
       return this.getAttribute("id") ?? "";
@@ -550,7 +702,24 @@
       return cached(this, "dataset", dataset);
     }
     get attributes() {
-      return this.getAttributeNames().map((name) => ({ name, value: this.getAttribute(name), nodeName: name, nodeValue: this.getAttribute(name) }));
+      return cached(this, "attributes", attributeMap);
+    }
+    getAttributeNode(n) {
+      return this.hasAttribute(n) ? attrNode(this, String(n).toLowerCase()) : null;
+    }
+    setAttributeNode(attr) {
+      this.setAttribute(attr.name, attr.value);
+      return null;
+    }
+    removeAttributeNode(attr) {
+      this.removeAttribute(attr.name);
+      return attr;
+    }
+    removeAttributeNS(_, n) {
+      this.removeAttribute(n);
+    }
+    hasAttributeNS(_, n) {
+      return this.hasAttribute(n);
     }
     getAttribute(n) {
       return F.attr(this.__h, String(n)) ?? null;
@@ -686,19 +855,26 @@
     }
     get offsetWidth() { return 0; }
     get offsetHeight() { return 0; }
-    get clientWidth() { return 0; }
-    get clientHeight() { return 0; }
+    // The root element's client size is the viewport's.
+    get clientWidth() { return this.localName === "html" ? window.innerWidth : 0; }
+    get clientHeight() { return this.localName === "html" ? window.innerHeight : 0; }
+    get offsetTop() { return 0; }
+    get offsetLeft() { return 0; }
+    get offsetParent() { return this.isConnected ? document.body : null; }
     get scrollWidth() { return 0; }
     get scrollHeight() { return 0; }
     scrollIntoView() {}
     scrollTo() {}
     focus() {
+      if (activeElement === this || !isFocusable(this) || !this.isConnected) return;
+      const from = activeElement;
+      if (from) leaveFocus(from, this);
       activeElement = this;
-      this.dispatchEvent(new FocusEvent("focus"));
+      this.dispatchEvent(new FocusEvent("focus", { relatedTarget: from }));
+      this.dispatchEvent(new FocusEvent("focusin", { bubbles: true, relatedTarget: from }));
     }
     blur() {
-      if (activeElement === this) activeElement = null;
-      this.dispatchEvent(new FocusEvent("blur"));
+      if (activeElement === this) leaveFocus(this, null);
     }
     click() {
       automation().activate(this);
@@ -707,11 +883,16 @@
       const root = document.createElement("div");
       return root;
     }
-    animate() {
-      return { finished: Promise.resolve(), cancel() {}, play() {}, pause() {} };
+    animate(frames, options) {
+      return new (chunk("webapis").Animation)(this, frames, options);
+    }
+    getAnimations() {
+      return [];
     }
   }
   mixin(Element, ParentNodeMixin);
+  // Plain writable values: without layout nothing scrolls by itself.
+  Object.assign(Element.prototype, { scrollTop: 0, scrollLeft: 0, clientTop: 0, clientLeft: 0 });
 
   class HTMLElement extends Element {
     get hidden() {
@@ -832,6 +1013,15 @@
     get defaultValue() {
       return this.getAttribute("value") ?? "";
     }
+    set defaultValue(v) {
+      this.setAttribute("value", v);
+    }
+    get defaultChecked() {
+      return this.hasAttribute("checked");
+    }
+    set defaultChecked(v) {
+      this.toggleAttribute("checked", !!v);
+    }
     get checked() {
       const c = attrCache.get(this)?.checked;
       return c === undefined ? this.hasAttribute("checked") : c;
@@ -847,11 +1037,17 @@
     select() {}
     setSelectionRange() {}
   }
-  reflect(HTMLInputElement, ["type", "name", "placeholder", "autocomplete", "min", "max", "step", "pattern"]);
+  reflect(HTMLInputElement, ["name", "placeholder", "autocomplete", "min", "max", "step", "pattern"]);
   reflectBool(HTMLInputElement, ["disabled", "required", "readOnly", "multiple"]);
   class HTMLTextAreaElement extends HTMLElement {
     get value() {
       return values.has(this) ? values.get(this) : this.textContent;
+    }
+    get defaultValue() {
+      return this.textContent;
+    }
+    set defaultValue(v) {
+      this.textContent = v;
     }
     set value(v) {
       values.set(this, String(v));
@@ -862,6 +1058,19 @@
     }
   }
   reflect(HTMLTextAreaElement, ["name", "placeholder"]);
+  // Controls have a type even without the attribute; React ignores typing
+  // into an input whose type is unknown.
+  const typed = (C, get) =>
+    Object.defineProperty(C.prototype, "type", {
+      get,
+      set(v) {
+        this.setAttribute("type", v);
+      },
+      configurable: true,
+    });
+  const typeAttr = (el, fallback) => (el.getAttribute("type") || fallback).toLowerCase();
+  typed(HTMLInputElement, function () { return typeAttr(this, "text"); });
+  typed(HTMLTextAreaElement, () => "textarea");
   reflectBool(HTMLTextAreaElement, ["disabled", "required", "readOnly"]);
   class HTMLOptionElement extends HTMLElement {
     get value() {
@@ -872,6 +1081,12 @@
     }
     get text() {
       return this.textContent;
+    }
+    get defaultSelected() {
+      return this.selected;
+    }
+    set defaultSelected(v) {
+      this.selected = v;
     }
     get selected() {
       return this.hasAttribute("selected");
@@ -903,13 +1118,15 @@
     }
   }
   reflect(HTMLSelectElement, ["name"]);
+  typed(HTMLSelectElement, function () { return this.hasAttribute("multiple") ? "select-multiple" : "select-one"; });
   reflectBool(HTMLSelectElement, ["disabled", "required", "multiple"]);
   class HTMLButtonElement extends HTMLElement {
     get form() {
       return this.closest("form");
     }
   }
-  reflect(HTMLButtonElement, ["type", "name", "value"]);
+  reflect(HTMLButtonElement, ["name", "value"]);
+  typed(HTMLButtonElement, function () { return typeAttr(this, "submit"); });
   reflectBool(HTMLButtonElement, ["disabled"]);
   class HTMLFormElement extends HTMLElement {
     get elements() {
@@ -965,7 +1182,11 @@
     load() {}
   }
 
-  class SVGElement extends Element {}
+  class SVGElement extends Element {
+    get ownerSVGElement() {
+      return this.parentElement?.closest("svg") ?? null;
+    }
+  }
   class SVGSVGElement extends SVGElement {}
   class MathMLElement extends Element {}
 
@@ -1007,6 +1228,19 @@
 
   // ------------------------------------------------------------- document
   let activeElement = null;
+  function isFocusable(el) {
+    if (/^(input|select|textarea|button)$/.test(el.localName)) return !el.hasAttribute("disabled");
+    if (el.localName === "a" || el.localName === "area") return el.hasAttribute("href") || el.hasAttribute("tabindex");
+    if (el.localName === "summary" || el.localName === "iframe" || el.hasAttribute("tabindex")) return true;
+    const editable = el.getAttribute("contenteditable");
+    return editable !== null && editable !== "false";
+  }
+  function leaveFocus(el, relatedTarget) {
+    activeElement = null;
+    if (!el.isConnected) return;
+    el.dispatchEvent(new FocusEvent("blur", { relatedTarget }));
+    el.dispatchEvent(new FocusEvent("focusout", { bubbles: true, relatedTarget }));
+  }
   let readyState = "loading";
   let currentScript = null;
   let cookieJar = new Map();
@@ -1040,6 +1274,9 @@
     }
     get currentScript() {
       return currentScript;
+    }
+    get scrollingElement() {
+      return this.documentElement;
     }
     get activeElement() {
       return activeElement ?? this.body;
@@ -1106,8 +1343,13 @@
     createElement(tag) {
       return wrap(F.create(String(tag)));
     }
-    createElementNS(_, tag) {
-      return this.createElement(tag);
+    createElementNS(ns, tag) {
+      const el = this.createElement(tag);
+      if (ns && ns !== HTML_NS) namespaces.set(el, ns);
+      return el;
+    }
+    get timeline() {
+      return { currentTime: performance.now() };
     }
     createTextNode(text) {
       return wrap(F.createText(String(text)));
@@ -1333,7 +1575,8 @@
       }
     }
     if (!best) return 0;
-    if (best.due > horizon) return 2;
+    // A negative horizon runs only what is due already.
+    if (best.due > (horizon < 0 ? vnow : horizon)) return 2;
     vnow = Math.max(vnow, best.due);
     if (best.every) {
       best.due = vnow + best.every;
@@ -1383,7 +1626,7 @@
   class Headers {
     constructor(init) {
       this._h = new Map();
-      if (init) for (const [k, v] of init instanceof Headers ? init._h : Object.entries(init)) this._h.set(k.toLowerCase(), String(v));
+      if (init) for (const [k, v] of init instanceof Headers ? init._h : init[Symbol.iterator] ? init : Object.entries(init)) this._h.set(k.toLowerCase(), String(v));
     }
     get(k) {
       return this._h.get(String(k).toLowerCase()) ?? null;
@@ -1430,11 +1673,17 @@
       this.bodyUsed = true;
       return new Promise((res) => res(JSON.parse(this._body)));
     }
-    arrayBuffer() {
-      return Promise.reject(new TypeError("arrayBuffer() is not supported"));
+    async arrayBuffer() {
+      return F.encode(await this.text()).buffer;
     }
-    blob() {
-      return Promise.reject(new TypeError("blob() is not supported"));
+    async bytes() {
+      return F.encode(await this.text());
+    }
+    async blob() {
+      return new Blob([await this.text()], { type: this.headers.get("content-type") ?? "" });
+    }
+    get body() {
+      return (this._stream ??= ReadableStream.from([F.encode(this._body)]));
     }
     clone() {
       return new Response(this._body, this);
@@ -1455,11 +1704,29 @@
         reject(new TypeError(`fetch: ${method} is not supported yet`));
         return;
       }
-      const result = F.fetch(url);
-      if (!result) reject(new TypeError("Failed to fetch"));
-      else resolve(new Response(result[1], { status: Number(result[0]), url: F.resolve(url, null) ?? url }));
+      const signal = init.signal ?? input?.signal;
+      if (signal?.aborted) {
+        reject(signal.reason);
+        return;
+      }
+      signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+      const headers = new Headers(init.headers ?? input?.headers);
+      load(url, headers, (status, body, type) => {
+        if (!status) reject(new TypeError("Failed to fetch"));
+        else resolve(new Response(body, { status, url: F.resolve(url, null) ?? url, headers: type ? { "content-type": type } : {} }));
+      });
     });
   }
+  // Requests run in parallel; Rust calls back as each one finishes.
+  const loading = new Map();
+  function load(url, headers, done) {
+    loading.set(F.fetch(url, [...headers].flat()), done);
+  }
+  globalThis.__headless_chicken_fetched = (id, status, body, type) => {
+    const done = loading.get(id);
+    loading.delete(id);
+    done?.(status, body, type);
+  };
   class XMLHttpRequest extends EventTarget {
     constructor() {
       super();
@@ -1475,33 +1742,50 @@
     open(method, url) {
       this._method = String(method).toUpperCase();
       this._url = String(url);
+      this._headers = new Headers();
+      this._type = null;
       this.readyState = 1;
     }
-    setRequestHeader() {}
-    getResponseHeader() {
-      return null;
+    setRequestHeader(k, v) {
+      this._headers.set(k, v);
+    }
+    getResponseHeader(name) {
+      return /^content-type$/i.test(name) ? this._type : null;
     }
     getAllResponseHeaders() {
-      return "";
+      return this._type ? `content-type: ${this._type}\r\n` : "";
     }
-    abort() {}
+    abort() {
+      this._aborted = true;
+    }
     send() {
-      setTimeout(() => {
-        const result = this._method === "GET" ? F.fetch(this._url) : null;
+      const done = (status, body, type) => {
+        if (this._aborted) return;
         this.readyState = 4;
-        if (result) {
-          this.status = Number(result[0]);
-          this.responseText = result[1];
-          this.response = this.responseType === "json" ? JSON.parse(result[1]) : result[1];
+        if (status) {
+          this.status = status;
+          this._type = type;
+          this.responseURL = F.resolve(this._url, null) ?? this._url;
+          this.responseText = body;
+          this.response = body;
+          if (this.responseType === "json") {
+            try {
+              this.response = JSON.parse(body);
+            } catch {
+              this.response = null;
+            }
+          }
         }
         const fire = (type) => {
           const e = new Event(type);
           this.dispatchEvent(e);
         };
         fire("readystatechange");
-        fire(result ? "load" : "error");
+        fire(status ? "load" : "error");
         fire("loadend");
-      }, 0);
+      };
+      if (this._method === "GET") load(this._url, this._headers, done);
+      else setTimeout(done, 0);
     }
   }
   for (const [k, v] of Object.entries({ UNSENT: 0, OPENED: 1, HEADERS_RECEIVED: 2, LOADING: 3, DONE: 4 })) XMLHttpRequest[k] = v;
@@ -1549,6 +1833,47 @@
       return [];
     }
   }
+  // There is no layout while scripts run, so everything observed counts as
+  // on screen: lazy images load and "animate when visible" content appears.
+  // Each element is reported once per observer; otherwise the sentinel of an
+  // endless list would keep loading pages.
+  class IntersectionObserver extends Observer {
+    constructor(cb, options = {}) {
+      super(cb);
+      this.root = options?.root ?? null;
+      this.rootMargin = options?.rootMargin ?? "0px";
+      this.thresholds = [options?.threshold ?? 0].flat();
+      this._seen = new WeakSet();
+      this._new = new Set();
+    }
+    observe(target) {
+      if (this._seen.has(target)) return;
+      this._seen.add(target);
+      if (!this._new.size) addTimer(() => this._report(), 0, [], false);
+      this._new.add(target);
+    }
+    unobserve(target) {
+      this._new.delete(target);
+    }
+    disconnect() {
+      this._new.clear();
+    }
+    _report() {
+      const time = performance.now();
+      const entries = [...this._new].map((target) => {
+        const rect = target.getBoundingClientRect();
+        return { target, time, isIntersecting: true, intersectionRatio: 1, boundingClientRect: rect, intersectionRect: rect, rootBounds: null };
+      });
+      this._new.clear();
+      if (entries.length) this._cb(entries, this);
+    }
+  }
+  class PerformanceObserver extends Observer {
+    static supportedEntryTypes = [];
+  }
+  // Promises rejected without a handler, reported once the jobs that might
+  // still handle them have run.
+  const rejected = new Map();
   const noopListenerTarget = { addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {} };
 
   const window = globalThis;
@@ -1558,6 +1883,7 @@
   // these internals, which are only reachable while it loads.
   const loaded = {};
   const internals = () => ({
+    F,
     wrap,
     document,
     window,
@@ -1565,6 +1891,7 @@
     URL,
     Event,
     MouseEvent,
+    PointerEvent,
     KeyboardEvent,
     InputEvent,
     EventTarget,
@@ -1597,22 +1924,126 @@
     return loaded[name];
   }
   const automation = () => chunk("automation");
+  const [viewWidth, viewHeight, pixelRatio, phone] = F.viewport();
+  const MEDIA_WORDS = {
+    all: true,
+    screen: true,
+    orientation: viewWidth > viewHeight ? "landscape" : "portrait",
+    hover: phone ? "none" : "hover",
+    "any-hover": phone ? "none" : "hover",
+    pointer: phone ? "coarse" : "fine",
+    "any-pointer": phone ? "coarse" : "fine",
+    "prefers-color-scheme": "light",
+    "prefers-reduced-motion": "no-preference",
+  };
+  // One condition of a media query, such as `(min-width: 40em)`,
+  // `(400px <= width < 900px)` or `(hover)`.
+  function mediaCondition(text) {
+    const bare = text.replace(/^\(\s*|\s*\)$/g, "");
+    const px = (v) => parseFloat(v) * (/r?em$/.test(v) ? 16 : 1);
+    const size = (name) => (name === "width" ? viewWidth : viewHeight);
+    const [name, value] = bare.split(/\s*:\s*/);
+    if (value === undefined) {
+      const range = /^(?:([\d.]+\w*)\s*(<=?|>=?)\s*)?(width|height)(?:\s*(<=?|>=?)\s*([\d.]+\w*))?$/.exec(bare);
+      if (range) {
+        const compare = (a, op, b) => (op === "<" ? a < b : op === "<=" ? a <= b : op === ">" ? a > b : a >= b);
+        const [, low, op1, dim, op2, high] = range;
+        return (!op1 || compare(px(low), op1, size(dim))) && (!op2 || compare(size(dim), op2, px(high)));
+      }
+      const word = MEDIA_WORDS[bare];
+      return word === true || (word !== undefined && word !== "none");
+    }
+    const limit = /^(min-|max-)?(?:device-)?(width|height)$/.exec(name);
+    if (!limit) return MEDIA_WORDS[name] === value;
+    const [, bound, dim] = limit;
+    return bound === "min-" ? size(dim) >= px(value) : bound === "max-" ? size(dim) <= px(value) : size(dim) === px(value);
+  }
+  const mediaMatches = (query) =>
+    query.toLowerCase().split(",").some((part) => {
+      const [, prefix, rest] = /^\s*(?:(not|only)\s+)?(.*?)\s*$/s.exec(part);
+      return rest.split(/\s+and\s+/).every(mediaCondition) !== (prefix === "not");
+    });
+
   // Stand-ins for the classes in webapis.js. Constructing one loads the
   // chunk; the stand-in's prototype then inherits the real one, so
   // `instanceof` and subclasses work.
   const lazyStubs = {};
-  function lazyClass(name) {
+  function lazyClass(name, statics = []) {
     const stub = function (...args) {
       if (!new.target) throw new TypeError(`Failed to construct '${name}': use 'new'`);
       return Reflect.construct(chunk("webapis")[name], args, new.target);
     };
+    for (const s of statics) stub[s] = (...args) => chunk("webapis")[name][s](...args);
     lazyStubs[name] = stub;
     return stub;
   }
 
+  // Loaded on first use. Its `toLocale…` methods replace QuickJS's, which
+  // ignore the locale and options.
+  Object.defineProperty(globalThis, "Intl", {
+    get: () => chunk("intl").Intl,
+    set: (value) => Object.defineProperty(globalThis, "Intl", { value, writable: true, configurable: true }),
+    configurable: true,
+  });
+  const localized = (C, name, format) =>
+    Object.defineProperty(C.prototype, name, { value: format, writable: true, configurable: true, enumerable: false });
+  localized(Date, "toLocaleString", function (l, o) { return chunk("intl").dateTime(this, l, o); });
+  localized(Date, "toLocaleDateString", function (l, o) { return chunk("intl").date(this, l, o); });
+  localized(Date, "toLocaleTimeString", function (l, o) { return chunk("intl").time(this, l, o); });
+  localized(Number, "toLocaleString", function (l, o) { return chunk("intl").number(Number(this), l, o); });
+  localized(BigInt, "toLocaleString", function (l, o) { return chunk("intl").number(BigInt(this), l, o); });
+  localized(String, "localeCompare", function (that, l, o) { return chunk("intl").compare(this, that, l, o); });
+
+  class Window {
+    constructor() {
+      throw new TypeError("Illegal constructor");
+    }
+    static [Symbol.hasInstance](value) {
+      return value === window;
+    }
+  }
+  class DOMRect {
+    constructor(x = 0, y = 0, width = 0, height = 0) {
+      Object.assign(this, { x, y, width, height });
+    }
+    static fromRect({ x, y, width, height } = {}) {
+      return new this(x, y, width, height);
+    }
+    get left() { return Math.min(this.x, this.x + this.width); }
+    get right() { return Math.max(this.x, this.x + this.width); }
+    get top() { return Math.min(this.y, this.y + this.height); }
+    get bottom() { return Math.max(this.y, this.y + this.height); }
+    toJSON() {
+      const { x, y, width, height, top, right, bottom, left } = this;
+      return { x, y, width, height, top, right, bottom, left };
+    }
+  }
+
   const globals = {
+    Window,
+    DOMRect,
+    DOMRectReadOnly: DOMRect,
     AbortController: lazyClass("AbortController"),
-    AbortSignal: lazyClass("AbortSignal"),
+    AbortSignal: lazyClass("AbortSignal", ["abort", "timeout", "any"]),
+    DOMException: lazyClass("DOMException"),
+    ReadableStream: lazyClass("ReadableStream", ["from"]),
+    WritableStream: lazyClass("WritableStream"),
+    TransformStream: lazyClass("TransformStream"),
+    TextDecoderStream: lazyClass("TextDecoderStream"),
+    TextEncoderStream: lazyClass("TextEncoderStream"),
+    MessageChannel: lazyClass("MessageChannel"),
+    MessagePort: lazyClass("MessagePort"),
+    Blob: lazyClass("Blob"),
+    File: lazyClass("File"),
+    Animation: lazyClass("Animation"),
+    Image: function (width, height) {
+      const img = document.createElement("img");
+      if (width !== undefined) img.setAttribute("width", width);
+      if (height !== undefined) img.setAttribute("height", height);
+      return img;
+    },
+    CSS: { escape: cssEscape, supports: () => true },
+    reportError,
     FormData: lazyClass("FormData"),
     TextEncoder: lazyClass("TextEncoder"),
     TextDecoder: lazyClass("TextDecoder"),
@@ -1631,13 +2062,13 @@
       userAgent: F.userAgent(),
       language: "en-US",
       languages: ["en-US", "en"],
-      platform: "Linux x86_64",
+      platform: phone ? "Linux armv8l" : "Linux x86_64",
       vendor: "",
       onLine: true,
       cookieEnabled: true,
       webdriver: false,
       hardwareConcurrency: 4,
-      maxTouchPoints: 0,
+      maxTouchPoints: phone ? 5 : 0,
       sendBeacon: () => true,
       clipboard: { writeText: () => Promise.resolve(), readText: () => Promise.resolve("") },
       serviceWorker: undefined,
@@ -1656,12 +2087,13 @@
       forward() {},
       go() {},
     },
-    screen: { width: 1280, height: 800, availWidth: 1280, availHeight: 800, colorDepth: 24, pixelDepth: 24 },
-    innerWidth: 1280,
-    innerHeight: 800,
-    outerWidth: 1280,
-    outerHeight: 800,
-    devicePixelRatio: 1,
+    screen: { width: viewWidth, height: viewHeight, availWidth: viewWidth, availHeight: viewHeight, colorDepth: 24, pixelDepth: 24 },
+    innerWidth: viewWidth,
+    innerHeight: viewHeight,
+    outerWidth: viewWidth,
+    outerHeight: viewHeight,
+    devicePixelRatio: pixelRatio,
+    ...(phone ? { ontouchstart: null, ontouchmove: null, ontouchend: null } : {}),
     scrollX: 0,
     scrollY: 0,
     pageXOffset: 0,
@@ -1698,7 +2130,7 @@
     atob,
     btoa,
     getComputedStyle: (el) => el.style,
-    matchMedia: (q) => ({ matches: false, media: String(q), onchange: null, ...noopListenerTarget }),
+    matchMedia: (q) => ({ matches: mediaMatches(String(q)), media: String(q), onchange: null, ...noopListenerTarget }),
     getSelection: () => ({ rangeCount: 0, removeAllRanges() {}, addRange() {}, toString: () => "" }),
     scrollTo() {},
     scrollBy() {},
@@ -1716,20 +2148,15 @@
     removeEventListener: (...a) => windowTarget.removeEventListener(...a),
     dispatchEvent: (e) => {
       e.target = window;
-      invoke(windowTarget, e);
-      if (typeof window["on" + e.type] === "function") {
-        try {
-          window["on" + e.type](e);
-        } catch (err) {
-          reportError(err);
-        }
-      }
+      e._path = [window];
+      invoke(window, e, true);
+      if (!e._stop) invoke(window, e, false);
       return !e.defaultPrevented;
     },
     MutationObserver: Observer,
-    IntersectionObserver: Observer,
+    IntersectionObserver,
     ResizeObserver: Observer,
-    PerformanceObserver: Observer,
+    PerformanceObserver,
     customElements: { define() {}, get() {}, whenDefined: () => Promise.resolve(), upgrade() {} },
     crypto: {
       getRandomValues(arr) {
@@ -1747,6 +2174,7 @@
     CustomEvent,
     UIEvent,
     MouseEvent,
+    PointerEvent,
     KeyboardEvent,
     FocusEvent,
     InputEvent,
@@ -1789,7 +2217,16 @@
   globalThis.onerror = null;
   globalThis.onload = null;
 
-  globalThis.__headless_chicken_act = (kind, h, arg) => automation().act(kind, h, arg);
+  // Starts an action and returns a function that runs it to its next pause:
+  // 1 where a browser runs promise jobs, 2 where the user's next key or
+  // button press lets short timers run too, 0 when it is done.
+  globalThis.__headless_chicken_act = (kind, h, arg) => {
+    const steps = automation().act(kind, h, arg);
+    return () => {
+      const { done, value } = steps.next();
+      return done ? 0 : (value ?? 1);
+    };
+  };
   // Returns [url, method, body] for a navigation the page asked for.
   globalThis.__headless_chicken_takeNavigation = () => {
     let nav = pendingNav;
@@ -1799,6 +2236,21 @@
     return nav ? [nav.url, nav.body === null ? "GET" : "POST", nav.body ?? ""] : null;
   };
   globalThis.__headless_chicken_vnow = () => vnow;
+  globalThis.__headless_chicken_rejection = (promise, reason, handled) => {
+    if (handled) rejected.delete(promise);
+    else rejected.set(promise, reason);
+  };
+  globalThis.__headless_chicken_flushRejections = () => {
+    for (const [promise, reason] of [...rejected]) {
+      rejected.delete(promise);
+      const event = new Event("unhandledrejection", { cancelable: true });
+      event.promise = promise;
+      event.reason = reason;
+      if (window.dispatchEvent(event)) {
+        F.error(`Unhandled rejection: ${reason instanceof Error ? `${reason.name}: ${reason.message}\n${reason.stack ?? ""}` : fmt([reason])}`);
+      }
+    }
+  };
   // Screenshots, snapshots and extracts read the DOM, where a form control
   // shows its attribute, not the value a script or the user set. Called by
   // Rust after the page loads and after every action.

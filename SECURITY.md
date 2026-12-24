@@ -25,6 +25,15 @@ server-side fetcher:
   expose it, put it behind authentication and an egress firewall, otherwise
   anyone who can reach it can make requests from your network (SSRF),
   including to cloud metadata endpoints and internal services.
+- `--rate-limit N` caps requests per client address and minute. Behind a
+  proxy add `--trust-proxy`, or every visitor shares one budget. It limits
+  load only: it does not stop requests to internal addresses.
+- `--client-ip-header NAME` counts visitors by a header your host sets. Name
+  only one that the host always overwrites, or visitors can pick their address.
+- `--block-private` refuses every address outside the public internet, for
+  pages, redirects, page scripts and images alike, at connection time (so DNS
+  rebinding does not get around it). Use it whenever others choose the URLs. It
+  cannot know your own public addresses: services on those stay reachable.
 - The API intentionally sends **no CORS headers**, so web pages you visit
   cannot drive a local Headless Chicken server from your browser. Do not add a
   permissive CORS layer.

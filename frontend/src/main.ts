@@ -1,6 +1,6 @@
-import "./style.css";
-import { api, ApiError, type BatchResponse, type Extract, type PageReport, type Step, type StepResult } from "./api";
+import { api, ApiError, watchBudget, type Budget, type BatchResponse, type Extract, type PageReport, type Step, type StepResult } from "./api";
 import { h, kb, ms, splitList } from "./dom";
+import { initLive } from "./live";
 
 const $ = <T extends HTMLElement>(sel: string) => document.querySelector(sel) as T;
 
@@ -13,30 +13,132 @@ document.querySelectorAll<HTMLButtonElement>("[data-tab]").forEach((tab) => {
       t.setAttribute("aria-selected", String(active));
       $<HTMLElement>(`#tab-${t.dataset.tab}`).hidden = !active;
     });
+    if (tab.dataset.tab !== "live") live.stop();
+    showCommand();
   });
 });
 
-// ---- Health -------------------------------------------------------------
+// ---- Status: is the API up, and how much may this visitor still ask? ----
+
+const health = $<HTMLElement>("#health");
+let budget: Budget | null = null;
+let online = false;
+
+function showStatus() {
+  health.dataset.state = online ? "ok" : "bad";
+  health.querySelector(".beat")!.classList.toggle("on", online);
+  health.lastElementChild!.textContent = !online
+    ? "Asleep: the API is not running"
+    : budget
+      ? `${budget.left} of ${budget.limit} requests left`
+      : "Awake";
+}
 
 async function checkHealth() {
-  const pill = $<HTMLSpanElement>("#health");
-  try {
-    const { version } = await api.health();
-    pill.textContent = `API online · v${version}`;
-    pill.className = "pill ok";
-  } catch {
-    pill.textContent = "API offline · run `headless-chicken serve`";
-    pill.className = "pill bad";
-  }
+  online = await api.health().then(() => true, () => false);
+  showStatus();
 }
 checkHealth();
-setInterval(checkHealth, 5000);
+setInterval(() => {
+  // The budget refills evenly over a minute.
+  if (budget) budget.left = Math.min(budget.limit, budget.left + Math.round(budget.limit / 12));
+  if (!document.hidden) checkHealth();
+}, 5000);
+watchBudget((next) => {
+  budget = next;
+  online = true;
+  showStatus();
+});
+
+// ---- Requests: one at a time per form, none while over the limit --------
+
+const submits = [...document.querySelectorAll<HTMLButtonElement>("form button[type=submit]")];
+/** Forms at work, by their button, which cancels them. */
+const running = new Map<HTMLButtonElement, AbortController>();
+/** Give up on a request after this many seconds. */
+const PATIENCE = 60;
+let blockedUntil = 0;
+let blockTimer = 0;
+
+function refreshButtons() {
+  const wait = Math.ceil((blockedUntil - Date.now()) / 1000);
+  document.body.dataset.busy = String(running.size > 0);
+  for (const button of submits) {
+    button.dataset.label ??= button.textContent ?? "";
+    // The live window's button doubles as "Stop", so leave that alone.
+    if (button.dataset.live === "true") continue;
+    const busy = running.has(button);
+    button.disabled = !busy && wait > 0;
+    button.textContent = busy ? "Cancel" : wait > 0 ? `Wait ${wait} s` : button.dataset.label;
+  }
+  clearTimeout(blockTimer);
+  if (wait > 0) blockTimer = setTimeout(refreshButtons, 1000);
+}
+refreshButtons();
+
+function noteLimit(err: unknown) {
+  // The daily live time running out does not hold up the other tools.
+  if (!(err instanceof ApiError) || err.code !== "rate_limited") return;
+  blockedUntil = Date.now() + err.retryAfter * 1000;
+  if (budget) budget.left = 0;
+  showStatus();
+  refreshButtons();
+}
+
+// Submitting a form that is at work cancels it, before its own handler runs.
+document.addEventListener(
+  "submit",
+  (event) => {
+    const button = (event.target as HTMLElement).querySelector<HTMLButtonElement>("button[type=submit]")!;
+    const job = running.get(button);
+    if (!job) return;
+    event.preventDefault();
+    event.stopPropagation();
+    job.abort(new ApiError("cancelled", "You stopped it."));
+  },
+  true,
+);
+
+/** Runs a form's request and shows its result, or what went wrong. */
+async function work(form: HTMLFormElement, out: HTMLElement, note: string, job: (signal: AbortSignal) => Promise<HTMLElement>) {
+  const button = form.querySelector<HTMLButtonElement>("button[type=submit]")!;
+  const abort = new AbortController();
+  running.set(button, abort);
+  refreshButtons();
+  const clock = h("span", { class: "clock" });
+  out.replaceChildren(h("div", { class: "card muted" }, h("span", { role: "status" }, note), clock));
+  let seconds = 0;
+  const ticking = setInterval(() => {
+    seconds += 1;
+    clock.textContent = ` ${seconds} s${seconds >= 8 ? " · the site is slow to answer" : ""}`;
+    if (seconds >= PATIENCE) abort.abort(new ApiError("gave_up", `No answer after ${PATIENCE} seconds. Try again, or try another page.`));
+  }, 1000);
+  try {
+    out.replaceChildren(await job(abort.signal));
+  } catch (err) {
+    out.replaceChildren(errorCard(err));
+    noteLimit(err);
+  } finally {
+    clearInterval(ticking);
+    running.delete(button);
+    refreshButtons();
+  }
+}
 
 // ---- Shared rendering ---------------------------------------------------
 
+const HEADLINES: Record<string, string> = {
+  rate_limited: "Easy, the chicken needs a breather.",
+  over_rate_limit: "That is too much in one go.",
+  private_address: "The chicken stays out of there.",
+  cancelled: "Stopped.",
+  gave_up: "That took too long.",
+  unreachable: "Nobody is home.",
+};
+
 function errorCard(err: unknown): HTMLElement {
   const e = err instanceof ApiError ? err : new ApiError("unknown", String(err));
-  return h("div", { class: "card error" }, h("strong", {}, e.code), " ", e.message);
+  return h("div", { class: "card error", role: "alert" }, h("strong", {}, HEADLINES[e.code] ?? "That did not work."), e.message);
 }
 
 function timingBar(report: PageReport): HTMLElement {
@@ -52,7 +154,7 @@ function timingBar(report: PageReport): HTMLElement {
     { class: "timing" },
     h(
       "div",
-      { class: "bar" },
+      { class: "bar-chart" },
       seg("fetch", t.fetch_ms, "fetch"),
       seg("parse", t.parse_ms, "parse"),
       seg("js", t.js_ms, "js"),
@@ -162,12 +264,9 @@ $<HTMLFormElement>("#open-form").addEventListener("submit", async (event) => {
     js: form.get("js") === "on",
     wait_for: String(form.get("wait_for") ?? "").trim() || undefined,
   };
-  out.replaceChildren(h("div", { class: "card muted" }, "Opening…"));
-  try {
-    out.replaceChildren(renderReport(await api.open(String(form.get("url")), lastExtract)));
-  } catch (err) {
-    out.replaceChildren(errorCard(err));
-  }
+  await work(event.target as HTMLFormElement, out, "Opening…", async (signal) =>
+    renderReport(await api.open(String(form.get("url")), lastExtract, signal)),
+  );
 });
 
 // ---- Batch --------------------------------------------------------------
@@ -217,37 +316,48 @@ $<HTMLFormElement>("#batch-form").addEventListener("submit", async (event) => {
   const urls = String(form.get("urls")).split("\n").map((u) => u.trim()).filter(Boolean);
   const selectors = splitList(String(form.get("selectors")));
   const out = $<HTMLDivElement>("#batch-result");
-  out.replaceChildren(h("div", { class: "card muted" }, `Opening ${urls.length} pages concurrently…`));
-  try {
-    out.replaceChildren(renderBatch(await api.batch(urls, { selectors }), selectors));
-  } catch (err) {
-    out.replaceChildren(errorCard(err));
-  }
+  await work(event.target as HTMLFormElement, out, `Opening ${urls.length} pages at once…`, async (signal) =>
+    renderBatch(await api.batch(urls, { selectors }, signal), selectors),
+  );
 });
 
 // ---- Screenshot ---------------------------------------------------------
 
 let lastImageUrl: string | null = null;
 
-$<HTMLFormElement>("#shot-form").addEventListener("submit", async (event) => {
+// Choosing a screen fills in its size; changing the size makes it custom.
+const shotForm = $<HTMLFormElement>("#shot-form");
+shotForm.addEventListener("input", (event) => {
+  const field = (name: string) => shotForm.elements.namedItem(name) as HTMLInputElement;
+  const { name } = event.target as HTMLInputElement;
+  const screen = field("screen");
+  if (name === "screen" && screen.value) {
+    [field("width").value, field("height").value, field("scale").value] = screen.value.split("x");
+    field("mobile").checked = screen.value.startsWith("390x");
+  } else if (name === "width" || name === "height") {
+    screen.value = "";
+  }
+});
+
+shotForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   const form = new FormData(event.target as HTMLFormElement);
   const out = $<HTMLDivElement>("#shot-result");
-  out.replaceChildren(h("div", { class: "card muted" }, "Rendering…"));
-  try {
+  await work(event.target as HTMLFormElement, out, "Taking the picture…", async (signal) => {
     const { image, meta } = await api.screenshot(String(form.get("url")), {
       width: Number(form.get("width")),
       height: Number(form.get("height")),
       scale: Number(form.get("scale")),
+      zoom: Number(form.get("zoom")),
+      mobile: form.get("mobile") === "on",
       full_page: form.get("full_page") === "on",
       js: form.get("js") === "on",
       wait_for: String(form.get("wait_for") ?? "").trim() || undefined,
-    });
+    }, signal);
     if (lastImageUrl) URL.revokeObjectURL(lastImageUrl);
     lastImageUrl = URL.createObjectURL(image);
     const t = meta.timings;
-    out.replaceChildren(
-      h(
+    return h(
         "div",
         { class: "card result" },
         h(
@@ -262,12 +372,18 @@ $<HTMLFormElement>("#shot-form").addEventListener("submit", async (event) => {
           ...["fetch_ms", "js_ms", "resources_ms", "layout_ms", "paint_ms", "encode_ms"].map((k) => h("span", {}, `${k.replace("_ms", "")} ${ms(t[k] ?? 0)}`)),
           h("strong", {}, `total ${ms(t.total_ms ?? 0)}`),
         ),
-        h("div", { class: "shot" }, h("img", { src: lastImageUrl, alt: `Screenshot of ${meta.final_url}` })),
-      ),
-    );
-  } catch (err) {
-    out.replaceChildren(errorCard(err));
-  }
+        h("div", { class: "shot" }, h("img", { src: lastImageUrl, alt: `Screenshot of ${meta.final_url}`, style: `max-width: ${meta.width / Number(form.get("scale"))}px` })),
+      );
+  });
+});
+
+// ---- Live ---------------------------------------------------------------
+
+const liveForm = $<HTMLFormElement>("#live-form");
+const live = initLive(liveForm, {
+  interval: () => Number(new FormData(liveForm).get("interval")),
+  duration: 300_000,
+  onError: noteLimit,
 });
 
 // ---- Automate -----------------------------------------------------------
@@ -402,20 +518,16 @@ autoForm.addEventListener("submit", async (event) => {
     out.replaceChildren(errorCard(new ApiError("invalid_steps", err instanceof Error ? err.message : String(err))));
     return;
   }
-  const button = autoForm.querySelector<HTMLButtonElement>("button[type=submit]")!;
-  button.disabled = true;
-  out.replaceChildren(h("div", { class: "card muted" }, `Running ${steps.length} step(s)\u2026`));
-  try {
+  await work(autoForm, out, `Running ${steps.length} steps\u2026`, async (signal) => {
     const res = await api.run(String(form.get("url")), steps, {
       wait_for: String(form.get("wait_for") ?? "").trim() || undefined,
-    });
+    }, signal);
     stepImages.splice(0).forEach((u) => URL.revokeObjectURL(u));
     // The server reports the initial page load as a `goto` step first.
     const url = String(form.get("url"));
     const sent: Step[] = [{ action: "goto", url }, ...steps];
     const skipped = sent.length - res.steps.length;
-    out.replaceChildren(
-      h(
+    return h(
         "div",
         { class: "card result" },
         h(
@@ -444,11 +556,50 @@ autoForm.addEventListener("submit", async (event) => {
             ),
           ),
         ),
-      ),
-    );
-  } catch (err) {
-    out.replaceChildren(errorCard(err));
-  } finally {
-    button.disabled = false;
+      );
+  });
+});
+
+// ---- The same request as a command ----------------------------------------
+
+/** Quotes an argument for the shell, if it needs it. */
+const quote = (arg: string) => (/^[\w@%+=:,./-]+$/.test(arg) ? arg : `'${arg.replaceAll("'", `'\\''`)}'`);
+
+function command(): string {
+  const tab = $<HTMLElement>('[data-tab][aria-selected="true"]').dataset.tab!;
+  const form = new FormData($<HTMLFormElement>(`#${tab}-form`));
+  const get = (name: string) => String(form.get(name) ?? "").trim();
+  const selectors = () => splitList(get("selectors")).flatMap((s) => ["-s", s]);
+  const wait = get("wait_for") ? ["--wait-for", get("wait_for")] : [];
+  const flag = (on: boolean, name: string) => (on ? [name] : []);
+  const args = {
+    open: () => ["open", get("url"), ...selectors(), ...wait, ...flag(!!get("links"), "--links"), ...flag(!!get("text"), "--text"), ...flag(!get("js"), "--no-js")],
+    shot: () => [
+      "screenshot", get("url"), "-o", "page.png", ...flag(!!get("mobile"), "--mobile"), "--width", get("width"), "--height", get("height"),
+      ...(get("scale") === (get("mobile") ? "2" : "1") ? [] : ["--scale", get("scale")]),
+      ...(get("zoom") === "1" ? [] : ["--zoom", get("zoom")]), ...wait, ...flag(!!get("full_page"), "--full-page"), ...flag(!get("js"), "--no-js"),
+    ],
+    live: () => ["stream", get("url"), "-i", String(Number(get("interval")) / 1000), "-o", "frames"],
+    auto: () => ["run", get("url"), "@steps.json", ...wait],
+    batch: () => ["batch", "urls.txt", ...selectors()],
+  }[tab]!();
+  return ["headless-chicken", ...args].map(quote).join(" ");
+}
+
+const sameCmd = $<HTMLElement>("#same-cmd");
+const sameCopy = $<HTMLButtonElement>("#same-copy");
+function showCommand() {
+  sameCmd.textContent = command();
+  sameCopy.textContent = "Copy";
+}
+document.addEventListener("input", showCommand);
+document.addEventListener("change", showCommand); // after an example filled the form
+showCommand();
+sameCopy.addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(sameCmd.textContent ?? "");
+    sameCopy.textContent = "Copied";
+  } catch {
+    getSelection()?.selectAllChildren(sameCmd); // no clipboard access: select it instead
   }
 });

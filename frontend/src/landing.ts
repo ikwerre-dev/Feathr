@@ -3,6 +3,7 @@
 // sections down the page.
 
 import { initBench } from "./bench";
+import { initLive } from "./live";
 import { initSound, play, type Cue } from "./sound";
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -40,20 +41,44 @@ const cmdLabel = $("cmd-label");
 const copy = $<HTMLButtonElement>("copy");
 const steps = [...document.querySelectorAll<HTMLElement>(".step")];
 const dots = [...$("dots").children];
-const sections = { hero: $("top"), what: $("what"), how: $("how"), why: $("why"), get: $("get") };
+const sections = { hero: $("top"), what: $("what"), how: $("how"), live: $("live"), why: $("why"), get: $("get") };
 const calm = matchMedia("(prefers-reduced-motion: reduce)");
+const touch = matchMedia("(pointer: coarse)");
 
 let vw = 0;
 let vh = 0;
+let dpr = 1;
+let row = 0;
+/** Where each section is; measured on layout changes, not on every frame. */
+const place = {} as Record<keyof typeof sections, { top: number; height: number }>;
 
 function resize() {
-  vw = document.documentElement.clientWidth;
-  vh = innerHeight;
-  const dpr = Math.min(devicePixelRatio, 2);
-  canvas.width = Math.round(vw * dpr);
-  canvas.height = Math.round(vh * dpr);
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  for (const name of Object.keys(sections) as (keyof typeof sections)[]) {
+    place[name] = { top: sections[name].offsetTop, height: sections[name].offsetHeight };
+  }
+  row = items[0].offsetHeight;
+  // The canvas is 100vh, which stays put while a phone's address bar slides
+  // away. innerHeight does not, and following it makes the head jump.
+  const [w, h, ratio] = [canvas.clientWidth, canvas.clientHeight, Math.min(devicePixelRatio, 2)];
+  if (w !== vw || h !== vh || ratio !== dpr) {
+    [vw, vh, dpr] = [w, h, ratio];
+    canvas.width = Math.round(vw * dpr);
+    canvas.height = Math.round(vh * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
   request();
+}
+
+/** Half-size copy of the head: quicker to draw, and cleaner when small. */
+let smallHead: HTMLCanvasElement | undefined;
+function shrinkHead() {
+  const copy = document.createElement("canvas");
+  copy.width = head.naturalWidth / 2;
+  copy.height = head.naturalHeight / 2;
+  const c = copy.getContext("2d")!;
+  c.imageSmoothingQuality = "high";
+  c.drawImage(head, 0, 0, copy.width, copy.height);
+  smallHead = copy;
 }
 
 /**
@@ -66,6 +91,21 @@ function drawHead(
   turn: number, tilt: number, gap: number, pop: number, lift: number, guest: (typeof guests)[number],
 ) {
   const h = w * ASPECT;
+  const small = smallHead && w * dpr <= smallHead.width ? smallHead : undefined;
+  const pic = small ?? head;
+  const pw = small?.width ?? head.naturalWidth;
+  const ph = small?.height ?? head.naturalHeight;
+  if (!gap && !pop && !turn && !tilt) {
+    // In one piece and facing us: draw only the part on screen. Inside the
+    // pupil the whole head would be some 30,000 px wide.
+    const [left, top] = [x - ax * w, y - ay * h];
+    const [x0, x1] = [Math.max(0, left), Math.min(vw, left + w)];
+    const [y0, y1] = [Math.max(0, top), Math.min(vh, top + h)];
+    if (x1 <= x0 || y1 <= y0) return;
+    const [kx, ky] = [pw / w, ph / h];
+    ctx.drawImage(pic, (x0 - left) * kx, (y0 - top) * ky, (x1 - x0) * kx, (y1 - y0) * ky, x0, y0, x1 - x0, y1 - y0);
+    return;
+  }
   ctx.save();
   ctx.translate(x, y);
   ctx.rotate(tilt);
@@ -87,10 +127,10 @@ function drawHead(
     ctx.translate(shift * gap * w * -0.12, shift * gap * w * 0.2 - (i === 0 ? pop * lift * w : 0));
     ctx.rotate(shift * gap * -0.1);
     // Overlap the slices by a hair while closed so no seam shows.
-    const over = gap > 0.001 || i === 2 ? 0 : 1 / head.naturalHeight;
+    const over = gap > 0.001 || i === 2 ? 0 : 1 / ph;
     ctx.drawImage(
-      head,
-      0, a * head.naturalHeight, head.naturalWidth, (b - a + over) * head.naturalHeight,
+      pic,
+      0, a * ph, pw, (b - a + over) * ph,
       -ax * w, (a - ay) * h, w, (b - a + over) * h,
     );
     ctx.restore();
@@ -159,24 +199,46 @@ function listen(y: number, item: number) {
   const passed = (at: number) => (from < at && at <= y ? 1 : y < at && at <= from ? -1 : 0);
   let cue: Cue | undefined = next ? "cluck" : undefined;
   for (const [name, at, down, up] of CUES) {
-    const el = sections[name];
-    const dir = passed(el.offsetTop + at * (el.offsetHeight - vh));
+    const { top, height } = place[name];
+    const dir = passed(top + at * (height - vh));
     if (dir) cue = (dir > 0 ? down : up) ?? cue;
   }
-  if (passed(sections.why.offsetTop - vh * 0.5) > 0) cue = "flutter";
-  if (passed(sections.get.offsetTop - vh * 0.5) > 0) cue = "cackle"; // laid an egg
+  if (passed(place.live.top - vh * 0.5) > 0) cue = "hatch";
+  if (passed(place.why.top - vh * 0.5) > 0) cue = "flutter";
+  if (passed(place.get.top - vh * 0.5) > 0) cue = "cackle"; // laid an egg
   if (cue) play(cue);
 }
 
-function frame() {
+/** The scroll position the page shows, and when it was last moved. */
+let shown = -1;
+let shownAt = 0;
+
+/**
+ * Glides `shown` towards the real scroll position. Fingers move a page in
+ * uneven steps, unlike a wheel or trackpad, which browsers smooth already.
+ */
+function glide(now: number) {
+  const left = scrollY - shown;
+  const jump = shown < 0 || Math.abs(left) > vh * 1.5;
+  if (jump || !touch.matches || calm.matches || Math.abs(left) < 0.5) {
+    shown = scrollY;
+  } else {
+    // By time, not by frame, so 60 and 120 Hz screens feel the same.
+    shown += left * (1 - Math.exp(-clamp(now - shownAt, 8, 50) / 50));
+    request();
+  }
+  shownAt = now;
+  return shown;
+}
+
+function frame(now: number) {
   queued = false;
-  const y = scrollY;
-  const top = (el: HTMLElement) => el.offsetTop;
+  const y = glide(now);
   const small = vw <= 760;
   const portrait = Math.min(vw, vh);
 
   // --- hero: pupil → whole head → small, between the two lines of text
-  const hp = clamp(y / (sections.hero.offsetHeight - vh));
+  const hp = clamp(y / (place.hero.height - vh));
   const inside = (Math.hypot(vw, vh) / 2 / EYE.r) * 1.08; // pupil covers the screen
   const full = Math.min(vh * 0.98, vw * 1.05);
   const rest = portrait * (small ? 0.62 : 0.44);
@@ -189,11 +251,11 @@ function frame() {
   const ay = mix(EYE.y, 0.5, centre);
 
   // --- later sections: move aside, come back, explode, leave
-  const toWhat = ease(y, top(sections.what) - vh * 0.9, top(sections.what));
-  const toHow = ease(y, top(sections.how) - vh * 0.9, top(sections.how));
+  const toWhat = ease(y, place.what.top - vh * 0.9, place.what.top);
+  const toHow = ease(y, place.how.top - vh * 0.9, place.how.top);
   const side = toWhat * (1 - toHow);
-  const howP = clamp((y - top(sections.how)) / (sections.how.offsetHeight - vh));
-  const whatP = clamp((y - top(sections.what)) / (sections.what.offsetHeight - vh));
+  const howP = clamp((y - place.how.top) / (place.how.height - vh));
+  const whatP = clamp((y - place.what.top) / (place.what.height - vh));
   w = mix(w, small ? vw * 0.6 : Math.min(vh * 0.52, vw * 0.36), side);
   let x = mix(vw / 2, small ? vw / 2 : Math.min(vw * 0.72, vw / 2 + 300), side);
   let cy = mix(vh / 2, small ? vh * 0.33 : vh * 0.46, side);
@@ -203,7 +265,6 @@ function frame() {
   const pop = ease(howP, guest.up, guest.up + 0.09) * (1 - ease(howP, guest.down, guest.down + 0.07));
   const lift = small ? 0.16 : 0.24;
   cy += pop * lift * w * (small ? 0.8 : 0.4);
-  cy -= Math.max(0, y - (top(sections.why) - vh)); // scroll away with "how"
 
   // Gentle, chicken-like head movements.
   const loose = ease(hp, 0.6, 0.8);
@@ -213,7 +274,7 @@ function frame() {
   const tilt = bob * (0.1 * Math.sin(hp * 22) * (1 - toWhat) - 0.07 * peck * side);
 
   ctx.clearRect(0, 0, vw, vh);
-  if (head.complete && head.naturalWidth && cy > -vh) {
+  if (head.naturalWidth && y < place.live.top) {
     drawHead(x, cy, w, ax, ay, turn, tilt, gap, pop, lift, guest);
     // The photo's pupil is only a few pixels wide, so paint a clean one over
     // it while we are close.
@@ -245,7 +306,6 @@ function frame() {
   // Rest on each feature for a moment instead of gliding past it.
   const raw = clamp((whatP - 0.06) / 0.88) * (items.length - 1);
   const pos = Math.floor(raw) + ease(raw % 1, 0.25, 0.75);
-  const row = items[0].offsetHeight;
   wheel.style.transform = `translateY(${-pos * row}px)`;
   items.forEach((li, i) => {
     const d = Math.abs(i - pos);
@@ -274,6 +334,16 @@ function request() {
 
 initBench($("bench"));
 
+const live = initLive($<HTMLFormElement>("live-window"), { interval: () => 1000, duration: 60_000 });
+$("live-try").addEventListener("click", (event) => {
+  const url = (event.target as HTMLElement).dataset.url;
+  if (url) void live.start(url);
+});
+// Never keeps running, and using up the visitor's time, out of sight.
+new IntersectionObserver(([entry]) => {
+  if (!entry.isIntersecting) live.stop();
+}).observe($("live-window"));
+
 // Star count for the GitHub button; the button works without it.
 fetch("https://api.github.com/repos/ikwerre-dev/headless-chicken")
   .then((r) => (r.ok ? r.json() : null))
@@ -288,7 +358,11 @@ fetch("https://api.github.com/repos/ikwerre-dev/headless-chicken")
 initSound($<HTMLButtonElement>("sound"));
 addEventListener("scroll", request, { passive: true });
 addEventListener("resize", resize);
-head.addEventListener("load", request);
+new ResizeObserver(resize).observe(document.body);
+head.addEventListener("load", () => {
+  shrinkHead();
+  request();
+});
 head.src = "/chicken-head.webp";
 for (const { img, src } of guests) {
   img.addEventListener("load", request);
