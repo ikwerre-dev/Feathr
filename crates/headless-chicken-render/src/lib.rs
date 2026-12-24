@@ -17,9 +17,10 @@
 mod clips;
 mod colors;
 mod fonts;
+mod limits;
 
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyrender::ImageRenderer;
 use anyrender_vello_cpu::VelloCpuImageRenderer;
@@ -31,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 /// Fetches page subresources (stylesheets, fonts, images) in batches.
-pub trait ResourceFetcher {
+pub trait ResourceFetcher: Sync {
     /// Fetches every URL; results are returned in the same order.
     fn fetch(&self, urls: &[Url]) -> Vec<Result<Vec<u8>, String>>;
 }
@@ -164,6 +165,12 @@ pub enum RenderError {
     /// PNG encoding failed.
     #[error("encoding PNG failed: {0}")]
     Encode(String),
+    /// The page took longer than [`PAINT_BUDGET`] to draw, or would.
+    #[error("the page is too expensive to draw")]
+    TooSlow,
+    /// The renderer failed on this page.
+    #[error("the renderer failed on this page")]
+    Crashed,
 }
 
 /// A rendered screenshot.
@@ -219,8 +226,36 @@ const MAX_RESOURCE_ROUNDS: usize = 6;
 /// well under the budget even for very wide pages.
 const STRIP_HEIGHT_DEVICE: u32 = 512;
 
-/// Renders `html` to a PNG.
+/// Longest time spent painting. Checked between strips, so a picture can take
+/// a little longer.
+pub const PAINT_BUDGET: Duration = Duration::from_secs(20);
+
+/// Stack of the thread a page is drawn on. Style, layout, paint and SVG
+/// parsing recurse once or more per nested element; only the part a page
+/// uses takes up memory.
+const STACK_BYTES: usize = 64 * 1024 * 1024;
+
+/// Renders `html` to a PNG, on a thread of its own.
+///
+/// Callers limit how deep and how long `html` is.
 pub fn screenshot(
+    html: &str,
+    base_url: Option<&Url>,
+    fetcher: &dyn ResourceFetcher,
+    options: &RenderOptions,
+) -> Result<Screenshot, RenderError> {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("render".to_owned())
+            .stack_size(STACK_BYTES)
+            .spawn_scoped(scope, || draw(html, base_url, fetcher, options))
+            .map_err(|_| RenderError::Crashed)?
+            .join()
+            .unwrap_or(Err(RenderError::Crashed))
+    })
+}
+
+fn draw(
     html: &str,
     base_url: Option<&Url>,
     fetcher: &dyn ResourceFetcher,
@@ -256,6 +291,7 @@ pub fn screenshot(
     // and fonts, so keep going until nothing new is requested.
     let resources_started = Instant::now();
     let (mut loaded, mut failed) = (0usize, 0usize);
+    let mut pixels = limits::MAX_IMAGE_PIXELS;
     for _ in 0..MAX_RESOURCE_ROUNDS {
         doc.handle_messages();
         let batch = provider.take();
@@ -275,6 +311,10 @@ pub fn screenshot(
         let results = fetcher.fetch(&urls);
         for ((_, (request, handler)), result) in wanted.into_iter().zip(results) {
             match result {
+                Ok(body) if !limits::admit(&body, &mut pixels) => {
+                    failed += 1;
+                    handler.error(request.url.to_string(), "too large to decode".into());
+                }
                 Ok(body) => {
                     loaded += 1;
                     let body = match std::str::from_utf8(&body).map(colors::plain_colors) {
@@ -302,6 +342,7 @@ pub fn screenshot(
     let layout_started = Instant::now();
     doc.resolve_at_time_origin();
     clips::contain_escapes(&mut doc);
+    limits::simplify(&mut doc)?;
     let (width, height) = if options.full_page {
         let root = doc.root_element();
         let css_height = root
@@ -381,6 +422,9 @@ fn paint_and_encode_strips(
         let mut rgba: Vec<u8> = Vec::with_capacity(width as usize * first_strip_h as usize * 4);
         let mut y: u32 = 0;
         while y < height {
+            if paint_total > PAINT_BUDGET {
+                return Err(RenderError::TooSlow);
+            }
             let strip_h = STRIP_HEIGHT_DEVICE.min(height - y);
 
             let paint_start = Instant::now();

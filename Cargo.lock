@@ -1119,6 +1119,7 @@ dependencies = [
  "blitz-paint",
  "blitz-traits",
  "bytes",
+ "image",
  "parley",
  "png",
  "serde",
@@ -1126,6 +1127,7 @@ dependencies = [
  "stylo",
  "thiserror",
  "url",
+ "usvg",
 ]
 
 [[package]]

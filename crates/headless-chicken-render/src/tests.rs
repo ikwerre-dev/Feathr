@@ -254,3 +254,73 @@ fn mobile_changes_only_the_sizes_left_out() {
     let odd = read(r#"{"zoom": 0}"#);
     assert_eq!(odd.layout_size(), (5120, 3200));
 }
+
+#[test]
+fn hostile_pages_are_drawn_without_using_up_the_machine() {
+    let options = RenderOptions {
+        width: 300,
+        height: 200,
+        ..Default::default()
+    };
+    let deep = format!("{}deep", "<span>".repeat(512));
+    let svg = format!("<svg>{}</svg>", "<g>".repeat(400));
+    for body in [
+        "<div style='width:1e7px;height:1e7px;border:1px dashed red'>x</div>",
+        "<div style='width:1e7px;height:1e7px;outline:1px dotted red'>x</div>",
+        "<p style='letter-spacing:1e8px;text-decoration:underline dotted'>abc</p>",
+        "<svg><path d='M0 0H1e7' stroke=red stroke-dasharray=.001 /></svg>",
+        &deep,
+        &svg,
+    ] {
+        let shot = screenshot(body, None, &Offline, &options);
+        assert!(shot.is_ok(), "{body:.80}: {shot:?}");
+    }
+    // Overriding the simplification only gets the page refused.
+    let insists = "<p style='letter-spacing:1e8px;text-decoration:underline dotted !important'>ab";
+    let refused = screenshot(insists, None, &Offline, &options);
+    assert!(matches!(refused, Err(RenderError::TooSlow)));
+}
+
+#[test]
+fn ordinary_dashes_are_drawn() {
+    let options = RenderOptions {
+        width: 100,
+        height: 20,
+        ..Default::default()
+    };
+    let page = "<body style='margin:0'><div style='border-top:10px dashed #f00'></div>";
+    let shot = screenshot(page, None, &Offline, &options).unwrap();
+    let (w, _, rgb) = decode(&shot.png);
+    let row: Vec<_> = (0..w).map(|x| pixel(&rgb, w, x, 5)).collect();
+    assert!(row.contains(&[255, 0, 0]) && row.contains(&[255, 255, 255]));
+}
+
+#[test]
+fn files_that_unpack_to_too_much_are_refused() {
+    let image = |side: u32| {
+        let mut file = Vec::new();
+        let encoder = png::Encoder::new(&mut file, side, side);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_chunk(png::chunk::IDAT, b"...").unwrap();
+        drop(writer);
+        file
+    };
+    let mut left = limits::MAX_IMAGE_PIXELS;
+    assert!(!limits::admit(&image(40_000), &mut left));
+
+    let small = image(100);
+    assert!(limits::admit(&small, &mut left));
+    assert_eq!(left, limits::MAX_IMAGE_PIXELS - 10_000);
+    left = 9_999;
+    assert!(!limits::admit(&small, &mut left), "the budget is shared");
+
+    let mut font = vec![0u8; 64];
+    font[..4].copy_from_slice(b"wOFF");
+    font[13] = 1;
+    font[56..60].copy_from_slice(&900_000_000u32.to_be_bytes());
+    assert!(!limits::admit(&font, &mut left));
+    font[56..60].copy_from_slice(&9_000u32.to_be_bytes());
+    assert!(limits::admit(&font, &mut left));
+    assert!(!limits::admit(b"\x1f\x8b...", &mut left), "compressed SVG");
+    assert!(limits::admit(b"body{color:red}", &mut left));
+}

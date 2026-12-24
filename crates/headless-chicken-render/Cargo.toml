@@ -17,11 +17,13 @@ blitz-paint = { version = "0.3.0-beta.7", default-features = false, features = [
 blitz-traits = "0.3.0-beta.7"
 bytes.workspace = true
 parley = { version = "0.14.0", default-features = false, features = ["std"] }
+image = { version = "0.25.9", default-features = false }
 png = "0.18"
 serde.workspace = true
 stylo = "0.25.0"
 thiserror.workspace = true
 url.workspace = true
+usvg = { version = "0.51.0", default-features = false }
 
 [dev-dependencies]
 serde_json.workspace = true
