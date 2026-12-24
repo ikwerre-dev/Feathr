@@ -72,6 +72,10 @@ All notable changes to this project are documented here. The format follows
   `matchMedia` answers width, height, orientation, pointer and hover queries.
 
 ### Changed
+- Requests to an HTTP/2 host share one connection from the start. Before, each
+  file a page loaded at once from a new host opened a connection of its own.
+- HTTP/2 connections that stop answering are noticed within seconds and their
+  requests repeated once on a new one, instead of waiting for the timeout.
 - Secure connections use `aws-lc-rs` instead of `ring`, which adds
   post-quantum key exchange where the site supports it.
 - Scripts, stylesheets, fonts, images and page requests download in

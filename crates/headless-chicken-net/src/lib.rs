@@ -12,6 +12,7 @@
 
 mod cache;
 mod cookies;
+mod gate;
 mod guard;
 
 pub use cookies::{CookieJar, MAX_COOKIE_BYTES, MAX_COOKIES};
@@ -25,13 +26,14 @@ use http::header::{
     ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, COOKIE,
     IF_MODIFIED_SINCE, IF_NONE_MATCH, LOCATION, ORIGIN, REFERER, SET_COOKIE, USER_AGENT,
 };
-use http::{HeaderValue, Request, StatusCode};
+use http::{HeaderValue, Request, StatusCode, Version};
 use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::connect::dns::GaiResolver;
-use hyper_util::rt::TokioExecutor;
+use hyper_util::client::legacy::connect::{HttpConnector, capture_connection};
+use hyper_util::rt::{TokioExecutor, TokioTimer};
 use url::Url;
 
 /// Default `User-Agent` header.
@@ -177,6 +179,7 @@ pub struct Fetcher {
     user_agent: HeaderValue,
     config: Arc<FetchConfig>,
     cache: Option<Arc<cache::HttpCache>>,
+    gate: Arc<gate::Gate>,
     mobile: bool,
 }
 
@@ -199,9 +202,30 @@ fn tls_config() -> Result<rustls::ClientConfig, FetchError> {
         .with_no_client_auth())
 }
 
+/// How often HTTP/2 connections in use are checked, and how long the answer
+/// may take. A connection can die without a word, for example when a network
+/// drops it; requests would then wait for their whole timeout.
+const PING: Duration = Duration::from_secs(3);
+
+/// Whether an error means that the connection stopped answering.
+fn went_silent(err: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(err), |e| e.source()).any(|e| {
+        e.downcast_ref::<hyper::Error>()
+            .is_some_and(hyper::Error::is_timeout)
+    })
+}
+
 impl Fetcher {
     /// Builds a fetcher with the given limits.
     pub fn new(config: &FetchConfig) -> Result<Self, FetchError> {
+        Self::with_tls(config, tls_config()?, PING)
+    }
+
+    fn with_tls(
+        config: &FetchConfig,
+        tls: rustls::ClientConfig,
+        ping: Duration,
+    ) -> Result<Self, FetchError> {
         let mut http = HttpConnector::new_with_resolver(guard::Resolver {
             system: GaiResolver::new(),
             block_private: config.block_private,
@@ -210,13 +234,16 @@ impl Fetcher {
         http.set_nodelay(true);
         http.set_connect_timeout(Some(config.connect_timeout));
         let https = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_tls_config(tls_config()?)
+            .with_tls_config(tls)
             .https_or_http()
             .enable_http1()
             .enable_http2()
             .wrap_connector(http);
         let client = Client::builder(TokioExecutor::new())
             .pool_idle_timeout(Duration::from_secs(30))
+            .timer(TokioTimer::new())
+            .http2_keep_alive_interval(ping)
+            .http2_keep_alive_timeout(ping)
             .build(https);
         let user_agent = HeaderValue::from_str(&config.user_agent)
             .map_err(|_| FetchError::Http("user agent contains invalid characters".into()))?;
@@ -226,6 +253,7 @@ impl Fetcher {
             config: Arc::new(config.clone()),
             cache: (config.cache_bytes > 0)
                 .then(|| Arc::new(cache::HttpCache::new(config.cache_bytes))),
+            gate: Arc::default(),
             mobile: false,
         })
     }
@@ -390,6 +418,44 @@ impl Fetcher {
         }
     }
 
+    /// Sends a request; those to one HTTP/2 host share a connection.
+    async fn send(
+        &self,
+        mut request: Request<Full<Bytes>>,
+    ) -> Result<hyper::Response<Incoming>, hyper_util::client::legacy::Error> {
+        let Some(turn) = self.gate.turn(request.uri()).await else {
+            let uri = request.uri().clone();
+            let response = self.client.request(request).await?;
+            if response.version() == Version::HTTP_2 {
+                self.gate.shared(&uri);
+            }
+            return Ok(response);
+        };
+        let mut connection = capture_connection(&mut request);
+        let response = self.client.request(request);
+        tokio::pin!(response);
+        let early = tokio::select! {
+            biased;
+            shared = async {
+                let info = connection.wait_for_connection_metadata().await;
+                info.as_ref().is_some_and(|c| c.is_negotiated_h2())
+            } => {
+                turn.connected(shared);
+                None
+            }
+            // Before a connection was reported: usually an error. Others
+            // should not queue up to find out the same.
+            result = &mut response => {
+                turn.connected(false);
+                Some(result)
+            }
+        };
+        match early {
+            Some(result) => result,
+            None => response.await,
+        }
+    }
+
     async fn fetch_inner(
         &self,
         url: &Url,
@@ -400,10 +466,12 @@ impl Fetcher {
         let limit = self.config.max_body_bytes;
         let mut current = url.clone();
         let mut redirects = 0usize;
+        // One more try on a new connection, for requests safe to repeat.
+        let mut retry = navigation.form.is_none();
         let mut form = navigation
             .form
             .map(|f| Bytes::copy_from_slice(f.as_bytes()));
-        loop {
+        'request: loop {
             if !matches!(current.scheme(), "http" | "https") {
                 return Err(FetchError::UnsupportedScheme(current.scheme().to_owned()));
             }
@@ -459,13 +527,15 @@ impl Fetcher {
                 .header(ACCEPT_ENCODING, "gzip, deflate, br")
                 .body(Full::new(form.clone().unwrap_or_default()))
                 .map_err(|e| FetchError::Http(e.to_string()))?;
-            let response = self.client.request(request).await.map_err(|e| {
-                if guard::was_blocked(&e) {
-                    FetchError::PrivateAddress
-                } else {
-                    FetchError::Http(error_chain(&e))
+            let response = match self.send(request).await {
+                Ok(response) => response,
+                Err(e) if retry && went_silent(&e) => {
+                    retry = false;
+                    continue;
                 }
-            })?;
+                Err(e) if guard::was_blocked(&e) => return Err(FetchError::PrivateAddress),
+                Err(e) => return Err(FetchError::Http(error_chain(&e))),
+            };
             let status = response.status();
             if let Some(jar) = navigation.jar {
                 for value in response.headers().get_all(SET_COOKIE) {
@@ -530,7 +600,14 @@ impl Fetcher {
             let mut raw = Vec::with_capacity(declared.unwrap_or(64 * 1024).min(limit));
             let mut body = response.into_body();
             while let Some(frame) = body.frame().await {
-                let frame = frame.map_err(|e| FetchError::Http(error_chain(&e)))?;
+                let frame = match frame {
+                    Ok(frame) => frame,
+                    Err(e) if retry && went_silent(&e) => {
+                        retry = false;
+                        continue 'request;
+                    }
+                    Err(e) => return Err(FetchError::Http(error_chain(&e))),
+                };
                 if let Ok(data) = frame.into_data() {
                     if raw.len() + data.len() > limit {
                         return Err(FetchError::TooLarge { limit });
@@ -653,6 +730,8 @@ fn error_chain(err: &dyn std::error::Error) -> String {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
     use headless_chicken_testkit::FixtureServer;
@@ -899,5 +978,121 @@ mod tests {
         .unwrap();
         let err = quick.get(&server.url("/slow")).await.unwrap_err();
         assert!(matches!(err, FetchError::Timeout), "got {err:?}");
+    }
+
+    /// An HTTPS server that speaks `protocol`, and a fetcher that trusts it.
+    /// Returns its port and how many connections it has accepted.
+    /// The first `silent` connections never answer anything.
+    async fn https_server(protocol: &str, silent: usize) -> (Fetcher, u16, Arc<AtomicUsize>) {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let der = cert.cert.der().clone();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut server = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![der.clone()], key.into())
+            .unwrap();
+        server.alpn_protocols = vec![protocol.as_bytes().to_vec()];
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(der).unwrap();
+        let client = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let connections = Arc::new(AtomicUsize::new(0));
+        let accepted = Arc::clone(&connections);
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let silent = accepted.fetch_add(1, Ordering::Relaxed) < silent;
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let tls = acceptor.accept(tcp).await.unwrap();
+                    if silent {
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                    }
+                    let service = hyper::service::service_fn(|_| async {
+                        // Long enough for all requests to be under way.
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        Ok::<_, std::convert::Infallible>(hyper::Response::new(Full::new(
+                            Bytes::from_static(b"ok"),
+                        )))
+                    });
+                    hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                        .serve_connection(hyper_util::rt::TokioIo::new(tls), service)
+                        .await
+                        .ok();
+                });
+            }
+        });
+        let ping = Duration::from_millis(300);
+        let fetcher = Fetcher::with_tls(&FetchConfig::default(), client, ping).unwrap();
+        (fetcher, port, connections)
+    }
+
+    /// Fetches 20 files at once; returns how long that took.
+    async fn fetch_twenty(fetcher: &Fetcher, port: u16) -> Duration {
+        let started = Instant::now();
+        let mut tasks = tokio::task::JoinSet::new();
+        for i in 0..20 {
+            let fetcher = fetcher.clone();
+            let url = Url::parse(&format!("https://localhost:{port}/{i}")).unwrap();
+            tasks.spawn(async move { fetcher.get_bytes(&url).await });
+        }
+        while let Some(result) = tasks.join_next().await {
+            assert_eq!(result.unwrap().unwrap().body, b"ok");
+        }
+        started.elapsed()
+    }
+
+    #[tokio::test]
+    async fn requests_to_an_http2_host_share_one_connection() {
+        let (fetcher, port, connections) = https_server("h2", 0).await;
+        let took = fetch_twenty(&fetcher, port).await;
+        assert_eq!(connections.load(Ordering::Relaxed), 1);
+        assert!(took < Duration::from_secs(1), "one after another: {took:?}");
+    }
+
+    #[tokio::test]
+    async fn requests_to_an_http1_host_still_run_at_once() {
+        let (fetcher, port, connections) = https_server("http/1.1", 0).await;
+        let took = fetch_twenty(&fetcher, port).await;
+        assert!(connections.load(Ordering::Relaxed) > 1);
+        assert!(took < Duration::from_secs(1), "one after another: {took:?}");
+    }
+
+    #[tokio::test]
+    async fn a_host_that_was_unreachable_is_shared_once_it_answers() {
+        let (fetcher, port, connections) = https_server("h2", 0).await;
+        let uri = format!("https://localhost:{port}/").parse().unwrap();
+        fetcher.gate.turn(&uri).await.unwrap().connected(false);
+        assert!(fetcher.gate.turn(&uri).await.is_none());
+        let url = Url::parse(&uri.to_string()).unwrap();
+        fetcher.get_bytes(&url).await.unwrap();
+        fetch_twenty(&fetcher, port).await;
+        assert_eq!(connections.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn a_stalled_connection_does_not_hold_up_the_others() {
+        let (fetcher, port, _) = https_server("h2", 0).await;
+        let uri = format!("https://localhost:{port}/").parse().unwrap();
+        let _stalled = fetcher.gate.turn(&uri).await.unwrap();
+        let took = fetch_twenty(&fetcher, port).await;
+        assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+
+    #[tokio::test]
+    async fn requests_on_a_dead_connection_move_to_a_new_one() {
+        let (fetcher, port, connections) = https_server("h2", 1).await;
+        let took = fetch_twenty(&fetcher, port).await;
+        assert!(connections.load(Ordering::Relaxed) > 1);
+        assert!(took < Duration::from_secs(3), "{took:?}");
     }
 }
