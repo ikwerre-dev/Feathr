@@ -806,3 +806,97 @@ fn requests_overlap_and_network_waits_are_not_script_time() {
     assert!(!report.timed_out);
     assert_eq!(report.network_loads, 4);
 }
+
+fn logged(script: &str) -> Vec<String> {
+    let (_, report) = run(&format!("<body><script>{script}</script></body>"));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    report.console.into_iter().map(|l| l.text).collect()
+}
+
+#[test]
+fn intl_formats_dates_in_time_zones() {
+    let lines = logged(
+        r#"
+        const d = new Date(Date.UTC(2026, 8, 4, 15, 5, 9));
+        const show = (l, o) => console.log(new Intl.DateTimeFormat(l, { timeZone: "UTC", ...o }).format(d));
+        show("en-US", {});
+        show("en-GB", {});
+        show("en-US", { dateStyle: "full" });
+        show("en-GB", { dateStyle: "full" });
+        show("en-GB", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+        show("en-US", { month: "short", day: "numeric", timeZone: "America/New_York", hour: "numeric", timeZoneName: "short" });
+        console.log(d.toLocaleString("en-US", { timeZone: "Africa/Lagos" }));
+        console.log(d.toLocaleDateString("en-US", { timeZone: "Asia/Tokyo" }));
+        console.log(new Date(NaN).toLocaleString());
+        try { new Intl.DateTimeFormat("en", { timeZone: "../etc/passwd" }); } catch (e) { console.log(e.name); }
+        "#,
+    );
+    assert_eq!(
+        lines,
+        [
+            "9/4/2026",
+            "04/09/2026",
+            "Friday, September 4, 2026",
+            "Friday, 4 September 2026",
+            "15:05:09",
+            "Sep 4, 11 AM EDT",
+            "9/4/2026, 4:05:09 PM",
+            "9/5/2026",
+            "Invalid Date",
+            "RangeError",
+        ]
+    );
+}
+
+#[test]
+fn intl_formats_numbers_and_words() {
+    let lines = logged(
+        r#"
+        const show = (n, o) => console.log(new Intl.NumberFormat("en-US", o).format(n));
+        show(1234567.891);
+        show(1.005, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        show(-1234.5, { style: "currency", currency: "USD" });
+        show(0.07, { style: "percent" });
+        show(999999, { notation: "compact" });
+        console.log((1234.5).toLocaleString(), 12345678901234567890n.toLocaleString());
+        console.log([1, 2, 3, 11, 22].map((n) => new Intl.PluralRules("en", { type: "ordinal" }).select(n)).join());
+        const ago = new Intl.RelativeTimeFormat("en", { numeric: "auto" });
+        console.log(ago.format(-1, "day"), "|", ago.format(3, "hours"));
+        console.log(new Intl.ListFormat("en").format(["a", "b", "c"]));
+        console.log(["z10", "b", "z2", "B", "a"].sort(new Intl.Collator("en", { numeric: true }).compare).join());
+        "#,
+    );
+    assert_eq!(
+        lines,
+        [
+            "1,234,567.891",
+            "1.01",
+            "-$1,234.50",
+            "7%",
+            "1M",
+            "1,234.5 12,345,678,901,234,567,890",
+            "one,two,few,other,two",
+            "yesterday | in 3 hours",
+            "a, b, and c",
+            "a,b,B,z2,z10",
+        ]
+    );
+}
+
+#[test]
+fn window_and_dom_rect_are_classes() {
+    let lines = logged(
+        r#"
+        console.log(window instanceof Window, document.body instanceof Window);
+        const r = new DOMRect(10, 20, 30, 40);
+        console.log(r.right, r.bottom, JSON.stringify(DOMRect.fromRect({ width: 5 })));
+        "#,
+    );
+    assert_eq!(
+        lines,
+        [
+            "true false",
+            r#"40 60 {"x":0,"y":0,"width":5,"height":0,"top":0,"right":5,"bottom":0,"left":0}"#,
+        ]
+    );
+}

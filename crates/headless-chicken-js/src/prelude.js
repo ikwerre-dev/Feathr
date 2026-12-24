@@ -1822,7 +1822,51 @@
     return stub;
   }
 
+  // Loaded on first use. Its `toLocale…` methods replace QuickJS's, which
+  // ignore the locale and options.
+  Object.defineProperty(globalThis, "Intl", {
+    get: () => chunk("intl").Intl,
+    set: (value) => Object.defineProperty(globalThis, "Intl", { value, writable: true, configurable: true }),
+    configurable: true,
+  });
+  const localized = (C, name, format) =>
+    Object.defineProperty(C.prototype, name, { value: format, writable: true, configurable: true, enumerable: false });
+  localized(Date, "toLocaleString", function (l, o) { return chunk("intl").dateTime(this, l, o); });
+  localized(Date, "toLocaleDateString", function (l, o) { return chunk("intl").date(this, l, o); });
+  localized(Date, "toLocaleTimeString", function (l, o) { return chunk("intl").time(this, l, o); });
+  localized(Number, "toLocaleString", function (l, o) { return chunk("intl").number(Number(this), l, o); });
+  localized(BigInt, "toLocaleString", function (l, o) { return chunk("intl").number(BigInt(this), l, o); });
+  localized(String, "localeCompare", function (that, l, o) { return chunk("intl").compare(this, that, l, o); });
+
+  class Window {
+    constructor() {
+      throw new TypeError("Illegal constructor");
+    }
+    static [Symbol.hasInstance](value) {
+      return value === window;
+    }
+  }
+  class DOMRect {
+    constructor(x = 0, y = 0, width = 0, height = 0) {
+      Object.assign(this, { x, y, width, height });
+    }
+    static fromRect({ x, y, width, height } = {}) {
+      return new this(x, y, width, height);
+    }
+    get left() { return Math.min(this.x, this.x + this.width); }
+    get right() { return Math.max(this.x, this.x + this.width); }
+    get top() { return Math.min(this.y, this.y + this.height); }
+    get bottom() { return Math.max(this.y, this.y + this.height); }
+    toJSON() {
+      const { x, y, width, height, top, right, bottom, left } = this;
+      return { x, y, width, height, top, right, bottom, left };
+    }
+  }
+
   const globals = {
+    Window,
+    DOMRect,
+    DOMRectReadOnly: DOMRect,
     AbortController: lazyClass("AbortController"),
     AbortSignal: lazyClass("AbortSignal", ["abort", "timeout", "any"]),
     DOMException: lazyClass("DOMException"),

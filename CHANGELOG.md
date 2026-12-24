@@ -7,6 +7,10 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- `Intl` and the `toLocale…` methods, in English: dates with time zones,
+  numbers, currencies, plurals, lists, relative times, sorting and text
+  segments. Other languages are accepted and written in English. Pages that
+  used `Intl` crashed before. Also `Window` and `DOMRect`.
 - Live view: `Browser::stream`, `headless-chicken stream` and
   `POST /v1/stream` keep a page running in real time and send a PNG every
   tick (`multipart/x-mixed-replace` over HTTP). The demo has a Live tab.

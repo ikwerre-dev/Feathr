@@ -6,6 +6,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use jiff::{Timestamp, tz::TimeZone};
 use rquickjs::{Ctx, Exception, Function, Object, Result, TypedArray};
 use url::Url;
 
@@ -207,6 +208,24 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, state: Shared) -> Result<()> {
     });
     native!("userAgent", s, move || -> String {
         s.borrow().user_agent.clone()
+    });
+    // [name, seconds east of UTC, abbreviation] of a time zone at a moment;
+    // no name means the zone of this machine.
+    native!("zone", _s, move |name: Option<String>,
+                              ms: f64|
+          -> Option<Vec<String>> {
+        let zone = match name.as_deref() {
+            Some(name) if name.eq_ignore_ascii_case("utc") => TimeZone::UTC,
+            Some(name) => TimeZone::get(name).ok()?,
+            None => TimeZone::system(),
+        };
+        let at = Timestamp::from_millisecond(ms as i64).unwrap_or_default();
+        let info = zone.to_offset_info(at);
+        Some(vec![
+            zone.iana_name().unwrap_or("UTC").to_owned(),
+            info.offset().seconds().to_string(),
+            info.abbreviation().to_owned(),
+        ])
     });
     native!("elapsed", s, move || -> f64 {
         s.borrow().started.elapsed().as_secs_f64() * 1000.0
