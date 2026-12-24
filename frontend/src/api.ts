@@ -1,4 +1,4 @@
-// Typed client for the Feathr HTTP API.
+// Typed client for the Headless Chicken HTTP API.
 
 export interface ElementData {
   tag: string;
@@ -58,12 +58,61 @@ export interface ScreenshotMeta {
   timings: Record<string, number>;
 }
 
-export interface ScreenshotRequest {
+export interface ScreenshotRequest extends WaitOptions {
   width: number;
   height: number;
   scale: number;
+  zoom: number;
+  mobile: boolean;
   full_page: boolean;
   js: boolean;
+}
+
+/** How long a page runs before Headless Chicken reads it. */
+export interface WaitOptions {
+  wait_for?: string;
+  wait_until?: "load" | "idle";
+  wait_ms?: number;
+}
+
+/** One automation step, tagged by `action` (see the README's table). */
+export type Step = { action: string } & Record<string, unknown>;
+
+export interface SnapshotElement {
+  selector: string;
+  tag: string;
+  role: string;
+  text: string;
+  href?: string;
+  name?: string;
+}
+
+export interface StepResult {
+  action: string;
+  ok: boolean;
+  error?: ApiErrorBody;
+  url: string;
+  title?: string;
+  navigated?: boolean;
+  status?: number;
+  found?: boolean;
+  value?: unknown;
+  matches?: Record<string, ElementData[]>;
+  links?: { text: string; href: string }[];
+  text?: string;
+  elements?: SnapshotElement[];
+  screenshot?: { width: number; height: number; bytes: number };
+  png_base64?: string;
+  js_errors?: string[];
+  elapsed_ms: number;
+}
+
+export interface RunResponse {
+  ok: boolean;
+  url: string;
+  title?: string;
+  steps: StepResult[];
+  total_ms: number;
 }
 
 export interface ApiErrorBody {
@@ -78,7 +127,7 @@ export interface BatchResponse {
   total_ms: number;
 }
 
-export interface Extract {
+export interface Extract extends WaitOptions {
   selectors: string[];
   links?: boolean;
   text?: boolean;
@@ -86,56 +135,120 @@ export interface Extract {
 }
 
 export class ApiError extends Error {
-  constructor(public readonly code: string, message: string) {
+  /** `retryAfter`: seconds until the server takes requests again. */
+  constructor(public readonly code: string, message: string, public readonly retryAfter = 0) {
     super(message);
   }
 }
 
-async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
+/** What is left of this visitor's request budget. */
+export interface Budget {
+  left: number;
+  limit: number;
+}
+let onBudget: (budget: Budget) => void = () => {};
+export function watchBudget(listener: (budget: Budget) => void) {
+  onBudget = listener;
+}
+
+/** Sends a request; anything but success becomes an `ApiError`. */
+async function send(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<Response> {
   let res: Response;
   try {
     res = await fetch(`/api${path}`, {
       method,
       headers: body ? { "content-type": "application/json" } : undefined,
       body: body ? JSON.stringify(body) : undefined,
+      signal,
     });
   } catch {
-    throw new ApiError("unreachable", "Cannot reach the Feathr API. Is `feathr serve` running?");
+    if (signal?.aborted) throw signal.reason;
+    throw new ApiError("unreachable", OFFLINE);
   }
-  if (res.status === 204) return undefined as T;
-  const data = await res.json().catch(() => null);
-  if (!res.ok) {
-    const err = data?.error as ApiErrorBody | undefined;
-    throw new ApiError(err?.code ?? `http_${res.status}`, err?.message ?? res.statusText);
-  }
-  return data as T;
+  const limit = Number(res.headers.get("x-ratelimit-limit"));
+  if (limit) onBudget({ limit, left: Number(res.headers.get("x-ratelimit-remaining")) });
+  if (res.ok) return res;
+  const err = (await res.json().catch(() => null))?.error as ApiErrorBody | undefined;
+  // The proxy in front answers 502 or 504 itself when the API is down.
+  if (!err && res.status >= 502) throw new ApiError("unreachable", OFFLINE);
+  throw new ApiError(err?.code ?? `http_${res.status}`, err?.message ?? res.statusText, Number(res.headers.get("retry-after")));
+}
+const OFFLINE = "The chicken is asleep: the API is not running.";
+
+async function call<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  const res = await send(method, path, body, signal);
+  return (res.status === 204 ? undefined : await res.json()) as T;
 }
 
-async function screenshot(url: string, options: ScreenshotRequest): Promise<{ image: Blob; meta: ScreenshotMeta }> {
-  let res: Response;
-  try {
-    res = await fetch("/api/v1/screenshot", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ url, ...options }),
-    });
-  } catch {
-    throw new ApiError("unreachable", "Cannot reach the Feathr API. Is `feathr serve` running?");
-  }
-  if (!res.ok) {
-    const data = await res.json().catch(() => null);
-    throw new ApiError(data?.error?.code ?? `http_${res.status}`, data?.error?.message ?? res.statusText);
-  }
-  const meta = JSON.parse(res.headers.get("x-feathr-screenshot") ?? "{}") as ScreenshotMeta;
+async function screenshot(url: string, options: ScreenshotRequest, signal: AbortSignal): Promise<{ image: Blob; meta: ScreenshotMeta }> {
+  const res = await send("POST", "/v1/screenshot", { url, ...options }, signal);
+  const meta = JSON.parse(res.headers.get("x-headless-chicken-screenshot") ?? "{}") as ScreenshotMeta;
   return { image: await res.blob(), meta };
+}
+
+export interface FrameInfo {
+  number: number;
+  changed: boolean;
+  at_ms: number;
+  url: string;
+  title: string | null;
+}
+
+/** Pictures of a live page, from a `multipart/x-mixed-replace` response. */
+async function* stream(
+  url: string,
+  options: { interval_ms: number; duration_ms: number },
+  signal: AbortSignal,
+): AsyncGenerator<{ png: Blob; info: FrameInfo; left?: number }> {
+  const res = await send("POST", "/v1/stream", { url, ...options }, signal);
+  if (!res.body) return;
+  // Seconds of live view this visitor has left today, if the server limits it.
+  const allowance = res.headers.has("x-live-remaining") ? Number(res.headers.get("x-live-remaining")) : undefined;
+  let first: number | undefined;
+  const reader = res.body.getReader();
+  let buffer = new Uint8Array(0);
+  // Reads until `size` bytes are buffered; false at the end of the stream.
+  const fill = async (size: number) => {
+    while (buffer.length < size) {
+      const { value, done } = await reader.read();
+      if (done) return false;
+      const joined = new Uint8Array(buffer.length + value.length);
+      joined.set(buffer);
+      joined.set(value, buffer.length);
+      buffer = joined;
+    }
+    return true;
+  };
+  for (;;) {
+    let head = "";
+    let end = -1;
+    while (end < 0) {
+      if (!(await fill(buffer.length + 1))) return;
+      head = new TextDecoder("latin1").decode(buffer.subarray(0, 8192));
+      end = head.indexOf("\r\n\r\n");
+    }
+    const field = (name: string) => new RegExp(`^${name}: (.*)$`, "m").exec(head.slice(0, end))?.[1].trim() ?? "";
+    const start = end + 4;
+    const size = Number(field("content-length"));
+    if (!(await fill(start + size + 2))) return;
+    const png = new Blob([buffer.slice(start, start + size)], { type: "image/png" });
+    buffer = buffer.slice(start + size + 2);
+    const info = JSON.parse(field("x-headless-chicken-frame")) as FrameInfo;
+    first ??= info.at_ms;
+    const left = allowance === undefined ? undefined : Math.max(0, allowance - (info.at_ms - first) / 1000);
+    yield { png, info, left };
+  }
 }
 
 export const api = {
   screenshot,
+  stream,
   health: () => call<{ status: string; version: string }>("GET", "/health"),
-  open: (url: string, extract: Extract) => call<PageReport>("POST", "/v1/open", { url, ...extract }),
-  batch: (urls: string[], extract: Extract) =>
-    call<BatchResponse>("POST", "/v1/batch", { urls, ...extract }),
+  open: (url: string, extract: Extract, signal: AbortSignal) => call<PageReport>("POST", "/v1/open", { url, ...extract }, signal),
+  batch: (urls: string[], extract: Extract, signal: AbortSignal) =>
+    call<BatchResponse>("POST", "/v1/batch", { urls, ...extract }, signal),
+  run: (url: string, steps: Step[], wait: WaitOptions, signal: AbortSignal) =>
+    call<RunResponse>("POST", "/v1/run", { url, steps, ...wait }, signal),
   storePlan: (signature: Signature, plan: unknown) =>
     call<void>("POST", "/v1/plans", { signature, plan }),
 };

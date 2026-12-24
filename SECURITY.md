@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Feathr is pre-1.0. Security fixes land on `main` and in the latest release.
+Headless Chicken is pre-1.0. Security fixes land on `main` and in the latest release.
 
 ## Reporting a vulnerability
 
@@ -10,7 +10,7 @@ Feathr is pre-1.0. Security fixes land on `main` and in the latest release.
 
 Use GitHub's private reporting:
 **Security → Report a vulnerability** on
-<https://github.com/ikwerre-dev/Feathr/security>.
+<https://github.com/ikwerre-dev/headless-chicken/security>.
 
 Include what you found, how to reproduce it, and the impact you expect. We aim
 to acknowledge reports within 72 hours and to agree on a disclosure timeline
@@ -18,15 +18,24 @@ with you.
 
 ## Deployment guidance
 
-Feathr fetches URLs on behalf of whoever calls it. Treat it like any
+Headless Chicken fetches URLs on behalf of whoever calls it. Treat it like any
 server-side fetcher:
 
-- **Keep `feathr serve` on localhost** (the default, `127.0.0.1:7070`). If you
+- **Keep `headless-chicken serve` on localhost** (the default, `127.0.0.1:7070`). If you
   expose it, put it behind authentication and an egress firewall, otherwise
   anyone who can reach it can make requests from your network (SSRF),
   including to cloud metadata endpoints and internal services.
+- `--rate-limit N` caps requests per client address and minute. Behind a
+  proxy add `--trust-proxy`, or every visitor shares one budget. It limits
+  load only: it does not stop requests to internal addresses.
+- `--client-ip-header NAME` counts visitors by a header your host sets. Name
+  only one that the host always overwrites, or visitors can pick their address.
+- `--block-private` refuses every address outside the public internet, for
+  pages, redirects, page scripts and images alike, at connection time (so DNS
+  rebinding does not get around it). Use it whenever others choose the URLs. It
+  cannot know your own public addresses: services on those stay reachable.
 - The API intentionally sends **no CORS headers**, so web pages you visit
-  cannot drive a local Feathr server from your browser. Do not add a
+  cannot drive a local Headless Chicken server from your browser. Do not add a
   permissive CORS layer.
 - Built-in limits: http/https only, request timeout, redirect limit, 10 MiB
   body cap (enforced after decompression too), 1000 URLs per batch, bounded

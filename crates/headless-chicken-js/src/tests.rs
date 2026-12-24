@@ -1,0 +1,1109 @@
+#![allow(clippy::unwrap_used)]
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use super::*;
+
+fn run(html: &str) -> (Document, JsReport) {
+    run_with(html, Box::new(NoNetwork), &JsConfig::default())
+}
+
+fn run_with(
+    html: &str,
+    loader: Box<dyn ResourceLoader>,
+    config: &JsConfig,
+) -> (Document, JsReport) {
+    let base = Url::parse("https://headless-chicken.test/page").unwrap();
+    run_page(
+        Document::parse(html, Some(&base)),
+        loader,
+        config,
+        &Wait::default(),
+    )
+}
+
+struct MapLoader(HashMap<String, String>);
+
+impl ResourceLoader for MapLoader {
+    fn load(&mut self, url: &Url) -> Result<(u16, String), String> {
+        self.0
+            .get(url.as_str())
+            .map(|b| (200, b.clone()))
+            .ok_or_else(|| "not found".into())
+    }
+}
+
+#[test]
+fn scripts_render_into_the_dom() {
+    let (doc, report) = run(r##"<body><ul id=list></ul><script>
+        const list = document.getElementById("list");
+        for (const name of ["a", "b", "c"]) {
+            const li = document.createElement("li");
+            li.className = "item";
+            li.textContent = name.toUpperCase();
+            list.appendChild(li);
+        }
+        document.title = "Rendered";
+    </script></body>"##);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.scripts_run, 1);
+    let items: Vec<_> = doc
+        .select("li.item")
+        .unwrap()
+        .into_iter()
+        .map(|e| e.text)
+        .collect();
+    assert_eq!(items, ["A", "B", "C"]);
+    assert_eq!(doc.title().as_deref(), Some("Rendered"));
+}
+
+#[test]
+fn inner_html_query_and_attributes() {
+    let (doc, report) = run(r##"<div id=app></div><script>
+        const app = document.querySelector("#app");
+        app.innerHTML = '<p class="x">one</p><p class="x y">two</p>';
+        app.querySelectorAll(".x").forEach((p, i) => p.dataset.index = i);
+        app.lastElementChild.classList.add("z");
+        app.firstElementChild.style.color = "red";
+        console.log(app.children.length, app.lastElementChild.className, app.firstElementChild.getAttribute("style"));
+    </script>"##);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.console[0].text, "2 x y z color: red");
+    assert_eq!(doc.select("p[data-index='1'].z").unwrap().len(), 1);
+}
+
+#[test]
+fn timers_use_virtual_time() {
+    let started = std::time::Instant::now();
+    let (doc, report) = run(r##"<p id=out>waiting</p><script>
+        setTimeout(() => { document.getElementById("out").textContent = "done"; }, 5000);
+        let n = 0; const id = setInterval(() => { if (++n === 3) clearInterval(id); }, 1000);
+    </script>"##);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "virtual clock should not sleep"
+    );
+    assert_eq!(doc.select_first("#out").unwrap().unwrap().text, "done");
+    assert_eq!(report.timers_run, 4);
+}
+
+#[test]
+fn promises_and_lifecycle_events() {
+    let (doc, report) = run(r##"<body><script>
+        const log = [];
+        document.addEventListener("DOMContentLoaded", () => log.push("dcl"));
+        window.addEventListener("load", () => {
+            log.push("load");
+            Promise.resolve().then(() => { log.push("micro"); document.body.dataset.log = log.join(","); });
+        });
+        Promise.resolve().then(() => log.push("script-micro"));
+    </script></body>"##);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(
+        doc.select_first("body").unwrap().unwrap().attrs["data-log"],
+        "script-micro,dcl,load,micro"
+    );
+}
+
+#[test]
+fn event_bubbling_and_click() {
+    let (_, report) = run(r##"<div id=outer><button id=b>Go</button></div><script>
+        document.getElementById("outer").addEventListener("click", (e) => console.log("outer", e.target.id));
+        document.getElementById("b").onclick = () => console.log("button");
+        document.getElementById("b").click();
+    </script>"##);
+    let lines: Vec<_> = report.console.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(lines, ["button", "outer b"]);
+}
+
+#[test]
+fn errors_are_recorded_and_later_scripts_still_run() {
+    let (doc, report) = run(r##"<script>throw new Error("boom")</script>
+        <script>document.body.setAttribute("data-ok", "1")</script>"##);
+    assert_eq!(report.scripts_run, 2);
+    assert!(report.errors[0].contains("boom"), "{:?}", report.errors);
+    assert_eq!(doc.select("body[data-ok]").unwrap().len(), 1);
+}
+
+#[test]
+fn infinite_loops_are_stopped() {
+    let config = JsConfig {
+        time_budget: Duration::from_millis(200),
+        ..Default::default()
+    };
+    let started = std::time::Instant::now();
+    let (_, report) = run_with(
+        "<script>while (true) {}</script>",
+        Box::new(NoNetwork),
+        &config,
+    );
+    assert!(report.timed_out);
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+fn logged(script: &str) -> Vec<String> {
+    let (_, report) = run(&format!("<body><script>{script}</script></body>"));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    report.console.into_iter().map(|l| l.text).collect()
+}
+
+#[test]
+fn intl_formats_dates_in_time_zones() {
+    let lines = logged(
+        r#"
+        const d = new Date(Date.UTC(2026, 8, 4, 15, 5, 9));
+        const show = (l, o) => console.log(new Intl.DateTimeFormat(l, { timeZone: "UTC", ...o }).format(d));
+        show("en-US", {});
+        show("en-GB", {});
+        show("en-US", { dateStyle: "full" });
+        show("en-GB", { dateStyle: "full" });
+        show("en-GB", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+        show("en-US", { month: "short", day: "numeric", timeZone: "America/New_York", hour: "numeric", timeZoneName: "short" });
+        console.log(d.toLocaleString("en-US", { timeZone: "Africa/Lagos" }));
+        console.log(d.toLocaleDateString("en-US", { timeZone: "Asia/Tokyo" }));
+        console.log(new Date(NaN).toLocaleString());
+        try { new Intl.DateTimeFormat("en", { timeZone: "../etc/passwd" }); } catch (e) { console.log(e.name); }
+        "#,
+    );
+    assert_eq!(
+        lines,
+        [
+            "9/4/2026",
+            "04/09/2026",
+            "Friday, September 4, 2026",
+            "Friday, 4 September 2026",
+            "15:05:09",
+            "Sep 4, 11 AM EDT",
+            "9/4/2026, 4:05:09 PM",
+            "9/5/2026",
+            "Invalid Date",
+            "RangeError",
+        ]
+    );
+}
+
+#[test]
+fn intl_formats_numbers_and_words() {
+    let lines = logged(
+        r#"
+        const show = (n, o) => console.log(new Intl.NumberFormat("en-US", o).format(n));
+        show(1234567.891);
+        show(1.005, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        show(-1234.5, { style: "currency", currency: "USD" });
+        show(0.07, { style: "percent" });
+        show(999999, { notation: "compact" });
+        console.log((1234.5).toLocaleString(), 12345678901234567890n.toLocaleString());
+        console.log([1, 2, 3, 11, 22].map((n) => new Intl.PluralRules("en", { type: "ordinal" }).select(n)).join());
+        const ago = new Intl.RelativeTimeFormat("en", { numeric: "auto" });
+        console.log(ago.format(-1, "day"), "|", ago.format(3, "hours"));
+        console.log(new Intl.ListFormat("en").format(["a", "b", "c"]));
+        console.log(["z10", "b", "z2", "B", "a"].sort(new Intl.Collator("en", { numeric: true }).compare).join());
+        "#,
+    );
+    assert_eq!(
+        lines,
+        [
+            "1,234,567.891",
+            "1.01",
+            "-$1,234.50",
+            "7%",
+            "1M",
+            "1,234.5 12,345,678,901,234,567,890",
+            "one,two,few,other,two",
+            "yesterday | in 3 hours",
+            "a, b, and c",
+            "a,b,B,z2,z10",
+        ]
+    );
+}
+
+#[test]
+fn window_and_dom_rect_are_classes() {
+    let lines = logged(
+        r#"
+        console.log(window instanceof Window, document.body instanceof Window);
+        const r = new DOMRect(10, 20, 30, 40);
+        console.log(r.right, r.bottom, JSON.stringify(DOMRect.fromRect({ width: 5 })));
+        "#,
+    );
+    assert_eq!(
+        lines,
+        [
+            "true false",
+            r#"40 60 {"x":0,"y":0,"width":5,"height":0,"top":0,"right":5,"bottom":0,"left":0}"#,
+        ]
+    );
+}
+
+#[test]
+fn memory_limit_is_enforced() {
+    let config = JsConfig {
+        memory_limit: 8 * 1024 * 1024,
+        ..Default::default()
+    };
+    let (_, report) = run_with(
+        "<script>const a = []; while (true) a.push(new Array(10000).fill(1));</script>",
+        Box::new(NoNetwork),
+        &config,
+    );
+    assert!(!report.errors.is_empty());
+}
+
+#[test]
+fn external_and_inserted_scripts_load_through_the_loader() {
+    let loader = MapLoader(HashMap::from([
+        ("https://headless-chicken.test/app.js".to_owned(), "document.body.dataset.app = 'yes';\
+            const s = document.createElement('script'); s.src = '/late.js'; document.head.appendChild(s);".to_owned()),
+        ("https://headless-chicken.test/late.js".to_owned(), "document.body.dataset.late = 'yes';".to_owned()),
+        ("https://headless-chicken.test/data.json".to_owned(), r##"{"items":["x","y"]}"##.to_owned()),
+    ]));
+    let (doc, report) = run_with(
+        r##"<head></head><body><script src="/app.js"></script><script>
+            fetch("data.json").then(r => r.json()).then(d => {
+                for (const i of d.items) document.body.insertAdjacentHTML("beforeend", `<i class=f>${i}</i>`);
+            });
+        </script></body>"##,
+        Box::new(loader),
+        &JsConfig::default(),
+    );
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.scripts_run, 3);
+    assert_eq!(
+        doc.select("body[data-app=yes][data-late=yes]")
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(doc.select("i.f").unwrap().len(), 2);
+}
+
+#[test]
+fn scripts_see_the_viewport() {
+    let config = JsConfig {
+        viewport: Viewport {
+            width: 390,
+            height: 844,
+            pixel_ratio: 2.0,
+            mobile: true,
+        },
+        ..JsConfig::default()
+    };
+    let (_, report) = run_with(
+        r#"<script>
+        console.log(innerWidth, innerHeight, devicePixelRatio, screen.width, navigator.maxTouchPoints);
+        const yes = ["(max-width: 600px)", "(min-width:20em) and (max-width: 40em)", "(orientation: portrait)",
+            "(pointer: coarse)", "(hover: none)", "print, screen and (width < 400px)", "(300px <= width <= 390px)",
+            "not print", "only screen", "(any-pointer)", ""];
+        const no = ["(min-width: 768px)", "(orientation: landscape)", "(hover)", "(hover: hover)", "print",
+            "(prefers-color-scheme: dark)", "(width >= 400px)", "not screen", "(made-up: thing)", "(made-up)"];
+        console.log(yes.filter((q) => !matchMedia(q).matches).join() || "yes");
+        console.log(no.filter((q) => matchMedia(q).matches).join() || "no");
+        </script>"#,
+        Box::new(NoNetwork),
+        &config,
+    );
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let lines: Vec<_> = report.console.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(lines, ["390 844 2 390 5", "yes", "no"]);
+}
+
+#[test]
+fn data_and_nomodule_scripts_are_skipped() {
+    let html = r##"<script type="application/ld+json">{}</script><script nomodule>x()</script>"##;
+    assert!(!has_scripts(&Document::parse(html, None)));
+    let (_, report) = run(html);
+    assert_eq!(report.scripts_run, 0);
+}
+
+#[test]
+fn modules_run_after_classic_scripts_and_import_relative_urls() {
+    let mut files = HashMap::new();
+    files.insert(
+        "https://headless-chicken.test/js/app.js".to_owned(),
+        r#"import { label } from "./lib.js";
+           document.body.dataset.order += ",module:" + label;"#
+            .to_owned(),
+    );
+    files.insert(
+        "https://headless-chicken.test/js/lib.js".to_owned(),
+        r#"export const label = "lib";"#.to_owned(),
+    );
+    let (doc, report) = run_with(
+        r##"<body data-order="start">
+        <script type="module" src="/js/app.js"></script>
+        <script type="module">document.body.dataset.order += ",inline";</script>
+        <script>document.body.dataset.order += ",classic";
+          document.addEventListener("DOMContentLoaded", () => document.body.dataset.order += ",ready");</script>
+        </body>"##,
+        Box::new(MapLoader(files)),
+        &JsConfig::default(),
+    );
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.scripts_run, 3);
+    assert_eq!(report.network_loads, 2);
+    assert_eq!(
+        doc.select_first("body").unwrap().unwrap().attrs["data-order"],
+        "start,classic,module:lib,inline,ready"
+    );
+}
+
+#[test]
+fn dynamic_import_works_from_classic_scripts() {
+    let mut files = HashMap::new();
+    files.insert(
+        "https://headless-chicken.test/late.js".to_owned(),
+        "export default 42;".to_owned(),
+    );
+    let (doc, report) = run_with(
+        r##"<p id=out></p><script>
+        import("./late.js").then((m) => (document.getElementById("out").textContent = m.default));
+        </script>"##,
+        Box::new(MapLoader(files)),
+        &JsConfig::default(),
+    );
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(doc.select_first("#out").unwrap().unwrap().text, "42");
+}
+
+#[test]
+fn bare_specifiers_and_failed_modules_are_reported() {
+    let (_, report) = run(r##"<script type="module">import "react";</script>"##);
+    assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+    assert!(
+        report.errors[0].contains("import map"),
+        "{:?}",
+        report.errors
+    );
+}
+
+const DELAYED: &str = r##"<body><script>
+    setTimeout(() => document.body.innerHTML += "<p class=early>1</p>", 100);
+    setTimeout(() => document.body.innerHTML += "<p class=late>2</p>", 20000);
+    setTimeout(() => document.body.innerHTML += "<p class=last>3</p>", 30000);
+</script></body>"##;
+
+fn run_waiting(html: &str, wait: &Wait) -> (Document, JsReport) {
+    let base = Url::parse("https://headless-chicken.test/page").unwrap();
+    run_page(
+        Document::parse(html, Some(&base)),
+        Box::new(NoNetwork),
+        &JsConfig::default(),
+        wait,
+    )
+}
+
+#[test]
+fn wait_until_load_skips_timers() {
+    let wait = Wait {
+        wait_until: WaitUntil::Load,
+        ..Default::default()
+    };
+    let (doc, report) = run_waiting(DELAYED, &wait);
+    assert_eq!(report.timers_run, 0);
+    assert_eq!(doc.select("p").unwrap().len(), 0);
+}
+
+#[test]
+fn wait_for_stops_as_soon_as_the_selector_appears() {
+    let wait = Wait {
+        wait_for: Some("p.late".into()),
+        wait_ms: Some(60_000),
+        ..Default::default()
+    };
+    let (doc, report) = run_waiting(DELAYED, &wait);
+    assert_eq!(report.wait_for_found, Some(true));
+    assert_eq!(report.timers_run, 2, "the 30 s timer never ran");
+    assert_eq!(doc.select("p.last").unwrap().len(), 0);
+}
+
+#[test]
+fn wait_for_reports_a_selector_that_never_appears() {
+    let wait = Wait {
+        wait_for: Some("p.never".into()),
+        ..Default::default()
+    };
+    let (_, report) = run_waiting(DELAYED, &wait);
+    assert_eq!(report.wait_for_found, Some(false));
+}
+
+#[test]
+fn wait_ms_extends_the_virtual_horizon() {
+    let (doc, _) = run_waiting(DELAYED, &Wait::default());
+    assert_eq!(doc.select("p").unwrap().len(), 1, "default horizon is 10 s");
+    let wait = Wait {
+        wait_ms: Some(40_000),
+        ..Default::default()
+    };
+    let (doc, _) = run_waiting(DELAYED, &wait);
+    assert_eq!(doc.select("p").unwrap().len(), 3);
+}
+
+fn live(html: &str) -> JsPage {
+    let base = Url::parse("https://headless-chicken.test/shop/page").unwrap();
+    JsPage::load(
+        Document::parse(html, Some(&base)),
+        Box::new(NoNetwork),
+        &JsConfig::default(),
+        &Wait::default(),
+    )
+    .unwrap()
+}
+
+fn text_of(page: &JsPage, css: &str) -> String {
+    page.document()
+        .select_first(css)
+        .unwrap()
+        .map(|e| e.text)
+        .unwrap_or_default()
+}
+
+#[test]
+fn clicks_run_handlers_and_settle_timers() {
+    let mut page = live(
+        r##"<button id=more>More</button><ul></ul><script>
+        document.getElementById("more").addEventListener("click", () => {
+            setTimeout(() => document.querySelector("ul").innerHTML += "<li>new</li>", 500);
+        });
+        </script>"##,
+    );
+    page.act("click", Some("#more"), "").unwrap();
+    page.act("click", Some("text=more"), "").unwrap();
+    // An exact button beats an earlier exact link.
+    let page2 = live(r##"<a href="/login">Log in</a><form><button id=b>Log in</button></form>"##);
+    let found = page2.find("text=log in").unwrap();
+    assert_eq!(page2.document().tag_name(found), Some("button"));
+    assert_eq!(page.document().select("li").unwrap().len(), 2);
+    assert!(page.take_navigation().is_none());
+    let err = page.act("click", Some("#missing"), "").unwrap_err();
+    assert_eq!(err.code(), "element_not_found");
+}
+
+#[test]
+fn links_and_location_changes_become_navigations() {
+    let mut page = live(
+        r##"<a href="../cart?x=1">Cart</a><a href="#top">Top</a>
+        <a id=js href="#" onclick="event.preventDefault(); location.href = '/login'">Log in</a>"##,
+    );
+    page.act("click", Some("text=Top"), "").unwrap();
+    assert!(
+        page.take_navigation().is_none(),
+        "hash links stay on the page"
+    );
+    page.act("click", Some("text=Cart"), "").unwrap();
+    let nav = page.take_navigation().unwrap();
+    assert_eq!(nav.url.as_str(), "https://headless-chicken.test/cart?x=1");
+    assert_eq!(nav.form, None);
+    page.act("click", Some("#js"), "").unwrap();
+    assert_eq!(
+        page.take_navigation().unwrap().url.as_str(),
+        "https://headless-chicken.test/login"
+    );
+}
+
+#[test]
+fn history_push_state_is_not_a_navigation() {
+    let mut page = live(r##"<script>history.pushState({}, "", "/shop/item/3")</script>"##);
+    assert!(page.take_navigation().is_none());
+    assert_eq!(
+        page.eval("location.pathname").unwrap(),
+        serde_json::json!("/shop/item/3")
+    );
+}
+
+#[test]
+fn typing_fires_input_events_frameworks_can_see() {
+    let mut page = live(
+        r##"<input id=q name=q><p id=echo></p><script>
+        const q = document.getElementById("q");
+        // React tracks the value on the instance; typing must bypass it.
+        let tracked = "";
+        const proto = Object.getPrototypeOf(q);
+        const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+        Object.defineProperty(q, "value", {
+            get() { return desc.get.call(this); },
+            set(v) { tracked = String(v); desc.set.call(this, v); },
+        });
+        q.addEventListener("input", () => {
+            if (q.value !== tracked) document.getElementById("echo").textContent = q.value;
+        });
+        </script>"##,
+    );
+    page.act("type", Some("#q"), "shoes").unwrap();
+    assert_eq!(text_of(&page, "#echo"), "shoes");
+    page.act("fill", Some("#q"), "hats").unwrap();
+    assert_eq!(text_of(&page, "#echo"), "hats");
+    assert_eq!(
+        page.document().select_first("#q").unwrap().unwrap().attrs["value"],
+        "hats",
+        "the attribute follows so screenshots show the text"
+    );
+}
+
+#[test]
+fn the_dom_shows_values_scripts_set() {
+    let mut page = live(
+        r##"<input id=a value=old><textarea id=t>x</textarea><input id=c type=checkbox checked>
+        <script>document.getElementById("a").value = "loaded";</script>"##,
+    );
+    let attr = |page: &JsPage, css: &str, name: &str| {
+        page.document()
+            .select_first(css)
+            .unwrap()
+            .unwrap()
+            .attrs
+            .get(name)
+            .cloned()
+    };
+    assert_eq!(attr(&page, "#a", "value").as_deref(), Some("loaded"));
+    page.eval(
+        "document.getElementById('a').value = ''; document.getElementById('t').value = 'note';
+         document.getElementById('c').checked = false;",
+    )
+    .unwrap();
+    assert_eq!(
+        attr(&page, "#a", "value"),
+        None,
+        "empty shows the placeholder"
+    );
+    assert_eq!(text_of(&page, "#t"), "note");
+    assert_eq!(attr(&page, "#c", "checked"), None);
+}
+
+#[test]
+fn forms_submit_as_get_or_post() {
+    let mut page = live(
+        r##"<form action="/search"><input name=q><select name=sort><option>new</option><option value=low>Cheapest</option></select>
+        <label><input type=checkbox name=stock> In stock</label><button>Go</button></form>
+        <form id=login method=post action="/login"><input name=user><input type=password name=pass></form>"##,
+    );
+    page.act("type", Some("[name=q]"), "red shoes").unwrap();
+    page.act("select", Some("[name=sort]"), "Cheapest").unwrap();
+    page.act("click", Some("text=In stock"), "").unwrap();
+    page.act("click", Some("text=Go"), "").unwrap();
+    let nav = page.take_navigation().unwrap();
+    assert_eq!(
+        nav.url.as_str(),
+        "https://headless-chicken.test/search?q=red+shoes&sort=low&stock=on"
+    );
+
+    page.act("type", Some("[name=user]"), "ada").unwrap();
+    page.act("type", Some("[name=pass]"), "p&ss").unwrap();
+    page.act("press", Some("[name=pass]"), "Enter").unwrap();
+    let nav = page.take_navigation().unwrap();
+    assert_eq!(nav.url.as_str(), "https://headless-chicken.test/login");
+    assert_eq!(nav.form.as_deref(), Some("user=ada&pass=p%26ss"));
+}
+
+#[test]
+fn prevented_submissions_stay_on_the_page() {
+    let mut page = live(
+        r##"<form><input name=q><button>Go</button></form><p id=out></p><script>
+        document.querySelector("form").addEventListener("submit", (e) => {
+            e.preventDefault();
+            document.getElementById("out").textContent = "handled";
+        });
+        </script>"##,
+    );
+    page.act("click", Some("button"), "").unwrap();
+    assert!(page.take_navigation().is_none());
+    assert_eq!(text_of(&page, "#out"), "handled");
+}
+
+#[test]
+fn events_have_a_capture_phase() {
+    let (_, report) = run(r##"<div id=a><p id=b></p></div><script>
+        const log = [];
+        const add = (el, name) => {
+            el.addEventListener("x", () => log.push(name + " bubble"));
+            el.addEventListener("x", () => log.push(name + " capture"), true);
+        };
+        const [a, b] = [document.getElementById("a"), document.getElementById("b")];
+        add(document, "doc"); add(a, "a"); add(b, "b");
+        const gone = () => log.push("removed");
+        a.addEventListener("x", gone, true);
+        a.removeEventListener("x", gone);
+        a.removeEventListener("x", gone, { capture: true });
+        const stop = new AbortController();
+        a.addEventListener("x", gone, { signal: stop.signal });
+        stop.abort();
+        b.dispatchEvent(new Event("x", { bubbles: true }));
+        console.log(log.join(", "));
+        log.length = 0;
+        b.dispatchEvent(new Event("x"));
+        a.addEventListener("x", (e) => e.stopPropagation(), true);
+        b.dispatchEvent(new Event("x", { bubbles: true }));
+        console.log(log.join(", "));
+    </script>"##);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(
+        report.console[0].text,
+        "doc capture, a capture, b capture, b bubble, a bubble, doc bubble"
+    );
+    assert_eq!(
+        report.console[1].text,
+        "doc capture, a capture, b capture, b bubble, doc capture, a capture"
+    );
+}
+
+#[test]
+fn frameworks_can_detect_events_and_control_types() {
+    let (_, report) = run(
+        r##"<input><button onclick="1"></button><select></select><textarea></textarea><script>
+        const input = document.querySelector("input");
+        const button = document.querySelector("button");
+        const before = typeof button.onclick;
+        button.onclick = null;
+        console.log("oninput" in document, "onfocus" in input, input.oninput, before, button.onclick);
+        console.log(...["input", "button", "select", "textarea"].map((s) => document.querySelector(s).type));
+    </script>"##,
+    );
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.console[0].text, "true true null function null");
+    assert_eq!(report.console[1].text, "text submit select-one textarea");
+}
+
+/// What React does: it shadows `value` and `checked` on each control and
+/// ignores events after which they did not change.
+#[test]
+fn changes_are_visible_to_instance_trackers() {
+    let mut page = live(
+        r##"<input id=t><input id=c type=checkbox><p id=out></p><script>
+        const seen = [];
+        for (const [id, prop, event] of [["t", "value", "input"], ["c", "checked", "click"]]) {
+            const el = document.getElementById(id);
+            const native = Object.getOwnPropertyDescriptor(el.constructor.prototype, prop);
+            let last = el[prop];
+            Object.defineProperty(el, prop, {
+                configurable: true,
+                get() { return native.get.call(this); },
+                set(v) { last = v; native.set.call(this, v); },
+            });
+            document.addEventListener(event, (e) => {
+                if (e.target !== el || el[prop] === last) return;
+                last = el[prop];
+                seen.push(last);
+                document.getElementById("out").textContent = seen.join();
+            }, true);
+        }
+        </script>"##,
+    );
+    page.act("type", Some("#t"), "ab").unwrap();
+    page.act("click", Some("#c"), "").unwrap();
+    page.act("uncheck", Some("#c"), "").unwrap();
+    assert_eq!(text_of(&page, "#out"), "a,ab,true,false");
+}
+
+#[test]
+fn focus_moves_with_clicks_and_typing() {
+    let mut page = live(
+        r##"<input id=a><input id=b><p id=text>text</p><p id=out></p><script>
+        const log = [];
+        for (const type of ["focusin", "focusout"]) {
+            document.addEventListener(type, (e) => {
+                log.push(`${type} ${e.target.id} ${e.relatedTarget?.id ?? "-"}`);
+                document.getElementById("out").textContent = log.join(", ");
+            });
+        }
+        </script>"##,
+    );
+    page.act("type", Some("#a"), "x").unwrap();
+    page.act("click", Some("#b"), "").unwrap();
+    page.act("click", Some("#text"), "").unwrap();
+    assert_eq!(
+        text_of(&page, "#out"),
+        "focusin a -, focusout a b, focusin b a, focusout b -"
+    );
+}
+
+#[test]
+fn events_bubble_to_window_listeners() {
+    let mut page = live(
+        r##"<button id=b>B</button><p id=out></p><script>
+        const log = [];
+        const add = (name) => () => {
+            log.push(name);
+            document.getElementById("out").textContent = log.join();
+        };
+        window.addEventListener("click", add("capture"), true);
+        window.addEventListener("click", add("bubble"));
+        document.getElementById("b").addEventListener("click", add("target"));
+        </script>"##,
+    );
+    page.act("click", Some("#b"), "").unwrap();
+    assert_eq!(text_of(&page, "#out"), "capture,target,bubble");
+}
+
+/// Angular redraws on a short timer; without it, a field emptied right
+/// after typing is never seen to change.
+#[test]
+fn short_timers_run_between_key_presses_and_long_ones_do_not() {
+    let mut page = live(
+        r##"<input id=t><p id=out></p><script>
+        const seen = [];
+        document.getElementById("t").addEventListener("input", (e) => {
+            setTimeout(() => {
+                seen.push(e.target.value);
+                document.getElementById("out").textContent = seen.join();
+            }, 5);
+            clearTimeout(window.late);
+            window.late = setTimeout(() => {
+                seen.push("done");
+                document.getElementById("out").textContent = seen.join();
+            }, 300);
+        });
+        </script>"##,
+    );
+    page.act("type", Some("#t"), "abc").unwrap();
+    assert_eq!(text_of(&page, "#out"), "a,ab,abc,done");
+}
+
+/// Frameworks apply state changes in promise jobs, so a handler must see
+/// what the previous event changed.
+#[test]
+fn promise_jobs_run_between_the_events_of_an_action() {
+    let mut page = live(
+        r##"<form><input id=name><button id=go disabled>Go</button></form><p id=out></p>
+        <button id=menu>Menu</button><script>
+        const $ = (id) => document.getElementById(id);
+        $("name").addEventListener("input", () => {
+            Promise.resolve().then(() => { $("go").disabled = $("name").value.length < 3; });
+        });
+        document.querySelector("form").addEventListener("submit", (e) => {
+            e.preventDefault();
+            $("out").textContent = "sent " + $("name").value;
+        });
+        $("menu").addEventListener("pointerdown", (e) => {
+            Promise.resolve().then(() => { $("menu").dataset.state = "open"; });
+        });
+        $("menu").addEventListener("click", () => { $("menu").textContent = $("menu").dataset.state ?? "closed"; });
+        </script>"##,
+    );
+    page.act("type", Some("#name"), "ab\n").unwrap();
+    assert_eq!(text_of(&page, "#out"), "", "still disabled");
+    page.act("type", Some("#name"), "c\n").unwrap();
+    assert_eq!(text_of(&page, "#out"), "sent abc");
+    page.act("click", Some("#menu"), "").unwrap();
+    assert_eq!(text_of(&page, "#menu"), "open");
+}
+
+#[test]
+fn eval_returns_json_and_awaits_promises() {
+    let mut page = live("<h1>Hi</h1>");
+    assert_eq!(
+        page.eval("({ title: document.querySelector('h1').textContent, n: 1 + 1 })")
+            .unwrap(),
+        serde_json::json!({ "title": "Hi", "n": 2 })
+    );
+    assert_eq!(
+        page.eval("new Promise((r) => setTimeout(() => r([1, 2]), 1000))")
+            .unwrap(),
+        serde_json::json!([1, 2])
+    );
+    assert_eq!(page.eval("undefined").unwrap(), serde_json::Value::Null);
+    assert_eq!(
+        page.eval("throw new Error('nope')").unwrap_err().code(),
+        "script_error"
+    );
+}
+
+#[test]
+fn location_and_url() {
+    let (_, report) = run(r##"<script>
+        const u = new URL("/a/b?x=1#h", location.href);
+        u.searchParams.set("y", "2");
+        console.log(location.hostname, u.pathname, u.search, u.hash, document.querySelector("script") !== null);
+    </script>"##);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(
+        report.console[0].text,
+        "headless-chicken.test /a/b ?x=1&y=2 #h true"
+    );
+}
+
+#[test]
+fn invalid_selector_throws_syntax_error() {
+    let (_, report) = run(r##"<script>
+        try { document.querySelector("[["); } catch (e) { console.log(e instanceof SyntaxError); }
+    </script>"##);
+    assert_eq!(report.console[0].text, "true");
+}
+
+#[test]
+fn prelude_bytecode_is_reused_across_pages() {
+    // The second run loads cached bytecode; both must behave identically.
+    for _ in 0..2 {
+        let (doc, report) = run(
+            "<p id=x></p><script>document.getElementById('x').textContent = typeof document.querySelector</script>",
+        );
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(doc.select_first("#x").unwrap().unwrap().text, "function");
+    }
+}
+
+#[test]
+fn classic_scripts_run_in_sloppy_mode() {
+    let (doc, report) = run(r##"<p>a</p><script>
+        undeclared = 1;                       // implicit global: an error in strict mode
+        document.querySelector("p").lang = "en";
+        document.body.dataset.ok = String(undeclared);
+    </script>"##);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(doc.select("p[lang=en]").unwrap().len(), 1);
+    assert_eq!(doc.select("body[data-ok='1']").unwrap().len(), 1);
+}
+
+#[test]
+#[ignore = "timing probe, run manually"]
+#[allow(clippy::print_stderr)]
+fn probe_js_setup() {
+    use std::time::Instant;
+    let html = "<p>x</p><script>1</script>";
+    let _ = run(html); // warm the bytecode cache
+    let mut times = Vec::new();
+    for _ in 0..50 {
+        let t = Instant::now();
+        let _ = run(html);
+        times.push(t.elapsed().as_micros());
+    }
+    times.sort_unstable();
+    let t = Instant::now();
+    for _ in 0..50 {
+        let rt = Runtime::new().unwrap();
+        let _ctx = Context::full(&rt).unwrap();
+    }
+    eprintln!(
+        "run_page median {}us | runtime+context {}us each",
+        times[25],
+        t.elapsed().as_micros() / 50
+    );
+}
+
+#[test]
+#[ignore = "timing probe, run manually"]
+#[allow(clippy::print_stderr)]
+fn probe_prelude_eval() {
+    use std::time::Instant;
+    let _ = run("<script>1</script>");
+    let mut install = Vec::new();
+    let mut prelude = Vec::new();
+    for _ in 0..50 {
+        let state = Rc::new(RefCell::new(State::new(
+            Document::parse("<body></body>", None),
+            Box::new(NoNetwork),
+            &JsConfig::default(),
+            Rc::new(Cell::new(Instant::now() + Duration::from_secs(3))),
+        )));
+        let rt = Runtime::new().unwrap();
+        let ctx = Context::full(&rt).unwrap();
+        ctx.with(|ctx| {
+            let t = Instant::now();
+            bindings::install(&ctx, Rc::clone(&state)).unwrap();
+            install.push(t.elapsed().as_micros());
+            let t = Instant::now();
+            prelude_cache::evaluate(&ctx, prelude_cache::Chunk::Prelude).unwrap();
+            prelude.push(t.elapsed().as_micros());
+        });
+    }
+    install.sort_unstable();
+    prelude.sort_unstable();
+    eprintln!("install {}us prelude {}us", install[25], prelude[25]);
+}
+
+#[test]
+fn lazily_loaded_web_apis_work() {
+    let (doc, report) = run(
+        r##"<form id=f><input name=q value="a b"><input type=checkbox name=c checked></form>
+        <p id=out></p><script>
+        const data = new FormData(document.getElementById("f"));
+        const bytes = new TextEncoder().encode("héllo");
+        const c = new AbortController();
+        let aborted = false;
+        c.signal.addEventListener("abort", () => (aborted = true));
+        c.abort();
+        document.getElementById("out").textContent = [
+            [...data].map((p) => p.join("=")).join("&"),
+            bytes.length,
+            new TextDecoder().decode(bytes),
+            aborted,
+            typeof __headless_chicken_withInternals,
+        ].join("|");
+    </script>"##,
+    );
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(
+        doc.select_first("#out").unwrap().unwrap().text,
+        "q=a b&c=on|6|héllo|true|undefined"
+    );
+}
+
+/// Runs a script that ends with `out(value)` and returns the value as text.
+fn output(body: &str, script: &str) -> String {
+    let (doc, report) = run(&format!(
+        "<body>{body}<p id=out></p><script>const out = (v) => \
+         (document.getElementById('out').textContent = String(v));{script}</script></body>"
+    ));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    doc.select_first("#out").unwrap().unwrap().text
+}
+
+#[test]
+fn unhandled_rejections_are_reported_and_handled_ones_are_not() {
+    let (_, report) = run(r##"<script>
+        Promise.reject(new TypeError("lost"));
+        const late = Promise.reject(new Error("caught late"));
+        Promise.resolve().then(() => late.catch(() => {}));
+    </script>"##);
+    assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+    assert!(report.errors[0].contains("TypeError: lost"));
+
+    let (_, report) = run(r##"<script>
+        addEventListener("unhandledrejection", (e) => { console.log(e.reason); e.preventDefault(); });
+        Promise.reject("mine");
+    </script>"##);
+    assert!(report.errors.is_empty());
+    assert_eq!(report.console[0].text, "mine");
+}
+
+#[test]
+fn current_script_is_set_while_its_promise_jobs_run() {
+    assert_eq!(
+        output(
+            "",
+            "Promise.resolve().then(() => out(document.currentScript?.tagName));"
+        ),
+        "SCRIPT"
+    );
+}
+
+#[test]
+fn streams_carry_text_split_inside_characters() {
+    let text = output(
+        "",
+        r##"
+        const bytes = new TextEncoder().encode("héllo 🐔");
+        const source = new ReadableStream({
+            start(c) { for (const b of bytes) c.enqueue(new Uint8Array([b])); c.close(); },
+        });
+        (async () => {
+            let text = "";
+            for await (const part of source.pipeThrough(new TextDecoderStream())) text += part;
+            const body = await new Response("ok").body.getReader().read();
+            out(text + "|" + new TextDecoder().decode(body.value));
+        })();"##,
+    );
+    assert_eq!(text, "héllo 🐔|ok");
+}
+
+#[test]
+fn observed_elements_count_as_visible_once() {
+    let text = output(
+        "<i id=a></i>",
+        r##"
+        const a = document.getElementById("a");
+        let seen = 0;
+        const io = new IntersectionObserver((entries) => {
+            for (const e of entries) if (e.isIntersecting && e.target === a) seen++;
+            io.observe(a);
+        });
+        io.observe(a);
+        setTimeout(() => out(seen), 100);"##,
+    );
+    assert_eq!(text, "1");
+}
+
+#[test]
+fn animations_leave_their_last_keyframe() {
+    let text = output(
+        "<i id=a style='opacity: 0'></i><i id=b></i>",
+        r##"
+        const [a, b] = ["a", "b"].map((id) => document.getElementById(id));
+        b.animate([{ opacity: 0 }, { opacity: 0.5 }], 100);
+        const run = a.animate({ opacity: [0, 1] }, { duration: 300, delay: 50, fill: "forwards" });
+        run.onfinish = () => out([a.style.opacity, b.style.opacity, run.playState].join("|"));"##,
+    );
+    assert_eq!(text, "1||finished");
+}
+
+#[test]
+fn attributes_are_live_and_order_can_be_compared() {
+    let text = output(
+        "<div id=d class=x title=y><b></b></div><i id=i></i>",
+        r##"
+        const d = document.getElementById("d"), i = document.getElementById("i");
+        const order = [d.compareDocumentPosition(i), i.compareDocumentPosition(d), d.compareDocumentPosition(d.firstChild)];
+        const list = d.attributes;
+        while (list.length) d.removeAttributeNode(list[0]);
+        const input = document.createElement("input");
+        input.defaultValue = "v";
+        input.defaultChecked = true;
+        out([order, d.outerHTML, input.value, input.checked].join("|"));"##,
+    );
+    assert_eq!(text, "4,2,20|<div><b></b></div>|v|true");
+}
+
+#[test]
+fn svg_elements_know_their_namespace() {
+    let text = output(
+        "<svg><path></path></svg>",
+        r##"
+        const made = document.createElementNS("http://www.w3.org/2000/svg", "g");
+        out([document.querySelector("path"), made, document.body].map((e) => e.namespaceURI.split("/").pop()).join());"##,
+    );
+    assert_eq!(text, "svg,svg,xhtml");
+}
+
+/// Answers `start`ed requests in reverse order, `delay` apart.
+struct SlowLoader {
+    waiting: Vec<(u32, PageRequest)>,
+    delay: Duration,
+}
+
+impl ResourceLoader for SlowLoader {
+    fn load(&mut self, _: &Url) -> Result<(u16, String), String> {
+        std::thread::sleep(self.delay);
+        Ok((200, "window.loaded = true".into()))
+    }
+    fn start(&mut self, id: u32, request: &PageRequest) -> bool {
+        self.waiting.push((id, request.clone()));
+        true
+    }
+    fn next(&mut self, _: Duration) -> Option<(u32, Result<PageResponse, String>)> {
+        std::thread::sleep(self.delay);
+        let (id, request) = self.waiting.pop()?;
+        let headers: Vec<_> = request.headers.iter().map(|(k, _)| k.as_str()).collect();
+        let response = PageResponse {
+            status: 200,
+            body: format!("{}{}", request.url.path(), headers.join(",")),
+            content_type: Some("text/x-test".into()),
+        };
+        Some((id, Ok(response)))
+    }
+}
+
+#[test]
+fn requests_overlap_and_network_waits_are_not_script_time() {
+    let loader = SlowLoader {
+        waiting: Vec::new(),
+        delay: Duration::from_millis(60),
+    };
+    let config = JsConfig {
+        time_budget: Duration::from_millis(150),
+        ..JsConfig::default()
+    };
+    let (_, report) = run_with(
+        r##"<script src=/a.js></script><script src=/b.js></script><script>
+        const headers = { rsc: "1", cookie: "no", "User-Agent": "no" };
+        for (const url of ["/1", "https://elsewhere.test/2"]) {
+            fetch(url, { headers }).then(async (r) => console.log(await r.text(), r.headers.get("Content-Type")));
+        }
+        setTimeout(() => console.log("timeout"), 5);
+    </script>"##,
+        Box::new(loader),
+        &config,
+    );
+    let lines: Vec<_> = report.console.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(lines, ["/2 text/x-test", "/1rsc text/x-test", "timeout"]);
+    assert!(!report.timed_out);
+    assert_eq!(report.network_loads, 4);
+}

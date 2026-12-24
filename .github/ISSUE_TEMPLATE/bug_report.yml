@@ -18,8 +18,8 @@ body:
   - type: input
     id: version
     attributes:
-      label: Feathr version
-      description: Output of `feathr --version`, or the commit hash.
+      label: Headless Chicken version
+      description: Output of `headless-chicken --version`, or the commit hash.
     validations: { required: true }
   - type: input
     id: os

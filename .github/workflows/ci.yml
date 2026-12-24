@@ -33,7 +33,7 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets
       - run: cargo test --workspace
-      - run: cargo doc --workspace --no-deps
+      - run: cargo doc --workspace --no-deps --lib
 
   frontend:
     name: Frontend

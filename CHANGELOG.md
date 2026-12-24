@@ -7,6 +7,52 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- `Intl` and the `toLocale…` methods, in English: dates with time zones,
+  numbers, currencies, plurals, lists, relative times, sorting and text
+  segments. Other languages are accepted and written in English. Pages that
+  used `Intl` crashed before. Also `Window` and `DOMRect`.
+- Live view: `Browser::stream`, `headless-chicken stream` and
+  `POST /v1/stream` keep a page running in real time and send a PNG every
+  tick (`multipart/x-mixed-replace` over HTTP). The demo has a Live tab.
+- `--block-private` (`FetchConfig::block_private`): refuse addresses that are
+  not on the public internet, checked at connection time.
+- `headless-chicken serve --live-per-day N`: seconds of live view per client
+  address and day.
+- `headless-chicken serve --rate-limit N`: a request budget per client address,
+  with `Retry-After` and `x-ratelimit-*` headers.
+- `Dockerfile` for the demo website and API in one container, with
+  `headless-chicken serve --web-dir DIR` and `--client-ip-header NAME`.
+- Web APIs that React, Next.js and Motion pages rely on: streams,
+  `MessageChannel`, `Blob`, `File`, Web Animations, `AbortSignal.timeout`
+  and `any`, live `attributes`, `compareDocumentPosition`, SVG namespaces,
+  and an `IntersectionObserver` that reports elements as visible.
+- Page `fetch` sends request headers and gives response bodies as streams,
+  bytes or blobs. Unhandled promise rejections are reported in `js.errors`.
+- Landing page for the frontend (`/`): a scroll-driven rooster head, chicken
+  sounds with a mute button, copyable commands and interactive benchmark
+  charts. The API demo moved to `/demo.html`.
+- ES module scripts: `<script type="module">` (inline and external), static
+  `import` and dynamic `import()`, loaded through the page's loader and
+  counted against its load limit. `nomodule` scripts are now skipped, and
+  `defer` scripts run after parsing. Bare specifiers (import maps) are not
+  supported yet.
+- Wait options for `open`, `batch`, `screenshot` and the API: `wait_for`
+  (run until a selector appears, stopping as soon as it does),
+  `wait_until: load` (skip timers) and `wait_ms` (a longer virtual horizon).
+  Reports say whether the selector appeared (`js.wait_for_found`).
+- Automation: `Browser::session` and `Browser::run` drive a live page with
+  steps (`goto`, `click`, `hover`, `type`, `fill`, `select`, `check`,
+  `uncheck`, `press`, `submit`, `scroll`, `wait`, `eval`, `extract`,
+  `snapshot`, `screenshot`, `back`). Links, GET and POST forms and
+  `location` changes navigate; cookies persist per session. Elements are
+  found by CSS or by `text=` (visible text, label, placeholder).
+- `headless-chicken run` (steps as JSON), `POST /v1/run`, `/v1/sessions` endpoints and
+  `headless-chicken mcp`, an MCP server exposing the steps as tools for AI agents.
+- `headless-chicken-net`: `Fetcher::navigate` (form posts, `Referer`/`Origin`,
+  cookies across redirects) and a bounded `CookieJar`.
+- Inline event handler attributes (`onclick="…"`), `KeyboardEvent.keyCode`,
+  `InputEvent.data`, `SVGElement`, `AbortController`, `FormData`,
+  `TextEncoder`/`TextDecoder` (the last four load on first use).
 - HTTP cache in the fetcher: `max-age` freshness and `ETag` / `Last-Modified`
   revalidation, `no-store` respected, 32 MB budget (`FetchConfig::cache_bytes`).
 - Page cache keyed by a hash of the downloaded HTML: unchanged pages skip
@@ -14,19 +60,59 @@ All notable changes to this project are documented here. The format follows
   `cached` and `http_cached`.
 - `--no-cache` CLI flag; `network_loads` in JavaScript reports.
 - Repeat-visit scenario in the benchmark; load average recorded in results.
-- JavaScript (`feathr-js`): QuickJS sandbox with a browser-like DOM, events,
+- JavaScript (`headless-chicken-js`): QuickJS sandbox with a browser-like DOM, events,
   virtual-time timers, `fetch`/XHR, external and inserted scripts, limits.
-- Screenshots (`feathr-render`): native viewport and full-page PNG rendering
-  via Blitz; `feathr screenshot`, `POST /v1/screenshot`, demo UI tab.
+- Screenshots (`headless-chicken-render`): native viewport and full-page PNG rendering
+  via Blitz; `headless-chicken screenshot`, `POST /v1/screenshot`, demo UI tab.
 - Benchmarks for JavaScript-rendered pages and screenshots.
 
+- Screenshot and live view sizes: `--mobile` (a phone's size, touch screen and
+  user agent) and `--zoom`, next to `--width`, `--height` and `--scale`, in the
+  CLI, the API and the demo. Page scripts now see the chosen size, and
+  `matchMedia` answers width, height, orientation, pointer and hover queries.
+
 ### Changed
+- Scripts, stylesheets, fonts, images and page requests download in
+  parallel, and time spent waiting for the network no longer uses up a
+  page's script budget (it has its own limit, `JsConfig::network_budget`).
+- Renamed the project from Feathr to Headless Chicken. The binary and crates are
+  now `headless-chicken` and `headless-chicken-*`, environment variables start
+  with `HEADLESS_CHICKEN_`, the screenshot header is
+  `x-headless-chicken-screenshot` and the default user agent is
+  `HeadlessChicken/<version>`.
+- `headless-chicken-dom` tokenizes HTML with its own byte-oriented tokenizer: whole-input
+  look-ahead and `memchr` scans over text, attribute values and comments
+  instead of a character-at-a-time state machine. html5ever's tree builder
+  still builds the tree. Differential tests check the trees match html5ever's
+  on hand-picked edge cases and thousands of generated malformed documents.
+  Parsing a 46 KB page takes 48% fewer instructions; a batch of 500 static
+  pages takes 31% fewer.
+- `headless-chicken-dom` now uses Headless Chicken's own DOM instead of `scraper`/`ego-tree`:
+  nodes in one flat array linked by `u32` indexes, parser text and
+  attribute values in one shared buffer, script-written values owned. No
+  per-text-node allocation or atomic reference counting; 500-page batches
+  peak 15% lower (57.5 → 48.9 MB). Public API unchanged.
+- Page signatures hash once per page (≈6× faster); signature values differ
+  from earlier versions.
+- Prelude bytecode is stripped of source and debug info (162 → 41 KB).
+- New `dist` build profile with full LTO.
 - Networking now uses hyper + rustls directly (no reqwest): the binary links
   only libSystem on macOS, cutting ~2 ms from every start.
 - `mimalloc` allocator; prelude bytecode cache; JS and render engines capped
   at the core count.
 
 ### Fixed
+- React ignored typing, checkboxes, radio buttons and focus, so its forms
+  never submitted; Angular fields never became touched and were not cleared.
+  Events now have a capture phase and reach `window`, focus moves with
+  `blur`/`focusin`/`focusout`, clicks send pointer events, and promise jobs
+  and short timers run between the events of an action.
+- Next.js pages stopped before React started, silently.
+- SVG icons using `currentColor` vanished when the text color was `oklch()`
+  or `lab()`, as on every Tailwind 4 site.
+- `z-index` content was drawn outside an `overflow: hidden` parent.
+- Input and textarea placeholders are drawn in screenshots.
+- `xmlns` attributes were serialized as `:xmlns`.
 - Classic scripts run in sloppy mode, as in browsers.
 - Screenshot cache keyed by the full post-JavaScript HTML instead of the
   visible text only (style changes returned stale screenshots), and bounded
@@ -35,10 +121,10 @@ All notable changes to this project are documented here. The format follows
   broke CI.
 
 ### Initial
-- `feathr-dom`: HTML5 parsing, CSS selector queries, links, visible text, tree walk.
-- `feathr-signature`: structural, content and similarity page signatures; bounded plan cache.
-- `feathr-net`: fetcher with scheme, redirect, timeout and body-size limits.
-- `feathr`: `Browser` with concurrent page loading and serializable reports.
-- `feathr-server`: JSON API (`/v1/open`, `/v1/batch`, `/v1/plans`).
-- `feathr-cli`: `feathr open`, `feathr batch`, `feathr serve`.
+- `headless-chicken-dom`: HTML5 parsing, CSS selector queries, links, visible text, tree walk.
+- `headless-chicken-signature`: structural, content and similarity page signatures; bounded plan cache.
+- `headless-chicken-net`: fetcher with scheme, redirect, timeout and body-size limits.
+- `headless-chicken`: `Browser` with concurrent page loading and serializable reports.
+- `headless-chicken-server`: JSON API (`/v1/open`, `/v1/batch`, `/v1/plans`).
+- `headless-chicken-cli`: `headless-chicken open`, `headless-chicken batch`, `headless-chicken serve`.
 - Demo frontend and a benchmark suite against Lightpanda and headless Chromium.

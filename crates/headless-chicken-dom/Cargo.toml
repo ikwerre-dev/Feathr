@@ -1,0 +1,22 @@
+[package]
+name = "headless-chicken-dom"
+description = "HTML parsing, DOM queries and tree walking for the Headless Chicken headless browser."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+cssparser.workspace = true
+html5ever.workspace = true
+memchr.workspace = true
+precomputed-hash.workspace = true
+selectors.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+url.workspace = true
+
+[lints]
+workspace = true

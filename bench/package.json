@@ -1,8 +1,8 @@
 {
-  "name": "feathr-bench",
+  "name": "headless-chicken-bench",
   "private": true,
   "version": "0.1.0",
-  "description": "Benchmarks Feathr against headless Chromium on identical local pages.",
+  "description": "Benchmarks Headless Chicken against headless Chromium on identical local pages.",
   "license": "MIT OR Apache-2.0",
   "type": "module",
   "scripts": {

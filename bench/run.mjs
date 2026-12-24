@@ -1,4 +1,4 @@
-// Feathr vs Lightpanda vs headless Chromium on identical local fixture pages.
+// Headless Chicken vs Lightpanda vs headless Chromium on identical local fixture pages.
 //
 //   node run.mjs [--runs 15] [--pages 500] [--concurrency 32]
 //
@@ -33,7 +33,7 @@ const arg = (name, fallback) => {
 const RUNS = arg("runs", 15);
 const PAGES = arg("pages", 500);
 const CONCURRENCY = arg("concurrency", 32);
-const FEATHR = path.resolve(here, "../target/release/feathr");
+const HEADLESS_CHICKEN = path.resolve(here, "../target/release/headless-chicken");
 const KINDS = {
   static: { path: "page", marker: (id) => `Fixture page ${id}` },
   js: { path: "spa", marker: (id) => `Rendered page ${id}` },
@@ -95,16 +95,16 @@ async function coldStart(base, kind, chrome, lp) {
       throw new Error(`${name} (${kind}) produced wrong output: ${r.stderr.slice(-400)}`);
     }
   };
-  const runs = { feathr: [], lightpanda: [], chromium: [] };
-  await timeProcess(FEATHR, ["open", url, "--compact"]); // warm the OS file cache
+  const runs = { headlessChicken: [], lightpanda: [], chromium: [] };
+  await timeProcess(HEADLESS_CHICKEN, ["open", url, "--compact"]); // warm the OS file cache
   for (let i = 0; i < RUNS; i++) {
-    const f = await timeProcess(FEATHR, ["open", url, "-s", "h1", "-s", "li.item", "--compact"]);
-    let feathrItems = 0;
+    const f = await timeProcess(HEADLESS_CHICKEN, ["open", url, "-s", "h1", "-s", "li.item", "--compact"]);
+    let headlessChickenItems = 0;
     try {
-      feathrItems = JSON.parse(f.stdout).matches["li.item"].length;
+      headlessChickenItems = JSON.parse(f.stdout).matches["li.item"].length;
     } catch {}
-    check("feathr", f, feathrItems);
-    runs.feathr.push(f);
+    check("headless-chicken", f, headlessChickenItems);
+    runs.headlessChicken.push(f);
 
     if (lp) {
       const l = await timeProcess(lp.bin, ["fetch", "--dump", "html", url]);
@@ -112,7 +112,7 @@ async function coldStart(base, kind, chrome, lp) {
       runs.lightpanda.push(l);
     }
 
-    const profile = mkdtempSync(path.join(os.tmpdir(), "feathr-bench-"));
+    const profile = mkdtempSync(path.join(os.tmpdir(), "headless-chicken-bench-"));
     const c = await timeProcess(chrome, [...CHROME_FLAGS, `--user-data-dir=${profile}`, "--dump-dom", url]);
     rmSync(profile, { recursive: true, force: true });
     check("chromium", c);
@@ -126,21 +126,21 @@ async function coldStart(base, kind, chrome, lp) {
           peakMb: median(xs.map((x) => mb(x.peakBytes))),
         }
       : null;
-  return { feathr: summarize(runs.feathr), lightpanda: summarize(runs.lightpanda), chromium: summarize(runs.chromium) };
+  return { headlessChicken: summarize(runs.headlessChicken), lightpanda: summarize(runs.lightpanda), chromium: summarize(runs.chromium) };
 }
 
 // -------------------------------------------------------------- throughput
 
 const urlsFor = (base, kind) => Array.from({ length: PAGES }, (_, i) => `${base}/${KINDS[kind].path}/${i}`);
 
-async function throughputFeathr(base, kind) {
-  const file = path.join(os.tmpdir(), `feathr-urls-${process.pid}.txt`);
+async function throughputHeadlessChicken(base, kind) {
+  const file = path.join(os.tmpdir(), `headless-chicken-urls-${process.pid}.txt`);
   writeFileSync(file, urlsFor(base, kind).join("\n"));
-  const r = await timeProcess(FEATHR, ["batch", file, "-j", String(CONCURRENCY), "-s", "h1", "-s", "li.item"]);
+  const r = await timeProcess(HEADLESS_CHICKEN, ["batch", file, "-j", String(CONCURRENCY), "-s", "h1", "-s", "li.item"]);
   rmSync(file, { force: true });
   const lines = r.stdout.trim().split("\n").map((l) => JSON.parse(l));
   const ok = lines.filter((l) => l.matches?.["li.item"]?.length === 80).length;
-  if (ok !== PAGES) throw new Error(`feathr batch (${kind}): only ${ok}/${PAGES} pages correct`);
+  if (ok !== PAGES) throw new Error(`headless-chicken batch (${kind}): only ${ok}/${PAGES} pages correct`);
   return { wallMs: r.wallMs, peakMb: mb(r.peakBytes), pagesPerSec: PAGES / (r.wallMs / 1000) };
 }
 
@@ -171,7 +171,7 @@ async function throughputLightpanda(base, kind, lp) {
 
 async function throughputChromium(base, kind, chrome) {
   const urls = urlsFor(base, kind);
-  const profile = mkdtempSync(path.join(os.tmpdir(), "feathr-bench-"));
+  const profile = mkdtempSync(path.join(os.tmpdir(), "headless-chicken-bench-"));
   const started = process.hrtime.bigint();
   const browser = await puppeteer.launch({ executablePath: chrome, headless: "shell", args: CHROME_FLAGS.slice(1), userDataDir: profile });
   const launchMs = Number(process.hrtime.bigint() - started) / 1e6;
@@ -203,19 +203,19 @@ const isPng = (buf) => buf.length > 8 && buf[1] === 0x50 && buf[2] === 0x4e && b
 
 async function screenshots(base, chrome, lp) {
   const url = `${base}/page/1`;
-  const out = path.join(os.tmpdir(), `feathr-shot-${process.pid}.png`);
+  const out = path.join(os.tmpdir(), `headless-chicken-shot-${process.pid}.png`);
   const { readFileSync } = await import("node:fs");
-  const runs = { viewport: { feathr: [], lightpanda: [], chromium: [] }, full: { feathr: [], lightpanda: [], chromium: [] } };
+  const runs = { viewport: { headlessChicken: [], lightpanda: [], chromium: [] }, full: { headlessChicken: [], lightpanda: [], chromium: [] } };
   const checkFile = (name) => {
     if (!isPng(readFileSync(out))) throw new Error(`${name} did not write a PNG`);
     rmSync(out, { force: true });
   };
   for (let i = 0; i < RUNS; i++) {
     for (const [mode, extra] of [["viewport", []], ["full", ["--full-page"]]]) {
-      const f = await timeProcess(FEATHR, ["screenshot", url, "-o", out, "--width", "1280", "--height", "800", ...extra]);
-      if (f.code !== 0) throw new Error(`feathr screenshot failed: ${f.stderr.slice(-300)}`);
-      checkFile("feathr");
-      runs[mode].feathr.push(f);
+      const f = await timeProcess(HEADLESS_CHICKEN, ["screenshot", url, "-o", out, "--width", "1280", "--height", "800", ...extra]);
+      if (f.code !== 0) throw new Error(`headless-chicken screenshot failed: ${f.stderr.slice(-300)}`);
+      checkFile("headless-chicken");
+      runs[mode].headlessChicken.push(f);
     }
     if (lp) {
       // Lightpanda draws its layout of the whole page (no separate viewport mode).
@@ -223,7 +223,7 @@ async function screenshots(base, chrome, lp) {
       if (l.code !== 0) throw new Error(`lightpanda png failed: ${l.stderr.slice(-300)}`);
       runs.full.lightpanda.push(l);
     }
-    const profile = mkdtempSync(path.join(os.tmpdir(), "feathr-bench-"));
+    const profile = mkdtempSync(path.join(os.tmpdir(), "headless-chicken-bench-"));
     const c = await timeProcess(chrome, [...CHROME_FLAGS, `--user-data-dir=${profile}`, "--window-size=1280,800", `--screenshot=${out}`, url]);
     rmSync(profile, { recursive: true, force: true });
     if (c.code !== 0) throw new Error(`chromium screenshot failed: ${c.stderr.slice(-300)}`);
@@ -232,7 +232,7 @@ async function screenshots(base, chrome, lp) {
 
     // Chromium's CLI cannot capture a full page, so drive it with puppeteer:
     // launch, load, screenshot, close (all included).
-    const fullProfile = mkdtempSync(path.join(os.tmpdir(), "feathr-bench-"));
+    const fullProfile = mkdtempSync(path.join(os.tmpdir(), "headless-chicken-bench-"));
     const started = process.hrtime.bigint();
     const browser = await puppeteer.launch({ executablePath: chrome, headless: "shell", args: CHROME_FLAGS.slice(1), userDataDir: fullProfile });
     const sampler = peakSampler(browser.process().pid, 10);
@@ -249,18 +249,18 @@ async function screenshots(base, chrome, lp) {
   }
   const summarize = (xs) =>
     xs.length ? { medianMs: median(xs.map((x) => x.wallMs)), minMs: Math.min(...xs.map((x) => x.wallMs)), peakMb: median(xs.map((x) => mb(x.peakBytes))) } : null;
-  const pick = (m) => ({ feathr: summarize(m.feathr), lightpanda: summarize(m.lightpanda), chromium: summarize(m.chromium) });
+  const pick = (m) => ({ headlessChicken: summarize(m.headlessChicken), lightpanda: summarize(m.lightpanda), chromium: summarize(m.chromium) });
   return { viewport: pick(runs.viewport), full: pick(runs.full) };
 }
 
 // ------------------------------------------------- repeat visits (serve)
 
-// An agent revisiting pages through `feathr serve`: the HTTP, page and
+// An agent revisiting pages through `headless-chicken serve`: the HTTP, page and
 // screenshot caches skip work when nothing changed.
 async function repeatVisits(base) {
   const { spawn, execSync } = await import("node:child_process");
   const port = 17000 + (process.pid % 1000);
-  const srv = spawn(FEATHR, ["serve", "--addr", `127.0.0.1:${port}`], { stdio: "ignore" });
+  const srv = spawn(HEADLESS_CHICKEN, ["serve", "--addr", `127.0.0.1:${port}`], { stdio: "ignore" });
   try {
     for (let i = 0; i < 100; i++) {
       try {
@@ -296,14 +296,14 @@ const f1 = (n) => (n == null ? "n/a" : n.toFixed(1));
 const cell = (n, unit) => (n == null ? "n/a" : `${n.toFixed(1)} ${unit}`);
 
 function coldTable(cold) {
-  const { feathr: f, lightpanda: l, chromium: c } = cold;
+  const { headlessChicken: f, lightpanda: l, chromium: c } = cold;
   const vs = (other, mine, word) => {
     if (!other) return "n/a";
     if (word === "less" && other < mine) return `${ratio(mine, other)} more`;
     if (word === "faster" && other < mine) return `${ratio(mine, other)} slower`;
     return `${ratio(other, mine)} ${word}`.trim();
   };
-  return `| | Feathr | Lightpanda | Chromium | vs Lightpanda | vs Chromium |
+  return `| | Headless Chicken | Lightpanda | Chromium | vs Lightpanda | vs Chromium |
 |---|---:|---:|---:|---:|---:|
 | Wall time (median) | **${f1(f.medianMs)} ms** | ${cell(l?.medianMs, "ms")} | ${cell(c?.medianMs, "ms")} | ${vs(l?.medianMs, f.medianMs, "faster")} | ${vs(c.medianMs, f.medianMs, "faster")} |
 | Wall time (best) | **${f1(f.minMs)} ms** | ${cell(l?.minMs, "ms")} | ${cell(c?.minMs, "ms")} | ${vs(l?.minMs, f.minMs, "")} | ${vs(c.minMs, f.minMs, "")} |
@@ -311,14 +311,14 @@ function coldTable(cold) {
 }
 
 function throughputTable(t) {
-  const { feathr: f, lightpanda: l, chromium: c } = t;
+  const { headlessChicken: f, lightpanda: l, chromium: c } = t;
   const vs = (other, mine, word) => {
     if (!other) return "n/a";
     if (word === "less" && other < mine) return `${ratio(mine, other)} more`;
     if (word === "faster" && other < mine) return `${ratio(mine, other)} slower`;
     return `${ratio(other, mine)} ${word}`.trim();
   };
-  return `| | Feathr | Lightpanda | Chromium | vs Lightpanda | vs Chromium |
+  return `| | Headless Chicken | Lightpanda | Chromium | vs Lightpanda | vs Chromium |
 |---|---:|---:|---:|---:|---:|
 | Total time | **${f1(f.wallMs)} ms** | ${cell(l?.wallMs, "ms")} | ${cell(c?.wallMs, "ms")} | ${vs(l?.wallMs, f.wallMs, "faster")} | ${vs(c.wallMs, f.wallMs, "faster")} |
 | Pages / second | **${f1(f.pagesPerSec)}** | ${f1(l?.pagesPerSec)} | ${f1(c.pagesPerSec)} | ${l ? ratio(f.pagesPerSec, l.pagesPerSec) : "n/a"} | ${ratio(f.pagesPerSec, c.pagesPerSec)} |
@@ -337,7 +337,7 @@ async function main() {
       const cold = await coldStart(base, kind, chrome, lp);
       console.log(`[${kind}] throughput (${PAGES} pages)…`);
       const throughput = {
-        feathr: await throughputFeathr(base, kind),
+        headlessChicken: await throughputHeadlessChicken(base, kind),
         lightpanda: lp ? await throughputLightpanda(base, kind, lp) : null,
         chromium: await throughputChromium(base, kind, chrome),
       };
@@ -345,7 +345,7 @@ async function main() {
     }
     console.log(`[screenshots] ${RUNS} runs each…`);
     results.screenshots = await screenshots(base, chrome, lp);
-    console.log("[repeat visits] feathr serve…");
+    console.log("[repeat visits] headless-chicken serve…");
     results.repeat = await repeatVisits(base);
 
     const machine = `${os.cpus()[0].model}, ${os.cpus().length} cores, ${Math.round(os.totalmem() / 2 ** 30)} GB RAM, ${os.platform()} ${os.release()}`;
@@ -354,7 +354,7 @@ async function main() {
 Generated by \`make bench\` on ${new Date().toISOString().slice(0, 10)}.
 
 - **Machine:** ${machine} (load average at start: ${os.loadavg().map((l) => l.toFixed(1)).join(" / ")})
-- **Feathr:** release build (\`target/release/feathr\`), JavaScript enabled
+- **Headless Chicken:** release build (\`target/release/headless-chicken\`), JavaScript enabled
 - **Lightpanda:** ${lp ? lp.version : "not available on this platform"} (official nightly, telemetry disabled)
 - **Chromium:** chrome-headless-shell ${buildId}
 
@@ -396,11 +396,11 @@ ${coldTable(results.screenshots.full)}
 
 Lightpanda has no viewport mode, so it only appears in the full-page
 table. Its PNG output is a layout preview (it skips most CSS painting, such
-as backgrounds and table layout), while Feathr and Chromium paint the
+as backgrounds and table layout), while Headless Chicken and Chromium paint the
 styled page. Chromium's full-page numbers include puppeteer's launch and
 connection, since its command line cannot capture a full page.
 
-## Repeat visits through \`feathr serve\` (Feathr only)
+## Repeat visits through \`headless-chicken serve\` (Headless Chicken only)
 
 What an agent sees when it comes back to pages that have not changed. The
 HTTP cache, page cache (keyed by a hash of the downloaded HTML) and
@@ -418,16 +418,16 @@ HTTP, 32 MB pages, 32 MB screenshots).
 
 ## Method
 
-- Throughput includes process/browser launch for all three. Feathr runs
-  \`feathr batch -j ${CONCURRENCY}\`. Lightpanda runs \`lightpanda fetch --json\`
+- Throughput includes process/browser launch for all three. Headless Chicken runs
+  \`headless-chicken batch -j ${CONCURRENCY}\`. Lightpanda runs \`lightpanda fetch --json\`
   (its multi-page mode, at most ~128 URLs per process) as parallel processes
   of ${LIGHTPANDA_CHUNK} URLs. Chromium is driven by puppeteer-core with ${CONCURRENCY} tabs.
 - Peak memory is the summed RSS of every process in a browser's process tree,
   sampled every 15–25 ms plus the kernel's max RSS for the root process.
   Summed RSS counts memory shared between processes more than once, so
   multi-process figures (Chromium, parallel Lightpanda) are upper bounds.
-- Feathr does not compute layout or paint for these runs (no screenshot was
-  requested); Chromium always does. Lightpanda and Feathr both run JavaScript.
+- Headless Chicken does not compute layout or paint for these runs (no screenshot was
+  requested); Chromium always does. Lightpanda and Headless Chicken both run JavaScript.
 `;
     writeFileSync(path.join(here, "RESULTS.md"), md);
     mkdirSync(path.join(here, "results"), { recursive: true });

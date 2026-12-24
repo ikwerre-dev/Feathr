@@ -29,7 +29,7 @@ export function page(id) {
 </head><body><header><nav role="navigation">${nav}</nav></header>
 <main id="content"><h1>Fixture page ${id}</h1><article>${paras}</article>
 <table><thead><tr><th>#</th><th>Name</th><th>Value</th></tr></thead><tbody>${rows}</tbody></table>
-<ul id="items">${items}</ul></main><footer>Feathr benchmark fixture</footer></body></html>`;
+<ul id="items">${items}</ul></main><footer>Headless Chicken benchmark fixture</footer></body></html>`;
 }
 
 // The same list as `page()`, but rendered by JavaScript from embedded data,

@@ -1,6 +1,6 @@
 # Benchmarks
 
-Compares Feathr with [Lightpanda](https://github.com/lightpanda-io/browser)
+Compares Headless Chicken with [Lightpanda](https://github.com/lightpanda-io/browser)
 and headless Chromium on identical pages served from a local server.
 
 ```bash
