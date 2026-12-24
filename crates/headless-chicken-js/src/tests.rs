@@ -309,6 +309,63 @@ fn scripts_see_the_viewport() {
 }
 
 #[test]
+fn tee_branches_can_be_cancelled_or_read_together() {
+    let (_, report) = run(r##"<script>
+        const source = (log) => {
+            let n = 0;
+            return new ReadableStream({
+                pull(c) { ++n > 3 ? c.close() : c.enqueue(n); },
+                cancel(why) { log.push("stopped " + why.join("+")); },
+            });
+        };
+        const all = async (s) => { const got = []; for await (const v of s) got.push(v); return got.join(""); };
+        (async () => {
+            const log = [];
+            const [a, b] = source(log).tee();
+            console.log(await Promise.all([all(a), all(b)]));
+
+            // Next.js reads one branch and drops the other.
+            const [c, d] = source(log).tee();
+            const reader = c.getReader();
+            console.log((await reader.read()).value);
+            reader.cancel("enough");
+            console.log(await all(d), log.length);
+
+            const [e, f] = source(log).tee();
+            await Promise.all([e.cancel("e"), f.cancel("f")]);
+            console.log(log.join());
+
+            const [g, h] = new ReadableStream({ pull() { throw new Error("broken"); } }).tee();
+            for (const s of [g, h]) await all(s).catch((err) => console.log(err.message));
+
+            let later;
+            const slow = new ReadableStream({ start(c) { later = c; } });
+            const first = slow.getReader();
+            const waiting = first.read().catch((err) => console.log(err.name));
+            first.releaseLock();
+            await waiting;
+            later.enqueue("kept");
+            console.log((await slow.getReader().read()).value);
+        })();
+        </script>"##);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let lines: Vec<_> = report.console.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(
+        lines,
+        [
+            r#"["123","123"]"#,
+            "1",
+            "123 0",
+            "stopped e+f",
+            "broken",
+            "broken",
+            "TypeError",
+            "kept",
+        ]
+    );
+}
+
+#[test]
 fn data_and_nomodule_scripts_are_skipped() {
     let html = r##"<script type="application/ld+json">{}</script><script nomodule>x()</script>"##;
     assert!(!has_scripts(&Document::parse(html, None)));

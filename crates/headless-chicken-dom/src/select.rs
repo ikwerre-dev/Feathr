@@ -49,7 +49,7 @@ impl Selector {
         self.0
             .slice()
             .iter()
-            .any(|s| matching::matches_selector(s, 0, None, &el, &mut context))
+            .any(|s| matching::matches_selector(s, 0, None, el, &mut context))
     }
 }
 

@@ -29,7 +29,7 @@ pub(crate) fn contain_escapes(doc: &mut BaseDocument) {
         mutator.set_style_property(id, "isolation", "isolate");
     }
     drop(mutator);
-    doc.resolve(0.0);
+    doc.resolve_at_time_origin();
 }
 
 /// Collects the clips between `child` and its stacking context `root`.

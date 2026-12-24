@@ -159,7 +159,7 @@ fn probe_render_stages() {
         );
         let parse_t = t.elapsed();
         let t = Instant::now();
-        doc.resolve(0.0);
+        doc.resolve_at_time_origin();
         let resolve_t = t.elapsed();
         let h = doc
             .root_element()

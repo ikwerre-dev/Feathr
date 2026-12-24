@@ -34,7 +34,7 @@ html5ever = "0.40.1"
 memchr = "2.8.3"
 mimalloc = { version = "0.1.52", default-features = false }
 clap = { version = "4.6.10", features = ["derive"] }
-jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }
+jiff = { version = "1.1", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }
 rquickjs = { version = "0.15.0", features = ["loader"] }
 brotli = "9.1.3"
 brotli-decompressor = "6.4.0"
@@ -44,18 +44,18 @@ http = "1.5.0"
 http-body-util = "0.1.5"
 httpdate = "1.0.3"
 hyper = { version = "1.13.0", features = ["client", "http1", "http2"] }
-hyper-rustls = { version = "0.27.10", default-features = false, features = ["http1", "http2", "ring"] }
+hyper-rustls = { version = "0.27.10", default-features = false, features = ["http1", "http2", "aws-lc-rs"] }
 hyper-util = { version = "0.1.21", features = ["client-legacy", "http1", "http2", "tokio"] }
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
 webpki-roots = "1.0.12"
 precomputed-hash = "0.1.1"
-selectors = "0.41.0"
+selectors = "0.43.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
 tower = { version = "0.5.3", features = ["util"] }
-tower-http = { version = "0.6", default-features = false, features = ["fs"] }
+tower-http = { version = "0.7", default-features = false, features = ["fs"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 url = "2.5.9"

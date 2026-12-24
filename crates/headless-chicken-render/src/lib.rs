@@ -300,7 +300,7 @@ pub fn screenshot(
     let resources_ms = ms(resources_started.elapsed());
 
     let layout_started = Instant::now();
-    doc.resolve(0.0);
+    doc.resolve_at_time_origin();
     clips::contain_escapes(&mut doc);
     let (width, height) = if options.full_page {
         let root = doc.root_element();
