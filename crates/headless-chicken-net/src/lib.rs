@@ -264,15 +264,21 @@ impl Fetcher {
         let Some(budget) = &self.budget else {
             return Ok(());
         };
-        budget
-            .left
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-                left.checked_sub(bytes)
-            })
-            .map(|_| ())
-            .map_err(|_| FetchError::OverBudget {
-                limit: budget.limit,
-            })
+        let mut left = budget.left.load(Ordering::Relaxed);
+        while let Some(rest) = left.checked_sub(bytes) {
+            match budget.left.compare_exchange_weak(
+                left,
+                rest,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(now) => left = now,
+            }
+        }
+        Err(FetchError::OverBudget {
+            limit: budget.limit,
+        })
     }
 
     /// The same client introducing itself as a phone, unless the
