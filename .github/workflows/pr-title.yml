@@ -1,0 +1,23 @@
+name: PR title
+
+# Pull requests are squashed, so the title becomes the commit on main.
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions: {}
+
+jobs:
+  title:
+    name: PR title
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check for a Conventional Commits title
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          pattern='^(feat|fix|perf|docs|refactor|test|chore|build|ci|style|revert)(\([a-z0-9,-]+\))?!?: .+'
+          if [[ ! "$TITLE" =~ $pattern ]]; then
+            echo "::error::Use 'type(scope): summary', for example 'fix(js): keep focus on click'"
+            exit 1
+          fi
