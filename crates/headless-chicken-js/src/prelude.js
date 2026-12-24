@@ -1808,20 +1808,6 @@
     return loaded[name];
   }
   const automation = () => chunk("automation");
-  // Stand-ins for the classes in webapis.js. Constructing one loads the
-  // chunk; the stand-in's prototype then inherits the real one, so
-  // `instanceof` and subclasses work.
-  const lazyStubs = {};
-  function lazyClass(name, statics = []) {
-    const stub = function (...args) {
-      if (!new.target) throw new TypeError(`Failed to construct '${name}': use 'new'`);
-      return Reflect.construct(chunk("webapis")[name], args, new.target);
-    };
-    for (const s of statics) stub[s] = (...args) => chunk("webapis")[name][s](...args);
-    lazyStubs[name] = stub;
-    return stub;
-  }
-
   const [viewWidth, viewHeight, pixelRatio, phone] = F.viewport();
   const MEDIA_WORDS = {
     all: true,
@@ -1861,6 +1847,20 @@
       const [, prefix, rest] = /^\s*(?:(not|only)\s+)?(.*?)\s*$/s.exec(part);
       return rest.split(/\s+and\s+/).every(mediaCondition) !== (prefix === "not");
     });
+
+  // Stand-ins for the classes in webapis.js. Constructing one loads the
+  // chunk; the stand-in's prototype then inherits the real one, so
+  // `instanceof` and subclasses work.
+  const lazyStubs = {};
+  function lazyClass(name, statics = []) {
+    const stub = function (...args) {
+      if (!new.target) throw new TypeError(`Failed to construct '${name}': use 'new'`);
+      return Reflect.construct(chunk("webapis")[name], args, new.target);
+    };
+    for (const s of statics) stub[s] = (...args) => chunk("webapis")[name][s](...args);
+    lazyStubs[name] = stub;
+    return stub;
+  }
 
   const globals = {
     AbortController: lazyClass("AbortController"),

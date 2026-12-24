@@ -199,15 +199,6 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, state: Shared) -> Result<()> {
     native!("console", s, move |level: String, text: String| {
         s.borrow_mut().console(&level, &text);
     });
-    native!("baseUrl", s, move || -> String {
-        s.borrow()
-            .doc
-            .base_url()
-            .map_or_else(|| "about:blank".to_owned(), Url::to_string)
-    });
-    native!("userAgent", s, move || -> String {
-        s.borrow().user_agent.clone()
-    });
     // [width, height, pixel ratio, 1 for a phone].
     native!("viewport", s, move || -> Vec<f64> {
         let view = s.borrow().viewport;
@@ -217,6 +208,15 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, state: Shared) -> Result<()> {
             view.pixel_ratio.into(),
             view.mobile.into(),
         ]
+    });
+    native!("baseUrl", s, move || -> String {
+        s.borrow()
+            .doc
+            .base_url()
+            .map_or_else(|| "about:blank".to_owned(), Url::to_string)
+    });
+    native!("userAgent", s, move || -> String {
+        s.borrow().user_agent.clone()
     });
     native!("elapsed", s, move || -> f64 {
         s.borrow().started.elapsed().as_secs_f64() * 1000.0
