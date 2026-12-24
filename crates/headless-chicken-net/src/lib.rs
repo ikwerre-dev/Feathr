@@ -6,7 +6,7 @@
 //! total timeouts, and a maximum body size that is checked while streaming
 //! and again while decompressing (so compression bombs are rejected).
 //!
-//! TLS uses the `ring` provider with Mozilla's bundled root certificates.
+//! TLS uses the `aws-lc-rs` provider with Mozilla's bundled root certificates.
 //! Not touching the OS trust store keeps process start fast (no system
 //! security frameworks are loaded) and behaviour identical everywhere.
 
@@ -18,6 +18,7 @@ pub use cookies::{CookieJar, MAX_COOKIE_BYTES, MAX_COOKIES};
 
 use std::io::Read;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -103,6 +104,12 @@ pub enum FetchError {
         /// The configured limit.
         limit: usize,
     },
+    /// The page's downloads together exceeded [`Fetcher::with_budget`].
+    #[error("the page downloads more than {limit} bytes in total")]
+    OverBudget {
+        /// The page's allowance.
+        limit: usize,
+    },
     /// The response is not an HTML (or plain-text) document.
     #[error("response is not a document (content-type `{0}`)")]
     NotADocument(String),
@@ -178,6 +185,15 @@ pub struct Fetcher {
     config: Arc<FetchConfig>,
     cache: Option<Arc<cache::HttpCache>>,
     mobile: bool,
+    /// Bytes this client and its clones may still receive; see
+    /// [`Fetcher::with_budget`].
+    budget: Option<Arc<Budget>>,
+}
+
+/// A download allowance shared by the requests of one page.
+struct Budget {
+    limit: usize,
+    left: AtomicUsize,
 }
 
 impl std::fmt::Debug for Fetcher {
@@ -227,7 +243,36 @@ impl Fetcher {
             cache: (config.cache_bytes > 0)
                 .then(|| Arc::new(cache::HttpCache::new(config.cache_bytes))),
             mobile: false,
+            budget: None,
         })
+    }
+
+    /// The same client with an allowance of `limit` bytes for everything it
+    /// and its clones receive from now on, counted after decompression.
+    /// Requests that would exceed it fail with [`FetchError::OverBudget`].
+    #[must_use]
+    pub fn with_budget(&self, limit: usize) -> Self {
+        let mut limited = self.clone();
+        limited.budget = Some(Arc::new(Budget {
+            limit,
+            left: AtomicUsize::new(limit),
+        }));
+        limited
+    }
+
+    fn spend(&self, bytes: usize) -> Result<(), FetchError> {
+        let Some(budget) = &self.budget else {
+            return Ok(());
+        };
+        budget
+            .left
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(bytes)
+            })
+            .map(|_| ())
+            .map_err(|_| FetchError::OverBudget {
+                limit: budget.limit,
+            })
     }
 
     /// The same client introducing itself as a phone, unless the
@@ -352,6 +397,7 @@ impl Fetcher {
 
         if let Some(entry) = cached.as_ref().filter(|e| e.is_fresh()) {
             check_document(document_only, entry.content_type.as_deref())?;
+            self.spend(entry.body.len())?;
             return Ok(from_entry(entry, started));
         }
         let validators = cached
@@ -372,6 +418,7 @@ impl Fetcher {
                 (Some(cache), Some(entry)) => {
                     cache.revalidated(key, &meta);
                     check_document(document_only, entry.content_type.as_deref())?;
+                    self.spend(entry.body.len())?;
                     Ok(from_entry(&entry, started))
                 }
                 // A 304 without a cached copy: the server ignored our (absent)
@@ -527,7 +574,7 @@ impl Fetcher {
                 .and_then(|v| v.to_str().ok())
                 .map(|v| v.trim().to_ascii_lowercase());
 
-            let mut raw = Vec::with_capacity(declared.unwrap_or(64 * 1024).min(limit));
+            let mut raw = Vec::with_capacity(declared.unwrap_or(64 * 1024).min(1024 * 1024));
             let mut body = response.into_body();
             while let Some(frame) = body.frame().await {
                 let frame = frame.map_err(|e| FetchError::Http(error_chain(&e)))?;
@@ -535,11 +582,14 @@ impl Fetcher {
                     if raw.len() + data.len() > limit {
                         return Err(FetchError::TooLarge { limit });
                     }
+                    self.spend(data.len())?;
                     raw.extend_from_slice(&data);
                 }
             }
 
+            let received = raw.len();
             let body = decode(raw, encoding.as_deref(), limit)?;
+            self.spend(body.len().saturating_sub(received))?;
             return Ok(Fetched::Full(
                 RawResponse {
                     url: current,
@@ -739,6 +789,26 @@ mod tests {
         assert!(res.body.contains("Headless Chicken fixture"));
         assert_eq!(res.bytes, res.body.len());
         assert!(res.content_type.unwrap().starts_with("text/html"));
+    }
+
+    #[tokio::test]
+    async fn a_budget_covers_everything_a_page_downloads() {
+        let server = FixtureServer::start().await;
+        let url = server.url("/article");
+        let size = fetcher().get_bytes(&url).await.unwrap().body.len();
+        let page = fetcher().with_budget(size * 2 + 1);
+        for _ in 0..2 {
+            page.clone().get_bytes(&url).await.unwrap();
+        }
+        let err = page.get_bytes(&url).await.unwrap_err();
+        assert!(matches!(err, FetchError::OverBudget { .. }), "{err}");
+        // Files from the cache count too.
+        let cached = server.url("/cache/fresh");
+        let size = fetcher().get_bytes(&cached).await.unwrap().body.len();
+        let page = fetcher().with_budget(size);
+        page.get_bytes(&cached).await.unwrap();
+        assert!(page.get_bytes(&cached).await.is_err());
+        assert!(page.with_budget(size).get_bytes(&cached).await.is_ok());
     }
 
     #[tokio::test]

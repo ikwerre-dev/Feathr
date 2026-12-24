@@ -533,11 +533,7 @@ impl Driver {
             } => {
                 let page = self.page()?;
                 let doc = page.js.document();
-                let mut matches = BTreeMap::new();
-                for selector in selectors {
-                    let found = doc.select(&selector)?;
-                    matches.insert(selector, found);
-                }
+                let matches = crate::report::select_all(&doc, &selectors)?;
                 Ok(Outcome {
                     result: StepResult {
                         matches: Some(matches),

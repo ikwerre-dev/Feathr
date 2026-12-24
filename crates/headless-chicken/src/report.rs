@@ -2,10 +2,12 @@
 
 use std::collections::BTreeMap;
 
-use headless_chicken_dom::{ElementData, Link};
+use headless_chicken_dom::{Document, DomError, ElementData, Link, MAX_SELECTED_BYTES};
 use headless_chicken_js::{JsReport, Wait};
 use headless_chicken_signature::Signature;
 use serde::{Deserialize, Serialize};
+
+use crate::Error;
 
 /// What to extract from a page.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -163,4 +165,30 @@ pub struct ScreenshotResult {
     /// paint and encode did not.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub cached: bool,
+}
+
+/// Most selectors one extraction may ask for.
+pub const MAX_SELECTORS: usize = 100;
+
+/// The elements matching each selector, within one size limit for all.
+pub(crate) fn select_all(
+    doc: &Document,
+    selectors: &[String],
+) -> Result<BTreeMap<String, Vec<ElementData>>, Error> {
+    if selectors.len() > MAX_SELECTORS {
+        return Err(Error::InvalidRequest(format!(
+            "at most {MAX_SELECTORS} selectors at once"
+        )));
+    }
+    let mut size = 0;
+    let mut matches = BTreeMap::new();
+    for selector in selectors {
+        let found = doc.select(selector)?;
+        size += found.iter().map(|el| el.text.len()).sum::<usize>();
+        if size > MAX_SELECTED_BYTES {
+            return Err(DomError::TooLarge(selector.clone()).into());
+        }
+        matches.insert(selector.clone(), found);
+    }
+    Ok(matches)
 }

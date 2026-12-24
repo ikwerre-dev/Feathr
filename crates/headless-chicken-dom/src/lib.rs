@@ -30,9 +30,17 @@ use crate::select::Selector;
 use crate::tree::{Data, Edge, Element, Tree};
 
 pub use mutate::NodeKind;
+pub use serialize::Limits;
 pub use tree::NodeId;
 
-/// Elements whose text content is never visible to a user.
+/// Most memory one document may use, in bytes. The rest of a page that
+/// parses to more is ignored, and scripts that build more are stopped.
+pub const MAX_DOM_BYTES: usize = 128 * 1024 * 1024;
+
+/// Most text [`Document::select`] goes through, in bytes. Elements inside each
+/// other repeat their text, so a match can be far larger than the page.
+pub const MAX_SELECTED_BYTES: usize = 32 * 1024 * 1024;
+
 /// Elements whose text is never visible.
 fn is_invisible(el: &Element) -> bool {
     matches!(
@@ -69,6 +77,10 @@ pub enum DomError {
         /// Human-readable parser message.
         reason: String,
     },
+    /// The matching elements have more text together than
+    /// [`MAX_SELECTED_BYTES`].
+    #[error("the elements matching `{0}` are too large together; use a narrower selector")]
+    TooLarge(String),
 }
 
 /// An element matched by a query, detached from the tree.
@@ -142,6 +154,12 @@ impl Document {
         serialize::serialize(&self.tree, NodeId::ROOT, false)
     }
 
+    /// The document as HTML to draw: cut to `limits`, without scripts and
+    /// comments.
+    pub fn to_drawable_html(&self, limits: Limits) -> String {
+        serialize::serialize_for_drawing(&self.tree, limits)
+    }
+
     /// The base URL links are resolved against, if any.
     pub fn base_url(&self) -> Option<&Url> {
         self.base_url.as_ref()
@@ -157,11 +175,17 @@ impl Document {
     /// Returns every element matching a CSS selector, in document order.
     pub fn select(&self, css: &str) -> Result<Vec<ElementData>, DomError> {
         let selector = parse_selector(css)?;
-        Ok(self
-            .matching(&selector, NodeId::ROOT, None, false)
+        let mut size = 0;
+        self.matching(&selector, NodeId::ROOT, None, false)
             .into_iter()
-            .map(|id| self.element_data(id))
-            .collect())
+            .map(|id| {
+                let element = self.element_data(id, &mut size);
+                if size > MAX_SELECTED_BYTES {
+                    return Err(DomError::TooLarge(css.to_owned()));
+                }
+                Ok(element)
+            })
+            .collect()
     }
 
     /// Returns the first element matching a CSS selector.
@@ -170,7 +194,7 @@ impl Document {
         Ok(self
             .matching(&selector, NodeId::ROOT, None, true)
             .first()
-            .map(|id| self.element_data(*id)))
+            .map(|id| self.element_data(*id, &mut 0)))
     }
 
     /// Counts the elements matching a CSS selector without materializing them.
@@ -277,7 +301,8 @@ impl Document {
         }
     }
 
-    fn element_data(&self, id: NodeId) -> ElementData {
+    /// Adds the bytes it went through to `size`.
+    fn element_data(&self, id: NodeId, size: &mut usize) -> ElementData {
         let Some(el) = self.tree.element(id) else {
             return ElementData {
                 tag: String::new(),
@@ -285,9 +310,18 @@ impl Document {
                 attrs: BTreeMap::new(),
             };
         };
+        *size += el
+            .attrs
+            .iter()
+            .map(|a| self.tree.str(&a.value).len())
+            .sum::<usize>();
+        let text = self
+            .tree
+            .subtree_text(id)
+            .inspect(|text| *size += text.len());
         ElementData {
             tag: el.local().to_owned(),
-            text: collapse_whitespace(self.tree.subtree_text(id)),
+            text: collapse_whitespace(text),
             attrs: el
                 .attrs
                 .iter()
@@ -509,5 +543,53 @@ mod tests {
         let d = Document::parse("<p>a</p><p>b</p>", None);
         // html, head, body, p, p
         assert_eq!(d.element_count(), 5);
+    }
+
+    #[test]
+    fn hostile_documents_are_cut_instead_of_taking_forever() {
+        // Never closed: without a budget this takes time quadratic in depth.
+        let deep = Document::parse(&"<div>".repeat(300_000), None);
+        assert!(deep.element_count() > 1_000);
+        let wide = Document::parse(&"<p>".repeat(3_000_000), None);
+        assert!(wide.memory_used() < MAX_DOM_BYTES + 1024 * 1024);
+        assert!(wide.element_count() > 100_000);
+        let attrs: String = (0..50_000).map(|i| format!(" a{i}=1")).collect();
+        let doc = Document::parse(&format!("<p{attrs}>text</p><i>after</i>"), None);
+        assert_eq!(doc.select("p").unwrap()[0].attrs.len(), 4096);
+        assert_eq!(doc.count("i").unwrap(), 1);
+    }
+
+    #[test]
+    fn nested_matches_cannot_multiply_a_page_without_limit() {
+        let html = "<div>".repeat(2_000) + &"x".repeat(100_000);
+        let doc = Document::parse(&html, None);
+        assert!(matches!(doc.select("div"), Err(DomError::TooLarge(_))));
+        assert_eq!(
+            doc.select_first("div").unwrap().unwrap().text.len(),
+            100_000
+        );
+    }
+
+    #[test]
+    fn drawable_html_is_bounded_and_keeps_what_shows() {
+        let limits = Limits {
+            depth: 5,
+            nodes: 12,
+            text: 20,
+        };
+        let page = Document::parse(
+            "<style>p{color:red}</style><script>secret()</script><!--note-->\
+             <div><div><div><div>deep</div></div></div></div><p>last é</p>",
+            None,
+        );
+        let html = page.to_drawable_html(limits);
+        assert!(html.contains("p{color:red}") && html.contains("<script></script>"));
+        assert!(!html.contains("secret") && !html.contains("note"));
+        assert!(html.contains("<div><div><div>deep</div></div></div>"));
+        let long = Document::parse(&format!("<p>{}</p>", "é".repeat(50)), None);
+        assert!(long.to_drawable_html(limits).contains("<p>éééééééééé</p>"));
+        let many = Document::parse(&"<b><i>x</i></b>".repeat(9), None);
+        // Elements inside formatting elements count more than once.
+        assert_eq!(many.to_drawable_html(limits).matches("<b>").count(), 3);
     }
 }

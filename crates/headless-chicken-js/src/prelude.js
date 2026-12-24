@@ -248,6 +248,7 @@
     }
   }
 
+  let consoleLines = 0;
   function reportError(e) {
     F.console("error", e && e.stack ? `${e}\n${e.stack}` : String(e));
   }
@@ -2106,7 +2107,11 @@
     console: Object.fromEntries(
       ["log", "info", "warn", "error", "debug", "trace", "dir", "table"].map((level) => [
         level,
-        (...args) => F.console(["trace", "dir", "table"].includes(level) ? "log" : level, fmt(args)),
+        (...args) => {
+          // Reports keep 200 lines; formatting more would be wasted work.
+          if (++consoleLines > 200) return;
+          F.console(["trace", "dir", "table"].includes(level) ? "log" : level, fmt(args));
+        },
       ]),
     ),
     setTimeout: (fn, ms, ...args) => addTimer(fn, ms, args, false),

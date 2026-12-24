@@ -37,6 +37,14 @@ impl Str {
     pub(crate) fn owned(s: &str) -> Self {
         Self::Owned(s.into())
     }
+
+    /// Bytes held outside the arena.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Arena { .. } => 0,
+            Self::Owned(s) => s.len(),
+        }
+    }
 }
 
 /// An attribute: qualified name and value.
@@ -75,6 +83,20 @@ pub(crate) enum Data {
     Element(Element),
 }
 
+impl Data {
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Document | Self::Fragment => 0,
+            Self::Doctype(s) | Self::Text(s) | Self::Comment(s) => s.heap_bytes(),
+            Self::Element(el) => el
+                .attrs
+                .iter()
+                .map(|a| size_of::<Attr>() + a.value.heap_bytes())
+                .sum(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Node {
     parent: u32,
@@ -97,6 +119,9 @@ pub(crate) enum Edge {
 pub(crate) struct Tree {
     nodes: Vec<Node>,
     text: String,
+    /// Bytes held outside `nodes` and `text`: attribute lists and owned
+    /// strings.
+    heap: usize,
 }
 
 fn link(raw: u32) -> Option<NodeId> {
@@ -110,6 +135,7 @@ impl Tree {
         let mut tree = Self {
             nodes: Vec::with_capacity(input_len / 32 + 16),
             text: String::with_capacity(input_len / 2),
+            heap: 0,
         };
         tree.orphan(Data::Document);
         tree
@@ -147,6 +173,16 @@ impl Tree {
 
     pub(crate) fn contains(&self, id: NodeId) -> bool {
         id.index() < self.nodes.len()
+    }
+
+    /// Approximate memory in use, in bytes.
+    pub(crate) fn bytes(&self) -> usize {
+        self.nodes.len() * size_of::<Node>() + self.text.len() + self.heap
+    }
+
+    /// Records that `added` bytes replaced `freed` outside the arena.
+    pub(crate) fn account(&mut self, added: usize, freed: usize) {
+        self.heap = (self.heap + added).saturating_sub(freed);
     }
 
     // --- strings -----------------------------------------------------------
@@ -203,6 +239,7 @@ impl Tree {
     /// Adds a detached node.
     pub(crate) fn orphan(&mut self, data: Data) -> NodeId {
         let id = NodeId(self.nodes.len() as u32);
+        self.heap += data.heap_bytes();
         self.nodes.push(Node {
             parent: NIL,
             first: NIL,

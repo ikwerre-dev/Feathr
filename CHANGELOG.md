@@ -103,6 +103,16 @@ All notable changes to this project are documented here. The format follows
 - `mimalloc` allocator; prelude bytecode cache; JS and render engines capped
   at the core count.
 
+### Security
+- Limits for pages that try to use up the machine they are opened on: 128 MB
+  per document, 64 MB of downloads per page besides its HTML, 50 million image
+  pixels and 32 MB per WOFF font in screenshots, 100 selectors and 32 MB of
+  text per extraction, and a parsing budget for tags that are never closed.
+  Errors are cut to 2 KB like console lines.
+- Screenshots are drawn on a thread of their own, up to 512 levels deep and
+  150,000 nodes. Nesting could overflow the stack and end the process.
+- A `max-age` too large for a date made the request fail.
+
 ### Fixed
 - `ReadableStream.tee()` kept writing to a branch the page had cancelled, and
   failed with "The stream is closed". Next.js sites such as leerob.com then

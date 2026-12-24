@@ -13,7 +13,8 @@
 //!
 //! Every run is bounded: memory limit, stack limit, wall-clock budget
 //! (enforced inside the interpreter, so `while (true) {}` is stopped),
-//! timer count, virtual-time horizon and number of network loads.
+//! timer count, virtual-time horizon, number of network loads and size of the
+//! document.
 
 mod bindings;
 mod modules;
@@ -24,7 +25,7 @@ use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use headless_chicken_dom::{Document, NodeId};
+use headless_chicken_dom::{Document, MAX_DOM_BYTES, NodeId};
 use rquickjs::{CatchResultExt, Context, Function, Module, Runtime};
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -58,6 +59,10 @@ pub trait ResourceLoader {
     fn start(&mut self, _id: u32, _request: &PageRequest) -> bool {
         false
     }
+
+    /// Called when a page kept open gets a new action, whose downloads count
+    /// against a fresh allowance.
+    fn renew(&mut self) {}
 
     /// Waits up to `timeout` for a request accepted by
     /// [`start`](Self::start) to finish, in whatever order they do.
@@ -239,6 +244,21 @@ pub struct JsReport {
 
 const MAX_CONSOLE_LINES: usize = 200;
 const MAX_ERRORS: usize = 50;
+/// Longest console line or error message kept, in bytes.
+const MAX_MESSAGE_BYTES: usize = 2048;
+
+/// A copy of `text` cut to [`MAX_MESSAGE_BYTES`]. Shortening the string
+/// itself would keep all of its memory.
+fn clip(text: &str) -> String {
+    if text.len() <= MAX_MESSAGE_BYTES {
+        return text.to_owned();
+    }
+    let mut cut = MAX_MESSAGE_BYTES;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}…", &text[..cut])
+}
 
 /// The external scripts a page will run or asks to preload, so a caller can
 /// start downloading them, all at once, before the engine asks for each in
@@ -512,26 +532,23 @@ impl State {
 
     pub(crate) fn console(&mut self, level: &str, text: &str) {
         if self.report.console.len() < MAX_CONSOLE_LINES {
-            let mut text = text.to_owned();
-            if text.len() > 2048 {
-                let mut cut = 2048;
-                while !text.is_char_boundary(cut) {
-                    cut -= 1;
-                }
-                text.truncate(cut);
-                text.push('…');
-            }
             self.report.console.push(ConsoleLine {
-                level: level.to_owned(),
-                text,
+                level: clip(level),
+                text: clip(text),
             });
         }
     }
 
     pub(crate) fn error(&mut self, message: String) {
         if self.report.errors.len() < MAX_ERRORS {
-            self.report.errors.push(message);
+            self.report.errors.push(clip(&message));
         }
+    }
+
+    /// Whether the document can grow by `bytes`. The engine's memory limit
+    /// does not cover the document, which lives outside its heap.
+    pub(crate) fn has_room(&self, bytes: usize) -> bool {
+        self.doc.memory_used().saturating_add(bytes) <= MAX_DOM_BYTES
     }
 
     /// Queues a script the page inserted, and starts downloading it: pages
@@ -868,6 +885,7 @@ impl JsPage {
         let mut st = self.state.borrow_mut();
         st.network_left = self.config.network_budget;
         st.loads_left = self.config.max_loads;
+        st.loader.renew();
         st.timer_limit = st.report.timers_run + self.config.max_timers;
     }
 

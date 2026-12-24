@@ -14,6 +14,15 @@ use crate::State;
 
 type Shared = Rc<RefCell<State>>;
 
+/// Fails a call that would make the document outgrow its limit.
+fn check_room(ctx: &Ctx<'_>, state: &State, bytes: usize) -> Result<()> {
+    if state.has_room(bytes) {
+        Ok(())
+    } else {
+        Err(Exception::throw_range(ctx, "the document is too large"))
+    }
+}
+
 pub(crate) fn install<'js>(ctx: &Ctx<'js>, state: Shared) -> Result<()> {
     let api = Object::new(ctx.clone())?;
 
@@ -62,11 +71,16 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, state: Shared) -> Result<()> {
             .map(|id| st.doc.text_content(id))
             .unwrap_or_default()
     });
-    native!("setText", s, move |h: u32, text: String| {
+    native!("setText", s, move |ctx: Ctx<'js>,
+                                h: u32,
+                                text: String|
+          -> Result<()> {
         let mut st = s.borrow_mut();
+        check_room(&ctx, &st, text.len())?;
         if let Some(id) = st.node(h) {
             st.doc.set_text_content(id, &text);
         }
+        Ok(())
     });
     native!("attr", s, move |h: u32, name: String| -> Option<String> {
         let st = s.borrow();
@@ -80,11 +94,17 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, state: Shared) -> Result<()> {
             .map(|id| st.doc.attribute_names(id))
             .unwrap_or_default()
     });
-    native!("setAttr", s, move |h: u32, name: String, value: String| {
+    native!("setAttr", s, move |ctx: Ctx<'js>,
+                                h: u32,
+                                name: String,
+                                value: String|
+          -> Result<()> {
         let mut st = s.borrow_mut();
+        check_room(&ctx, &st, name.len() + value.len())?;
         if let Some(id) = st.node(h) {
             st.doc.set_attribute(id, &name, &value);
         }
+        Ok(())
     });
     native!("removeAttr", s, move |h: u32, name: String| {
         let mut st = s.borrow_mut();
@@ -92,20 +112,29 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, state: Shared) -> Result<()> {
             st.doc.remove_attribute(id, &name);
         }
     });
-    native!("create", s, move |tag: String| -> u32 {
+    native!("create", s, move |ctx: Ctx<'js>,
+                               tag: String|
+          -> Result<u32> {
         let mut st = s.borrow_mut();
+        check_room(&ctx, &st, tag.len())?;
         let id = st.doc.create_element(&tag);
-        st.handle(id)
+        Ok(st.handle(id))
     });
-    native!("createText", s, move |text: String| -> u32 {
+    native!("createText", s, move |ctx: Ctx<'js>,
+                                   text: String|
+          -> Result<u32> {
         let mut st = s.borrow_mut();
+        check_room(&ctx, &st, text.len())?;
         let id = st.doc.create_text(&text);
-        st.handle(id)
+        Ok(st.handle(id))
     });
-    native!("createComment", s, move |text: String| -> u32 {
+    native!("createComment", s, move |ctx: Ctx<'js>,
+                                      text: String|
+          -> Result<u32> {
         let mut st = s.borrow_mut();
+        check_room(&ctx, &st, text.len())?;
         let id = st.doc.create_comment(&text);
-        st.handle(id)
+        Ok(st.handle(id))
     });
     native!("insert", s, move |parent: u32,
                                child: u32,
@@ -132,12 +161,20 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, state: Shared) -> Result<()> {
             st.doc.detach(id);
         }
     });
-    native!("clone", s, move |h: u32, deep: bool| -> u32 {
+    native!("clone", s, move |ctx: Ctx<'js>,
+                              h: u32,
+                              deep: bool|
+          -> Result<u32> {
         let mut st = s.borrow_mut();
-        match st.node(h).and_then(|id| st.doc.clone_node(id, deep)) {
-            Some(copy) => st.handle(copy),
-            None => 0,
-        }
+        // The copy is at most as large as the document is now.
+        let most = if deep { st.doc.memory_used() } else { 0 };
+        check_room(&ctx, &st, most)?;
+        Ok(
+            match st.node(h).and_then(|id| st.doc.clone_node(id, deep)) {
+                Some(copy) => st.handle(copy),
+                None => 0,
+            },
+        )
     });
     native!("innerHTML", s, move |h: u32| -> String {
         let st = s.borrow();
@@ -151,11 +188,16 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, state: Shared) -> Result<()> {
             .map(|id| st.doc.outer_html(id))
             .unwrap_or_default()
     });
-    native!("setInnerHTML", s, move |h: u32, html: String| {
+    native!("setInnerHTML", s, move |ctx: Ctx<'js>,
+                                     h: u32,
+                                     html: String|
+          -> Result<()> {
         let mut st = s.borrow_mut();
+        check_room(&ctx, &st, html.len())?;
         if let Some(id) = st.node(h) {
             st.doc.set_inner_html(id, &html);
         }
+        Ok(())
     });
     native!("query", s, move |ctx: Ctx<'js>,
                               root: u32,

@@ -10,7 +10,7 @@ use selectors::matching::SelectorCaches;
 use crate::select::Selector;
 use crate::sink;
 use crate::tree::{Attr, Data, Element, NodeId, Str};
-use crate::{Document, DomError, parse_selector};
+use crate::{Document, DomError, MAX_DOM_BYTES, parse_selector};
 
 /// The DOM `nodeType` of a node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +31,13 @@ pub enum NodeKind {
 }
 
 impl Document {
+    /// Approximate memory the page uses, in bytes. Removed nodes count too:
+    /// scripts may still hold them. Callers that let untrusted code change
+    /// a document should stop it at [`MAX_DOM_BYTES`].
+    pub fn memory_used(&self) -> usize {
+        self.tree.bytes()
+    }
+
     /// The id of the document node (the tree root).
     pub fn document_id(&self) -> NodeId {
         NodeId::ROOT
@@ -90,7 +97,9 @@ impl Document {
     pub fn set_text_content(&mut self, id: NodeId, text: &str) {
         match self.tree.data_mut(id) {
             Some(Data::Text(s) | Data::Comment(s)) => {
+                let freed = s.heap_bytes();
                 *s = Str::owned(text);
+                self.tree.account(text.len(), freed);
                 return;
             }
             Some(_) => {}
@@ -123,13 +132,20 @@ impl Document {
         let Some(el) = self.tree.element_mut(id) else {
             return;
         };
-        match el.attrs.iter_mut().find(|a| *a.name.local == *name) {
-            Some(attr) => attr.value = Str::owned(value),
-            None => el.attrs.push(Attr {
-                name: QualName::new(None, ns!(), LocalName::from(name)),
-                value: Str::owned(value),
-            }),
-        }
+        let (added, freed) = match el.attrs.iter_mut().find(|a| *a.name.local == *name) {
+            Some(attr) => {
+                let old = std::mem::replace(&mut attr.value, Str::owned(value));
+                (value.len(), old.heap_bytes())
+            }
+            None => {
+                el.attrs.push(Attr {
+                    name: QualName::new(None, ns!(), LocalName::from(name)),
+                    value: Str::owned(value),
+                });
+                (size_of::<Attr>() + value.len(), 0)
+            }
+        };
+        self.tree.account(added, freed);
     }
 
     /// Removes an attribute.
@@ -244,7 +260,9 @@ impl Document {
         } else {
             context
         };
-        let (fragment, holder) = sink::parse_fragment(html, context);
+        // Its nodes are held twice while they are copied over.
+        let room = MAX_DOM_BYTES.saturating_sub(self.tree.bytes()) / 2;
+        let (fragment, holder) = sink::parse_fragment(html, context, room);
         let Some(holder) = holder else { return };
         for child in fragment.children(holder).collect::<Vec<_>>() {
             if let Some(copy) = self.tree.copy_subtree(Some(&fragment), child) {

@@ -1,6 +1,5 @@
 //! The browser: shared fetcher, concurrency limit, plan cache and JS engine.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -513,10 +512,7 @@ impl Browser {
     fn build_report(&self, page: &Page, extract: &Extract) -> Result<PageReport, Error> {
         let started = Instant::now();
         let doc = &page.content.document;
-        let mut matches = BTreeMap::new();
-        for selector in &extract.selectors {
-            matches.insert(selector.clone(), doc.select(selector)?);
-        }
+        let matches = crate::report::select_all(doc, &extract.selectors)?;
         let plan = self
             .inner
             .plans
@@ -612,6 +608,16 @@ mod tests {
     #[tokio::test]
     async fn invalid_inputs_have_stable_codes() {
         let b = browser();
+        let server = FixtureServer::start().await;
+        let extract = Extract {
+            selectors: vec!["p".into(); crate::report::MAX_SELECTORS + 1],
+            ..Default::default()
+        };
+        let err = b
+            .report(server.url("/article").as_str(), &extract)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "invalid_request");
         let err = b.open("not a url").await.unwrap_err();
         assert_eq!(err.code(), "invalid_url");
 

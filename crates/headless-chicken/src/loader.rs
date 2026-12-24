@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use headless_chicken_dom::Document;
+use headless_chicken_dom::{Document, Limits};
 use headless_chicken_js::{PageRequest, PageResponse, ResourceLoader};
 use headless_chicken_net::{FetchError, Fetcher, RawResponse};
 use tokio::runtime::Handle;
@@ -12,6 +12,19 @@ use url::Url;
 
 /// Most downloads started ahead of time for one page.
 const MAX_PRELOADS: usize = 96;
+
+/// Most bytes one page may download besides its HTML: scripts, `fetch`
+/// answers, stylesheets, images and fonts together.
+const MAX_PAGE_BYTES: usize = 64 * 1024 * 1024;
+
+/// What the renderer gets to draw. It works recursively (512 is also how
+/// deep Chromium nests elements when parsing) and needs a few KB for every
+/// node, so a page far beyond any real one is drawn as far as this goes.
+const DRAWN: Limits = Limits {
+    depth: 512,
+    nodes: 150_000,
+    text: 1024 * 1024,
+};
 
 /// Downloads started before anything asked for them, so files the page is
 /// known to need arrive in parallel. Dropping it cancels the rest.
@@ -24,7 +37,7 @@ pub(crate) struct Preloads {
 impl Preloads {
     pub(crate) fn new(fetcher: Fetcher, runtime: Handle) -> Self {
         Self {
-            fetcher,
+            fetcher: fetcher.with_budget(MAX_PAGE_BYTES),
             runtime,
             tasks: HashMap::new(),
         }
@@ -106,7 +119,7 @@ pub(crate) fn render_html(doc: &Document) -> String {
         .collect();
     let filtered = find("[style*='blur(0px)']");
     if fields.is_empty() && filtered.is_empty() {
-        return doc.to_html();
+        return doc.to_drawable_html(DRAWN);
     }
     let mut copy = doc.clone();
     for id in filtered {
@@ -130,7 +143,7 @@ pub(crate) fn render_html(doc: &Document) -> String {
             copy.set_text_content(id, text);
         }
     }
-    copy.to_html()
+    copy.to_drawable_html(DRAWN)
 }
 
 /// Loads page subresources from the JavaScript thread by blocking on the
@@ -168,6 +181,10 @@ impl ResourceLoader for NetLoader {
 
     fn prefetch(&mut self, urls: &[Url]) {
         self.preloads.start(urls.iter().cloned());
+    }
+
+    fn renew(&mut self) {
+        self.preloads.fetcher = self.preloads.fetcher.with_budget(MAX_PAGE_BYTES);
     }
 
     fn start(&mut self, id: u32, request: &PageRequest) -> bool {

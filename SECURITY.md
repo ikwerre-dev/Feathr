@@ -38,11 +38,14 @@ server-side fetcher:
   cannot drive a local Headless Chicken server from your browser. Do not add a
   permissive CORS layer.
 - Built-in limits: http/https only, request timeout, redirect limit, 10 MiB
-  body cap (enforced after decompression too), 1000 URLs per batch, bounded
-  plan cache, 128 subresources per screenshot. Lower them for untrusted
+  body cap (enforced after decompression too), 128 MiB per parsed document,
+  1000 URLs per batch, bounded plan cache, 128 subresources and 50 million
+  image pixels per screenshot. Lower them for untrusted
   workloads.
 - Page JavaScript runs in a QuickJS sandbox with no file system or process
   access, a 64 MiB heap limit, a stack limit, a 3 s wall-clock budget that
-  interrupts runaway loops, and at most 64 network loads per page. Scripts
+  interrupts runaway loops, and at most 64 network loads and 64 MiB of
+  downloads per page. The time budget is checked between operations, so a
+  page can overrun it: also give the container a CPU limit. Scripts
   can make GET requests to any http(s) URL through `fetch`/XHR, so the
   network guidance above applies to them too.

@@ -125,8 +125,13 @@ fn preprocess(input: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// Tokenizes `input` into `sink`, then signals the end of the document.
-pub(crate) fn tokenize<S: TokenSink>(sink: &S, input: &str, start: Start) {
+/// Most attributes kept per tag; the rest are ignored. Each one is compared
+/// with those before it, so without a limit a single tag could take minutes.
+const MAX_ATTRIBUTES: usize = 4096;
+
+/// Tokenizes `input` into `sink`, then signals the end of the document. Ends
+/// early once `stop` returns true, which is asked after every tag.
+pub(crate) fn tokenize<S: TokenSink>(sink: &S, input: &str, start: Start, stop: impl Fn() -> bool) {
     let input = preprocess(input);
     let mut tokenizer = Tokenizer {
         sink,
@@ -160,7 +165,7 @@ pub(crate) fn tokenize<S: TokenSink>(sink: &S, input: &str, start: Start) {
         temp: String::new(),
         names: NameCache::default(),
     };
-    tokenizer.run();
+    tokenizer.run(stop);
     sink.end();
 }
 
@@ -368,6 +373,9 @@ impl<S: TokenSink> Tokenizer<'_, S> {
             return;
         }
         self.in_attr = false;
+        if self.attrs.len() >= MAX_ATTRIBUTES {
+            return;
+        }
         let name = self.names.get(&self.attr_name);
         if self.attrs.iter().any(|a| a.name.local == name) {
             self.had_duplicate_attributes = true;
@@ -579,9 +587,12 @@ impl<S: TokenSink> Tokenizer<'_, S> {
 
     // ---- the state machine ----------------------------------------------
 
-    fn run(&mut self) {
+    fn run(&mut self, stop: impl Fn() -> bool) {
         while self.pos < self.input.len() {
             self.step();
+            if self.state == State::Data && stop() {
+                break;
+            }
         }
         self.eof();
     }
@@ -1430,7 +1441,7 @@ mod tests {
     }
 
     fn check_fragment(html: &str, context: &QualName) {
-        let (tree, holder) = sink::parse_fragment(html, context.clone());
+        let (tree, holder) = sink::parse_fragment(html, context.clone(), usize::MAX);
         let (ref_tree, ref_holder) = reference::parse_fragment(html, context.clone());
         let ours = holder.map(|h| dump(&tree, h));
         let theirs = ref_holder.map(|h| dump(&ref_tree, h));

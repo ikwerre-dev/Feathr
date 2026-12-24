@@ -1164,3 +1164,24 @@ fn requests_overlap_and_network_waits_are_not_script_time() {
     assert!(!report.timed_out);
     assert_eq!(report.network_loads, 4);
 }
+
+#[test]
+fn documents_and_messages_cannot_grow_without_limit() {
+    let (doc, report) = run(r#"<p id=out></p><script>
+        const chunk = "x".repeat(4e6), kept = [];
+        try {
+            for (;;) {
+                const p = document.createElement("p");
+                p.textContent = chunk;
+                document.body.append(p);
+            }
+        } catch (e) { console.log(e.name); }
+        try { for (;;) document.body.append(document.body.cloneNode(true)); }
+        catch (e) { console.log(e.name); }
+        throw new Error("y".repeat(5000));
+    </script>"#);
+    let lines: Vec<_> = report.console.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(lines, ["RangeError", "RangeError"]);
+    assert!(doc.memory_used() <= headless_chicken_dom::MAX_DOM_BYTES);
+    assert!(report.errors[0].len() < 2100, "{}", report.errors[0].len());
+}
