@@ -103,16 +103,6 @@ All notable changes to this project are documented here. The format follows
 - `mimalloc` allocator; prelude bytecode cache; JS and render engines capped
   at the core count.
 
-- `headless-chicken serve` refuses requests other websites make through a
-  visitor's browser, and on a loopback address requests for any other host
-  name (unless a proxy option is set). Session ids come from the operating
-  system's random generator.
-- With `--rate-limit`, each client address has at most 3 sessions and only
-  gets back plans it stored itself, and a run costs one more request for every
-  ten steps. Plans are limited to 16 KB.
-- Responses carry `nosniff`, framing and referrer headers, the website has a
-  content security policy, and its hashed assets are cached for a year.
-
 ### Fixed
 - `ReadableStream.tee()` kept writing to a branch the page had cancelled, and
   failed with "The stream is closed". Next.js sites such as leerob.com then
@@ -134,6 +124,15 @@ All notable changes to this project are documented here. The format follows
   by bytes (`screenshot_cache_bytes`, 32 MB) instead of entry count only.
 - Lint failures in the strip-rendering and screenshot-cache commits that
   broke CI.
+- `headless-chicken serve` refuses requests other websites make through a
+  visitor's browser, and on a loopback address requests for any other host
+  name (unless a proxy option is set). Session ids come from the operating
+  system's random generator.
+- With `--rate-limit`, each client address has at most 3 sessions and only
+  gets back plans it stored itself, and a run costs one more request for every
+  ten steps. Plans are limited to 16 KB.
+- Responses carry `nosniff`, framing and referrer headers, the website has a
+  content security policy, and its hashed assets are cached for a year.
 
 ### Initial
 - `headless-chicken-dom`: HTML5 parsing, CSS selector queries, links, visible text, tree walk.
