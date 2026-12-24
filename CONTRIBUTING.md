@@ -50,10 +50,16 @@ Useful targets:
    `type(scope): summary`, e.g. `feat(dom): add closest()` or
    `perf(net): reuse connections across redirects`. Scopes match crate names
    without the `headless-chicken-` prefix (`dom`, `net`, `signature`, `server`, `cli`).
-4. **Open a PR** using the template. CI must be green.
-5. **Review:** at least one maintainer approval. Address comments with new
-   commits; maintainers squash or rebase on merge.
-6. Add a line to `CHANGELOG.md` under *Unreleased* for user-visible changes.
+4. **Open a PR** using the template. `main` is protected, for maintainers
+   too: every change goes through a pull request. These checks must pass:
+   *Rust (ubuntu-latest)*, *Frontend* and *PR title*. *Rust (macos-latest)*
+   also runs but does not block, because GitHub's Mac machines are often busy.
+5. **Review:** a maintainer looks at every contributor's PR. Address comments
+   with new commits, and resolve each conversation.
+6. **Merge:** maintainers squash, so the PR title becomes the commit on `main`
+   and must follow Conventional Commits. The branch is deleted, and the demo
+   site deploys from `main`.
+7. Add a line to `CHANGELOG.md` under *Unreleased* for user-visible changes.
 
 ## Code patterns
 
