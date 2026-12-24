@@ -26,8 +26,12 @@
 mod guard;
 mod limit;
 mod plans;
+#[cfg(test)]
+mod session_isolation_tests;
 mod sessions;
 mod shutdown;
+#[cfg(test)]
+mod shutdown_tests;
 
 use std::future::Future;
 use std::net::SocketAddr;
