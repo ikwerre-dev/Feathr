@@ -1242,3 +1242,22 @@ fn timed_out_fetches_are_cancelled_before_next_step() {
         serde_json::Value::Null
     );
 }
+
+#[test]
+fn removing_a_once_listener_during_dispatch_preserves_other_listeners() {
+    let (_, report) = run(r##"<div id=d></div><script>
+        const d = document.getElementById("d");
+        const log = [];
+        const l2 = () => log.push("l2");
+        const l3 = () => log.push("l3");
+        d.addEventListener("x", () => { log.push("l1"); d.removeEventListener("x", l2); });
+        d.addEventListener("x", l2, { once: true });
+        d.addEventListener("x", l3);
+        d.dispatchEvent(new Event("x"));
+        log.push("---");
+        d.dispatchEvent(new Event("x"));
+        console.log(log.join(","));
+    </script>"##);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.console[0].text, "l1,l3,---,l1,l3");
+}
