@@ -131,6 +131,8 @@ All notable changes to this project are documented here. The format follows
 - The script limit counts processor time instead of time on the clock, so a
   busy computer no longer cuts pages off. A run still ends after three times
   the limit on the clock.
+- Errors name external scripts by their address instead of `script-12.js`, and
+  `import()` in them is relative to that address, as in browsers.
 - Long pages are laid out on several threads.
 - Screenshots of long pages take about a quarter less memory: the page is laid
   out once if nothing arrived since, its text is freed before drawing, and

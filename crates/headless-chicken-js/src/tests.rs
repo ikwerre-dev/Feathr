@@ -2200,3 +2200,28 @@ fn scopes_are_the_same_with_many_names() {
     let expected = r#""inner",1,"arg","arg!1","block","deep","block""#;
     assert!(line.replace('\\', "").contains(expected), "{line}");
 }
+
+#[test]
+fn external_scripts_go_by_their_address() {
+    let files = HashMap::from([
+        (
+            "https://cdn.test/a/lib.js".to_owned(),
+            "import('./more.js').then(m => { document.title = m.default }); oops();".to_owned(),
+        ),
+        (
+            "https://cdn.test/a/more.js".to_owned(),
+            "export default 'more'".to_owned(),
+        ),
+    ]);
+    let (doc, report) = run_with(
+        "<title></title><script src='https://cdn.test/a/lib.js'></script>",
+        Box::new(MapLoader(files)),
+        &JsConfig::default(),
+    );
+    assert_eq!(doc.title().as_deref(), Some("more"));
+    assert!(
+        report.errors[0].contains("https://cdn.test/a/lib.js:1"),
+        "{:?}",
+        report.errors
+    );
+}

@@ -119,7 +119,7 @@ impl rquickjs::loader::Resolver for Resolver {
         let resolved = if let Some(Some(url)) = mapped {
             Some(url)
         } else if relative {
-            // Classic scripts have no URL of their own; they import
+            // Inline scripts have no URL of their own; they import
             // relative to the document.
             Url::parse(base)
                 .ok()
