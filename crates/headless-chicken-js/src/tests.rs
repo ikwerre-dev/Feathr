@@ -2430,3 +2430,247 @@ fn external_scripts_go_by_their_address() {
         report.errors
     );
 }
+
+/// Opens a page of modules four times with one cache; each time has to give
+/// the same as without one. Modules marked as small are never kept. Returns the console, the errors and how many
+/// scripts were kept.
+fn same_modules(html: &str, files: &[(&str, &str)]) -> (Vec<String>, Vec<String>, usize) {
+    let filler = "x".repeat(5000);
+    let files: HashMap<_, _> = files
+        .iter()
+        .map(|(name, source)| {
+            let url = format!("https://headless-chicken.test/{name}");
+            let filler = if source.starts_with("/*small*/") {
+                ""
+            } else {
+                &filler
+            };
+            (url, format!("{source}\n//{filler}"))
+        })
+        .collect();
+    let run = |scripts: Option<ScriptCache>| {
+        let config = JsConfig {
+            scripts,
+            ..JsConfig::default()
+        };
+        let (doc, report) = run_with(html, Box::new(MapLoader(files.clone())), &config);
+        let console: Vec<_> = report.console.into_iter().map(|line| line.text).collect();
+        // After an import failed, how much of it is loaded again may differ.
+        let loads = report.errors.is_empty().then_some(report.network_loads);
+        (doc.to_html(), console, report.errors, loads)
+    };
+    let plain = run(None);
+    let cache = ScriptCache::new(4 << 20);
+    for time in 0..4 {
+        assert_eq!(plain, run(Some(cache.clone())), "time {time}");
+    }
+    (plain.1, plain.2, cache.len())
+}
+
+#[test]
+fn cached_modules_do_what_their_source_does() {
+    let (console, errors, kept) = same_modules(
+        "<p></p><script type=module src=/app.js></script>",
+        &[
+            (
+                "app.js",
+                r#"import def, { count, up, renamed as other } from "./lib.js";
+                import * as all from "./all.js";
+                import "./side.js";
+                up();
+                console.log(def(), count, other, Object.keys(all).join(), this === undefined);
+                console.log(import.meta.url, (await import("./late.js")).default);
+                try { count = 5 } catch (e) { console.log(e.name) }
+                class A { #x = 1; static y = `t${2}`; x() { return this.#x } }
+                console.log(new A().x(), A.y, up.toString());
+                document.querySelector("p").textContent = new Error("e").stack;
+                export {};"#,
+            ),
+            (
+                "lib.js",
+                "export let count = 1; export function up() { count++ } const r = 'r'; \
+                 export { r as renamed }; export default () => 'def';",
+            ),
+            (
+                "all.js",
+                "export * from './lib.js'; export * as lib from './lib.js'; export { up as again } from './lib.js';",
+            ),
+            (
+                "side.js",
+                "globalThis.side = await new Promise(r => setTimeout(r, 50, 'done')); console.log(side);",
+            ),
+            ("late.js", "export default import.meta.url;"),
+        ],
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(console[0], "done");
+    assert_eq!(console[1], "def 2 r again,count,lib,renamed,up true");
+    assert_eq!(kept, 5);
+}
+
+#[test]
+fn cached_modules_may_import_each_other() {
+    let files = [
+        (
+            "a.js",
+            "import { b } from './b.js'; import { d } from './d.js'; export function a() { return 'a' } console.log(b(), d);",
+        ),
+        (
+            "b.js",
+            "import { a } from './a.js'; import { c } from './c.js'; export function b() { return 'b' + a() + c() }",
+        ),
+        (
+            "c.js",
+            "import { b } from './b.js'; import { a } from './a.js'; import * as me from './c.js'; export function c() { return 'c' + typeof b + a() + Object.keys(me) }",
+        ),
+        ("d.js", "export const d = 'd';"),
+    ];
+    for entry in ["a.js", "b.js", "c.js"] {
+        let html = format!("<script type=module src=/{entry}></script>");
+        let (console, errors, kept) = same_modules(&html, &files);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(console, ["bacfunctionac d"], "{entry}");
+        assert_eq!(kept, 4);
+    }
+}
+
+#[test]
+fn cached_modules_may_import_small_ones_that_import_them() {
+    let (console, errors, kept) = same_modules(
+        "<script type=module src=/a.js></script>",
+        &[
+            (
+                "a.js",
+                "import { b } from './b.js'; import { c } from './c.js'; \
+                 export function a() { return 'a' } console.log(b(), c);",
+            ),
+            (
+                "b.js",
+                "/*small*/ import { a } from './a.js'; export function b() { return 'b' + a() }",
+            ),
+            ("c.js", "/*small*/ export const c = 'c';"),
+        ],
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!((console, kept), (vec!["ba c".to_owned()], 1));
+}
+
+#[test]
+fn cached_modules_fail_like_their_source() {
+    let retry = "<script type=module src=/a.js></script><script type=module>\
+        for (const n of ['a', 'b', 'c', 'ok', 'a']) \
+          await import(`./${n}.js`).then(m => console.log(n, Object.keys(m).join()), e => console.log(n, e.message));\
+        </script>";
+    // A module of a loop is missing, or something it should export.
+    for last in [
+        "import './missing.js';",
+        "import { nothing } from './ok.js';",
+    ] {
+        let c = format!("import './b.js'; {last} export const c = 1;");
+        let (console, errors, _) = same_modules(
+            retry,
+            &[
+                (
+                    "a.js",
+                    "import './b.js'; import './ok.js'; export const a = 1;",
+                ),
+                (
+                    "b.js",
+                    "import './c.js'; import './a.js'; export const b = 1;",
+                ),
+                ("c.js", &c),
+                ("ok.js", "export const ok = 1;"),
+            ],
+        );
+        assert!(!errors.is_empty());
+        assert!(console.contains(&"ok ok".to_owned()), "{console:?}");
+    }
+    let (_, errors, _) = same_modules(
+        "<script type=module src=/a.js></script>",
+        &[
+            ("a.js", "import './b.js';"),
+            ("b.js", "\n\nthrow new RangeError('no')"),
+        ],
+    );
+    assert!(errors[0].contains("b.js:3"), "{errors:?}");
+    let (_, errors, kept) = same_modules(
+        "<script type=module src=/a.js></script>",
+        &[("a.js", "let = = 1")],
+    );
+    assert_eq!((errors.len(), kept), (1, 0));
+}
+
+#[test]
+fn modules_with_import_attributes_are_not_cached() {
+    let (_, _, kept) = same_modules(
+        "<script type=module src=/a.js></script>",
+        &[
+            (
+                "a.js",
+                "import b from './b.js' with { type: 'json' }; console.log(b);",
+            ),
+            ("b.js", "export default 'b';"),
+        ],
+    );
+    assert_eq!(kept, 1);
+}
+
+#[test]
+fn a_file_can_be_a_script_and_a_module() {
+    let (console, errors, kept) = same_modules(
+        "<script src=/a.js></script><script type=module src=/a.js></script>",
+        &[(
+            "a.js",
+            "console.log(typeof this, (function () { return typeof this })());",
+        )],
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(console, ["object object", "undefined undefined"]);
+    assert_eq!(kept, 2);
+}
+
+#[test]
+fn modules_without_memory_or_time_leave_no_damage() {
+    let scripts = ScriptCache::new(4 << 20);
+    let functions: String = (0..1500)
+        .map(|n| format!("export function f{n}(a{n}) {{ return a{n} + 'text {n}' }}\n"))
+        .collect();
+    let files = HashMap::from([
+        (
+            "https://headless-chicken.test/lib.js".to_owned(),
+            format!("import './app.js';{functions}"),
+        ),
+        (
+            "https://headless-chicken.test/app.js".to_owned(),
+            format!(
+                "import {{ f1499 }} from './lib.js'; document.title = f1499(1); //{}",
+                "x".repeat(5000)
+            ),
+        ),
+    ]);
+    let run = |memory_limit, time_budget| {
+        let config = JsConfig {
+            memory_limit,
+            time_budget,
+            scripts: Some(scripts.clone()),
+            ..JsConfig::default()
+        };
+        let html = "<title></title><script type=module src=/app.js></script>";
+        run_with(html, Box::new(MapLoader(files.clone())), &config)
+            .0
+            .title()
+    };
+    let second = Duration::from_secs(5);
+    for round in 0..2 {
+        for step in 0..60 {
+            run((2 << 20) + step * (50 << 10), second);
+            run(64 << 20, Duration::from_micros(step as u64 * 200));
+        }
+        assert_eq!(
+            run(64 << 20, second).as_deref(),
+            Some("1text 1499"),
+            "{round}"
+        );
+    }
+    assert_eq!(scripts.len(), 2);
+}

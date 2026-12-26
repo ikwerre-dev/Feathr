@@ -168,7 +168,7 @@ library); one-shot CLI commands keep only the HTTP and script caches.
 | Cache | Key | Skips | Budget |
 |---|---|---|---|
 | HTTP (`headless-chicken-net`) | request URL | the download (`max-age`) or the body (`304` after `ETag`/`Last-Modified` revalidation) | 32 MB |
-| Script (`headless-chicken-js`) | name and full source of a classic script of 4 KB or more | compiling it, from the third time on | 32 MB of source and bytecode |
+| Script (`headless-chicken-js`) | kind, name and full source of a script or module of 4 KB or more | compiling it, from the third time on | 32 MB of source and bytecode |
 | Page (`headless-chicken`) | BLAKE3 of final URL + HTML + JS flag | parsing and JavaScript | 32 MB of DOM |
 | Screenshot (`headless-chicken`) | BLAKE3 of final URL + post-JS HTML, plus render options | layout, paint, PNG encoding | 32 MB of PNG |
 
@@ -203,9 +203,11 @@ means:
   the page's limits on memory, stack and time. QuickJS does not notice when
   memory runs out while it writes bytecode, so the limit is lifted for that
   step, whose size follows from what was compiled within the limit.
-- A copy is used only for the same script name and, byte for byte, the same
-  source, so a page cannot choose what another page runs.
+- A copy is used only for the same kind of script with the same name and, byte
+  for byte, the same source, so a page cannot choose what another page runs.
 - Each page loads its own copy of the functions, within its memory limit.
+- A saved module has only the names of its imports. Each page resolves and loads
+  them itself, through its own loader and limits.
 
 ## Page signatures
 

@@ -20,6 +20,8 @@
 use std::ffi::CString;
 use std::rc::Rc;
 
+use rquickjs::loader::{ImportAttributes, Loader, Resolver};
+use rquickjs::module::Declared;
 use rquickjs::{CatchResultExt, Context, Ctx, Module, Runtime, qjs};
 
 /// A piece of the prelude.
@@ -142,8 +144,50 @@ pub(crate) fn evaluate(ctx: &Ctx<'_>, chunk: Chunk) -> Result<(), String> {
         .map_err(|e| format!("{} failed: {e}", chunk.name()))
 }
 
-/// How a page script is compiled.
-const CLASSIC: i32 = (qjs::JS_EVAL_TYPE_GLOBAL | qjs::JS_EVAL_FLAG_COMPILE_ONLY) as i32;
+/// The two kinds of page scripts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Kind {
+    Classic,
+    Module,
+}
+
+impl Kind {
+    /// How QuickJS is asked to compile it.
+    fn flags(self) -> i32 {
+        let kind = match self {
+            Self::Classic => qjs::JS_EVAL_TYPE_GLOBAL,
+            Self::Module => qjs::JS_EVAL_TYPE_MODULE | qjs::JS_EVAL_FLAG_STRICT,
+        };
+        (kind | qjs::JS_EVAL_FLAG_COMPILE_ONLY) as i32
+    }
+}
+
+/// Stands in for every import while a module is compiled. QuickJS asks for
+/// them, but what is written has only their names.
+struct NoImports;
+
+impl Resolver for NoImports {
+    fn resolve<'js>(
+        &mut self,
+        _ctx: &Ctx<'js>,
+        _base: &str,
+        name: &str,
+        _attributes: Option<ImportAttributes<'js>>,
+    ) -> rquickjs::Result<String> {
+        Ok(name.to_owned())
+    }
+}
+
+impl Loader for NoImports {
+    fn load<'js>(
+        &mut self,
+        ctx: &Ctx<'js>,
+        name: &str,
+        _attributes: Option<ImportAttributes<'js>>,
+    ) -> rquickjs::Result<Module<'js, Declared>> {
+        Module::declare(ctx.clone(), name, "")
+    }
+}
 
 /// Limits for compiling a page script, the same as those of the page.
 pub(crate) struct Limits {
@@ -153,9 +197,9 @@ pub(crate) struct Limits {
     pub(crate) stop: Rc<dyn Fn() -> bool>,
 }
 
-/// A classic page script as bytecode.
+/// A page script as bytecode.
 #[derive(Debug)]
-pub(crate) struct Compiled(Box<[u8]>);
+pub(crate) struct Compiled(Box<[u8]>, Kind);
 
 impl Compiled {
     /// Compiles `source` without running it. `None` if that fails for any
@@ -164,7 +208,7 @@ impl Compiled {
     /// This happens in an engine of its own, which no page code has touched.
     /// QuickJS does not notice when it runs out of memory while it writes
     /// bytecode, so a page close to its limit would make a damaged copy.
-    pub(crate) fn new(source: &str, name: &str, limits: Limits) -> Option<Self> {
+    pub(crate) fn new(kind: Kind, source: &str, name: &str, limits: Limits) -> Option<Self> {
         let name = CString::new(name).ok()?;
         // QuickJS wants a zero after the source. Others may be inside it.
         let mut text = Vec::with_capacity(source.len() + 1);
@@ -174,6 +218,7 @@ impl Compiled {
         let runtime = Runtime::new().ok()?;
         runtime.set_memory_limit(limits.memory);
         runtime.set_max_stack_size(limits.stack);
+        runtime.set_loader(NoImports, NoImports);
         let stop = limits.stop;
         runtime.set_interrupt_handler(Some(Box::new(move || stop())));
         let context = Context::full(&runtime).ok()?;
@@ -189,7 +234,7 @@ impl Compiled {
                     text.as_ptr().cast(),
                     source.len() as _,
                     name.as_ptr(),
-                    CLASSIC,
+                    kind.flags(),
                 )
             };
             #[allow(unsafe_code)]
@@ -217,7 +262,7 @@ impl Compiled {
                 }
                 let copy = std::slice::from_raw_parts(bytes, len as usize).into();
                 qjs::js_free(raw, bytes.cast());
-                Some(Self(copy))
+                Some(Self(copy, kind))
             }
         })
     }
@@ -226,8 +271,29 @@ impl Compiled {
         self.0.len()
     }
 
-    /// Runs the script in `ctx`, as evaluating its source would.
+    pub(crate) fn kind(&self) -> Kind {
+        self.1
+    }
+
+    /// Declares the module in `ctx`, as declaring its source would, except
+    /// that its imports are loaded when it is evaluated or imported itself.
+    pub(crate) fn declare<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<Module<'js, Declared>> {
+        if self.1 != Kind::Module {
+            return Err(rquickjs::Error::Unknown);
+        }
+        #[allow(unsafe_code)]
+        // SAFETY: only `new` makes the bytes, in this process and so with
+        // this very engine, and nothing changes them. They are a module.
+        unsafe {
+            Module::load(ctx.clone(), &self.0)
+        }
+    }
+
+    /// Runs the classic script in `ctx`, as evaluating its source would.
     pub(crate) fn run(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+        if self.1 != Kind::Classic {
+            return Err(rquickjs::Error::Unknown);
+        }
         let raw = ctx.as_raw().as_ptr();
         #[allow(unsafe_code)]
         // SAFETY: only `new` makes the bytes, with `JS_WriteObject`, in this

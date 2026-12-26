@@ -587,7 +587,7 @@ pub(crate) fn install<'js>(
         };
         let source = source
             .ok_or_else(|| Exception::throw_type(&ctx, &format!("{url} could not be loaded")))?;
-        let module = rquickjs::Module::declare(ctx.clone(), url.as_str(), source)?;
+        let module = crate::modules::declare(&ctx, &s, &url, source)?;
         module.meta()?.set("url", url)?;
         Ok(module.eval()?.1)
     });

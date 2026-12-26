@@ -38831,6 +38831,11 @@ static JSValue JS_EvalFunctionInternal(JSContext *ctx, JSValue fun_obj,
         m = JS_VALUE_GET_PTR(fun_obj);
         /* the module refcount should be >= 2 */
         JS_FreeValue(ctx, fun_obj);
+        /* headless-chicken: modules read from bytecode are not resolved */
+        if (js_resolve_module(ctx, m) < 0) {
+            js_free_modules(ctx, JS_FREE_MODULE_NOT_RESOLVED);
+            goto fail;
+        }
         if (js_create_module_function(ctx, m) < 0)
             goto fail;
         if (js_link_module(ctx, m) < 0)
@@ -39598,6 +39603,11 @@ static int JS_WriteModule(BCWriterState *s, JSValueConst obj)
     bc_put_leb128(s, m->req_module_entries_count);
     for(i = 0; i < m->req_module_entries_count; i++) {
         JSReqModuleEntry *rme = &m->req_module_entries[i];
+        /* headless-chicken: the format has no place for attributes */
+        if (!JS_IsUndefined(rme->attributes)) {
+            JS_ThrowTypeError(s->ctx, "import attributes cannot be written");
+            goto fail;
+        }
         bc_put_atom(s, rme->module_name);
     }
 
@@ -40685,23 +40695,13 @@ static JSValue JS_ReadModule(BCReaderState *s)
             goto fail;
         for(i = 0; i < m->req_module_entries_count; i++) {
             JSReqModuleEntry *rme = &m->req_module_entries[i];
-            JSModuleDef **pm = &rme->module;
             rme->attributes = JS_UNDEFINED;
             if (bc_get_atom(s, &rme->module_name))
                 goto fail;
-            // Resolves a module either from the cache or by requesting
-            // it from the module loader. From cache is not ideal because
-            // the module may not be the one it was a time of serialization
-            // but directly petitioning the module loader is not correct
-            // either because then the same module can get loaded twice.
-            // JS_WriteModule() does not serialize modules transitively
-            // because that doesn't work for C modules and is also prone
-            // to loading the same JS module twice.
-            *pm = js_host_resolve_imported_module_atom(s->ctx, m->module_name,
-                                                       rme->module_name,
-                                                       rme->attributes);
-            if (!*pm)
-                goto fail;
+            /* headless-chicken: resolved by JS_EvalFunctionInternal() or
+               for the module that imports it. Here it would run the loader
+               while this module is incomplete, and one that imports this
+               one back would see that. */
         }
     }
 

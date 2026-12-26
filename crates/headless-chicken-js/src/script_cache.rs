@@ -4,8 +4,8 @@
 //! take longer than running it. A script is compiled for the cache the second
 //! time it is seen, so a crawl of many sites does not fill it for nothing.
 //!
-//! A copy is only used for a script with the same name and, byte for byte, the
-//! same source. Pages can put scripts in here but never decide what another
+//! A copy is only used for a script of the same kind (classic or module) with
+//! the same name and, byte for byte, the same source. Pages can put scripts in here but never decide what another
 //! page gets for its own.
 //!
 //! Entries are evicted oldest-first by a memory budget.
@@ -17,7 +17,7 @@ use std::hash::BuildHasher;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::prelude_cache::{Compiled, Limits};
+use crate::prelude_cache::{Compiled, Kind, Limits};
 
 /// Shorter scripts compile faster than they are looked up.
 const MIN_SOURCE: usize = 4096;
@@ -41,7 +41,7 @@ struct Shared {
 
 #[derive(Default)]
 struct Inner {
-    /// By hash of name and source.
+    /// By hash of kind, name and source.
     entries: HashMap<u64, Entry>,
     order: VecDeque<u64>,
     bytes: usize,
@@ -108,6 +108,7 @@ impl ScriptCache {
     /// evaluate the source.
     pub(crate) fn compiled(
         &self,
+        kind: Kind,
         source: &str,
         name: &str,
         limits: impl FnOnce() -> Limits,
@@ -117,24 +118,24 @@ impl ScriptCache {
         if source.len() < MIN_SOURCE || too_long || name.len() > MAX_NAME {
             return None;
         }
-        let key = self.0.hasher.hash_one((name, source));
-        match self.find(key, source, name) {
+        let key = self.0.hasher.hash_one((kind, name, source));
+        match self.find(key, kind, source, name) {
             Found::Code(code) => Some(code),
             Found::Nothing => None,
             Found::Again => {
-                let code = Compiled::new(source, name, limits()).map(Arc::new);
+                let code = Compiled::new(kind, source, name, limits()).map(Arc::new);
                 self.keep(key, source, name, code.as_ref());
                 code
             }
         }
     }
 
-    fn find(&self, key: u64, source: &str, name: &str) -> Found {
+    fn find(&self, key: u64, kind: Kind, source: &str, name: &str) -> Found {
         let Ok(mut inner) = self.0.inner.lock() else {
             return Found::Nothing;
         };
         if let Some(entry) = inner.entries.get_mut(&key) {
-            if *entry.source != *source || *entry.name != *name {
+            if entry.code.kind() != kind || *entry.source != *source || *entry.name != *name {
                 return Found::Nothing;
             }
             entry.used = Instant::now();
