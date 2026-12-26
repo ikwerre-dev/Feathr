@@ -221,6 +221,17 @@ impl QueueProvider {
 
 const MAX_RESOURCE_ROUNDS: usize = 6;
 
+/// Most files drawn from `data:` URLs. They are part of the page and need no
+/// download, so they don't count as resources.
+const MAX_EMBEDDED: usize = 2048;
+
+/// The contents of a `data:` URL.
+fn embedded(url: &Url) -> Result<Vec<u8>, String> {
+    let data = data_url::DataUrl::process(url.as_str()).map_err(|err| err.to_string())?;
+    let (body, _) = data.decode_to_vec().map_err(|err| err.to_string())?;
+    Ok(body)
+}
+
 /// Height of each horizontal strip in device pixels. Chosen so that a
 /// 1280×512 RGBA buffer is about 2.5 MB — one strip at a time holds
 /// well under the budget even for very wide pages.
@@ -253,6 +264,34 @@ pub fn screenshot(
             .join()
             .unwrap_or(Err(RenderError::Crashed))
     })
+}
+
+/// Hands a file to the renderer, unless it is too large to decode. Returns
+/// whether it was usable.
+fn deliver(
+    url: String,
+    handler: Box<dyn NetHandler>,
+    result: Result<Vec<u8>, String>,
+    pixels: &mut u64,
+) -> bool {
+    match result {
+        Ok(body) if !limits::admit(&body, pixels) => {
+            handler.error(url, "too large to decode".into());
+            false
+        }
+        Ok(body) => {
+            let body = match std::str::from_utf8(&body).map(colors::plain_colors) {
+                Ok(std::borrow::Cow::Owned(css)) => css.into_bytes(),
+                _ => body,
+            };
+            handler.bytes(url, bytes::Bytes::from(body));
+            true
+        }
+        Err(err) => {
+            handler.error(url, err);
+            false
+        }
+    }
 }
 
 fn draw(
@@ -292,11 +331,33 @@ fn draw(
     let resources_started = Instant::now();
     let (mut loaded, mut failed) = (0usize, 0usize);
     let mut pixels = limits::MAX_IMAGE_PIXELS;
+    let mut embedded_files = 0usize;
+    let (mut laid_out, mut layout_time) = (false, Duration::ZERO);
     for _ in 0..MAX_RESOURCE_ROUNDS {
         doc.handle_messages();
-        let batch = provider.take();
+        let mut batch = provider.take();
+        if batch.is_empty() && !laid_out {
+            // Backgrounds are asked for once the styles are known.
+            let started = Instant::now();
+            doc.resolve_at_time_origin();
+            layout_time += started.elapsed();
+            laid_out = true;
+            batch = provider.take();
+        }
         if batch.is_empty() {
             break;
+        }
+        let (inline, batch): (Vec<_>, Vec<_>) = batch
+            .into_iter()
+            .partition(|(request, _)| request.url.scheme() == "data");
+        for (request, handler) in inline {
+            let body = if embedded_files < MAX_EMBEDDED {
+                embedded(&request.url)
+            } else {
+                Err("too many embedded files".to_owned())
+            };
+            embedded_files += 1;
+            deliver(request.url.to_string(), handler, body, &mut pixels);
         }
         let budget = options.max_resources.saturating_sub(loaded + failed);
         let (wanted, skipped): (Vec<_>, Vec<_>) = batch
@@ -310,23 +371,10 @@ fn draw(
         let urls: Vec<Url> = wanted.iter().map(|(_, (r, _))| r.url.clone()).collect();
         let results = fetcher.fetch(&urls);
         for ((_, (request, handler)), result) in wanted.into_iter().zip(results) {
-            match result {
-                Ok(body) if !limits::admit(&body, &mut pixels) => {
-                    failed += 1;
-                    handler.error(request.url.to_string(), "too large to decode".into());
-                }
-                Ok(body) => {
-                    loaded += 1;
-                    let body = match std::str::from_utf8(&body).map(colors::plain_colors) {
-                        Ok(std::borrow::Cow::Owned(css)) => css.into_bytes(),
-                        _ => body,
-                    };
-                    handler.bytes(request.url.to_string(), bytes::Bytes::from(body));
-                }
-                Err(err) => {
-                    failed += 1;
-                    handler.error(request.url.to_string(), err);
-                }
+            if deliver(request.url.to_string(), handler, result, &mut pixels) {
+                loaded += 1;
+            } else {
+                failed += 1;
             }
         }
     }
@@ -337,7 +385,7 @@ fn draw(
         handler.error(request.url.to_string(), "too many nested resources".into());
     }
     doc.handle_messages();
-    let resources_ms = ms(resources_started.elapsed());
+    let resources_ms = ms(resources_started.elapsed().saturating_sub(layout_time));
 
     let layout_started = Instant::now();
     doc.resolve_at_time_origin();
@@ -358,7 +406,7 @@ fn draw(
     } else {
         (vw, vh)
     };
-    let layout_ms = ms(layout_started.elapsed());
+    let layout_ms = ms(layout_time + layout_started.elapsed());
 
     let (png, paint_ms, encode_ms) = paint_and_encode_strips(&mut doc, ratio, width, height)?;
     let _ = started;

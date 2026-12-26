@@ -1349,4 +1349,18 @@ fn pages_hear_about_requests_that_were_given_up() {
     let doc = Document::parse(html, Some(&base));
     run_page(doc, Box::new(SilentLoader), &config, &wait);
     assert!(started.elapsed() >= Duration::from_millis(590));
+
+fn data_urls_need_no_network() {
+    let (doc, report) = run(
+        r#"<script src="data:text/javascript,document.title='one'"></script>
+        <script src="data:text/javascript;base64,ZG9jdW1lbnQudGl0bGUrPScgdHdvJw=="></script><script>
+        fetch('data:application/json,{"n":3}').then(async (r) => {
+            const { n } = await r.json();
+            document.title += ` ${n} ${r.headers.get("content-type")}`;
+        });
+    </script>"#,
+    );
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(doc.title().as_deref(), Some("one two 3 application/json"));
+    assert_eq!(report.network_loads, 0);
 }

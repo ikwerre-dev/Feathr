@@ -16,6 +16,7 @@ blitz-html = "0.3.0-beta.7"
 blitz-paint = { version = "0.3.0-beta.7", default-features = false, features = ["svg"] }
 blitz-traits = "0.3.0-beta.7"
 bytes.workspace = true
+data-url.workspace = true
 parley = { version = "0.14.0", default-features = false, features = ["std"] }
 image = { version = "0.25.9", default-features = false }
 png = "0.18"

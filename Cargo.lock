@@ -1146,6 +1146,7 @@ dependencies = [
 name = "headless-chicken-js"
 version = "0.1.0"
 dependencies = [
+ "data-url",
  "headless-chicken-dom",
  "jiff",
  "rquickjs",
@@ -1190,6 +1191,7 @@ dependencies = [
  "blitz-paint",
  "blitz-traits",
  "bytes",
+ "data-url",
  "image",
  "parley",
  "png",

@@ -128,6 +128,9 @@ All notable changes to this project are documented here. The format follows
   so do scripts and what a screenshot draws. `wait_for` still waits longer.
 - `fetch` and `XMLHttpRequest` report requests that were given up as failed.
   Before, the page waited for them forever.
+- Files written into the page as `data:` URLs work: images, backgrounds and
+  style sheets in screenshots, and scripts and `fetch` in pages.
+- Screenshots show CSS background images. They were never downloaded.
 - `ReadableStream.tee()` kept writing to a branch the page had cancelled, and
   failed with "The stream is closed". Next.js sites such as leerob.com then
   showed only their error page.
