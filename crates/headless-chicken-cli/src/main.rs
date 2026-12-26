@@ -3,7 +3,7 @@
 mod mcp;
 
 use std::io::{self, BufRead, Write};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -121,6 +121,37 @@ enum Command {
     ///
     /// Add it to an agent, e.g. `claude mcp add headless-chicken -- headless-chicken mcp`.
     Mcp {
+        #[command(flatten)]
+        net: NetArgs,
+    },
+    /// Serve the Chrome DevTools Protocol, for Puppeteer and Playwright.
+    ///
+    /// Connect with `puppeteer.connect({ browserURL: "http://127.0.0.1:9222" })`
+    /// or `chromium.connectOverCDP("http://127.0.0.1:9222")`.
+    Cdp {
+        /// Port to listen on.
+        #[arg(short, long, default_value_t = 9222)]
+        port: u16,
+        /// Address to listen on. Whoever can reach it controls the browser,
+        /// so keep it on localhost or set a token.
+        #[arg(long, default_value = "127.0.0.1")]
+        host: IpAddr,
+        /// Require this token, as `?token=` or `Authorization: Bearer`.
+        #[arg(long, env = "HEADLESS_CHICKEN_CDP_TOKEN", hide_env_values = true)]
+        token: Option<String>,
+        /// Let web pages of this origin connect (repeatable, `*` for any).
+        #[arg(long = "allow-origin", value_name = "ORIGIN")]
+        allow_origins: Vec<String>,
+        /// Let clients on other machines choose files of this one for
+        /// uploads.
+        #[arg(long)]
+        allow_files: bool,
+        /// Maximum pages open at once.
+        #[arg(long, default_value_t = 64)]
+        max_pages: usize,
+        /// Seconds that pages stay after the client that opened them left.
+        #[arg(long, default_value_t = 60, value_name = "SECONDS")]
+        keep: u64,
         #[command(flatten)]
         net: NetArgs,
     },
@@ -314,12 +345,13 @@ fn browser(net: &NetArgs, concurrency: usize, long_lived: bool) -> Result<Browse
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    // Logging is only set up when it can produce output: `serve` logs at
+    // Logging is only set up when it can produce output: servers log at
     // info by default, other commands only when HEADLESS_CHICKEN_LOG is set. Building
     // the filter costs startup time a one-shot command shouldn't pay.
-    let log_filter = std::env::var("HEADLESS_CHICKEN_LOG")
-        .ok()
-        .or_else(|| matches!(cli.command, Command::Serve { .. }).then(|| "info".to_owned()));
+    let log_filter = std::env::var("HEADLESS_CHICKEN_LOG").ok().or_else(|| {
+        let serves = matches!(cli.command, Command::Serve { .. } | Command::Cdp { .. });
+        serves.then(|| "info".to_owned())
+    });
     if let Some(filter) = log_filter {
         tracing_subscriber::fmt()
             .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
@@ -513,6 +545,33 @@ fn main() -> Result<()> {
                 .build()?;
             let browser = browser(&net, 4, true)?;
             mcp::serve(&browser, &rt)?;
+        }
+        Command::Cdp {
+            port,
+            host,
+            token,
+            allow_origins,
+            allow_files,
+            max_pages,
+            keep,
+            net,
+        } => {
+            anyhow::ensure!(token.as_deref() != Some(""), "--token must not be empty");
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            let addr = SocketAddr::new(host, port);
+            let options = headless_chicken_cdp::CdpOptions {
+                token,
+                allow_origins,
+                allow_files,
+                max_pages,
+                keep: Duration::from_secs(keep),
+                ..Default::default()
+            };
+            let browser = browser(&net, max_pages, true)?;
+            rt.block_on(headless_chicken_cdp::serve(addr, browser, options))
+                .with_context(|| format!("serving on {addr}"))?;
         }
         Command::Serve {
             addr,
