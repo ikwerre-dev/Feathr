@@ -443,6 +443,7 @@ __headless_chicken_withInternals((I) => {
   class MessagePort extends EventTarget {
     postMessage(data) {
       const to = this._other;
+      if (typeof data === "object" && data) data = structuredClone(data);
       setTimeout(() => {
         if (to._closed) return;
         const e = new Event("message");
@@ -1145,6 +1146,6 @@ __headless_chicken_withInternals((I) => {
     AbortController, AbortSignal, FormData, TextEncoder, TextDecoder, DOMException,
     ReadableStream, WritableStream, TransformStream, TextDecoderStream, TextEncoderStream,
     MessageChannel, MessagePort, Blob, File, Animation,
-    bytesOf, concat, toBytes: (blob) => blob._b, blobAt: () => null,
+    bytesOf, concat, toBytes: (blob) => blob._b, blobAt: (url) => I.chunk("data").blobAt(url),
   });
 });

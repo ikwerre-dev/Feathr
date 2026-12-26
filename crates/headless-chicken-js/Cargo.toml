@@ -9,6 +9,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+aws-lc-rs.workspace = true
 data-url.workspace = true
 headless-chicken-dom.workspace = true
 jiff.workspace = true

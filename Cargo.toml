@@ -27,6 +27,8 @@ headless-chicken-testkit = { path = "crates/headless-chicken-testkit" }
 
 # External crates
 anyhow = "1.0.105"
+# Already here for TLS.
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
 axum = "0.8.9"
 base64 = "0.23.1"
 blake3 = "1.8.8"

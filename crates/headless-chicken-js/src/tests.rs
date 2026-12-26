@@ -1794,3 +1794,180 @@ fn frames_have_documents() {
         report.errors
     );
 }
+
+#[test]
+fn values_and_files_are_copied_and_read() {
+    let lines = logged(
+        r#"
+        const log = (...a) => console.log(a.join());
+        const from = { a: new Date(0), m: new Map([[1, { x: [1, 2] }]]), b: new Uint8Array([1, 2]), e: new TypeError("no"), u: undefined };
+        from.self = from;
+        const to = structuredClone(from);
+        log(to !== from, to.self === to, to.a.getTime(), to.m.get(1).x, to.b, to.e instanceof TypeError, "u" in to);
+        try { structuredClone({ f() {} }); } catch (e) { log(e.name); }
+        let deep = {};
+        for (let i = 0; i < 20000; i++) deep = { deep };
+        log(typeof structuredClone(deep));
+        performance.mark("a");
+        const m = performance.measure("m", "a");
+        log(m.entryType, m.duration >= 0, performance.getEntriesByType("mark").length);
+        const blob = new Blob(["hé"], { type: "text/plain" });
+        const url = URL.createObjectURL(blob);
+        log(url.startsWith("blob:"));
+        const read = (how) => new Promise((done) => {
+          const r = new FileReader();
+          r.onload = () => done(r.result);
+          r[how](blob);
+        });
+        const channel = new BroadcastChannel("c");
+        channel.onmessage = (e) => log("heard", e.data.n);
+        new BroadcastChannel("c").postMessage({ n: 1 });
+        addEventListener("message", (e) => log("self", e.data, e.source === window));
+        postMessage("hi", "*");
+        (async () => {
+          log(await (await fetch(url)).text());
+          log(await read("readAsText"), await read("readAsDataURL"), (await read("readAsArrayBuffer")).byteLength);
+        })();
+        "#,
+    );
+    assert_eq!(
+        lines,
+        [
+            "true,true,0,1,2,1,2,true,true",
+            "DataCloneError",
+            "object",
+            "measure,true,1",
+            "true",
+            "heard,1",
+            "self,hi,true",
+            "hé",
+            "hé,data:text/plain;base64,aMOp,3",
+        ]
+    );
+}
+
+#[test]
+fn keys_encrypt_sign_and_derive() {
+    let lines = logged(
+        r#"
+        const log = (...a) => console.log(a.join());
+        const hex = (b) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
+        const text = new TextEncoder().encode("abc");
+        const s = crypto.subtle;
+        const both = { name: "ECDSA", namedCurve: "P-256" };
+        (async () => {
+          log(hex(await s.digest("SHA-256", text)).slice(0, 16), hex(await s.digest("SHA-1", text)).slice(0, 8));
+          const mac = await s.importKey("raw", new TextEncoder().encode("Jefe"), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
+          const tag = await s.sign("HMAC", mac, new TextEncoder().encode("what do ya want for nothing?"));
+          log(hex(tag).slice(0, 16), await s.verify("HMAC", mac, tag, text));
+          for (const name of ["AES-GCM", "AES-CBC", "AES-CTR"]) {
+            const key = await s.generateKey({ name, length: 256 }, true, ["encrypt", "decrypt"]);
+            const iv = crypto.getRandomValues(new Uint8Array(name === "AES-GCM" ? 12 : 16));
+            const how = { name, iv, counter: iv, length: 64 };
+            const sealed = await s.encrypt(how, key, text);
+            log(name, sealed.byteLength, new TextDecoder().decode(await s.decrypt(how, key, sealed)));
+          }
+          const pass = await s.importKey("raw", new TextEncoder().encode("password"), "PBKDF2", false, ["deriveBits", "deriveKey"]);
+          const salt = new TextEncoder().encode("salt");
+          log(hex(await s.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations: 2 }, pass, 256)).slice(0, 16));
+          for (const how of [both, { name: "Ed25519" }, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256", modulusLength: 2048 }]) {
+            const { publicKey, privateKey } = await s.generateKey(how, true, ["sign", "verify"]);
+            const sign = { ...how, hash: "SHA-256" };
+            const again = await s.importKey("jwk", await s.exportKey("jwk", privateKey), how, true, ["sign"]);
+            const signature = await s.sign(sign, again, text);
+            const open = await s.importKey("spki", await s.exportKey("spki", publicKey), how, true, ["verify"]);
+            log(how.name, signature.byteLength, await s.verify(sign, open, signature, text), await s.verify(sign, open, signature, salt));
+          }
+          for (const how of [{ name: "ECDH", namedCurve: "P-384" }, { name: "X25519" }]) {
+            const [a, b] = [await s.generateKey(how, true, ["deriveBits"]), await s.generateKey(how, true, ["deriveBits"])];
+            const one = await s.deriveBits({ ...how, public: b.publicKey }, a.privateKey, 256);
+            const two = await s.deriveBits({ ...how, public: a.publicKey }, b.privateKey, 256);
+            log(how.name, hex(one) === hex(two), one.byteLength);
+          }
+          const rsa = await s.generateKey({ name: "RSA-OAEP", hash: "SHA-256", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]) }, true, ["encrypt", "decrypt"]);
+          const sealed = await s.encrypt("RSA-OAEP", rsa.publicKey, text);
+          log(new TextDecoder().decode(await s.decrypt("RSA-OAEP", rsa.privateKey, sealed)));
+          await s.decrypt("RSA-OAEP", rsa.privateKey, text).catch((e) => log(e.name));
+        })().catch((e) => log(e.name, e.message, e.stack));
+        "#,
+    );
+    assert_eq!(
+        lines,
+        [
+            "ba7816bf8f01cfea,a9993e36",
+            "5bdcc146bf60754e,false",
+            "AES-GCM,19,abc",
+            "AES-CBC,16,abc",
+            "AES-CTR,3,abc",
+            "ae4d0c95af6b46d3",
+            "ECDSA,64,true,false",
+            "Ed25519,64,true,false",
+            "RSASSA-PKCS1-v1_5,256,true,false",
+            "ECDH,true,32",
+            "X25519,true,32",
+            "abc",
+            "OperationError",
+        ]
+    );
+}
+
+#[test]
+fn databases_keep_records_in_order() {
+    let lines = logged(
+        r#"
+        const log = (...a) => console.log(a.join());
+        const wait = (r) => new Promise((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = (e) => { e.preventDefault(); no(r.error); }; });
+        const ended = (t) => new Promise((ok) => { t.oncomplete = () => ok("complete"); t.onabort = () => ok("abort"); });
+        (async () => {
+          const open = indexedDB.open("db", 2);
+          open.onupgradeneeded = (e) => {
+            log("upgrade", e.oldVersion, e.newVersion);
+            const s = open.result.createObjectStore("people", { keyPath: "id", autoIncrement: true });
+            s.createIndex("name", "name", { unique: true });
+            s.createIndex("tags", "tags", { multiEntry: true });
+          };
+          const db = await wait(open);
+          log(db.version, db.objectStoreNames.contains("people"));
+          let t = db.transaction("people", "readwrite");
+          let s = t.objectStore("people");
+          log(await wait(s.add({ name: "b", tags: ["x", "y"] })), await wait(s.add({ name: "a", tags: ["x"] })), await wait(s.put({ id: 10, name: "c" })));
+          log(await wait(s.add({ name: "d" })));
+          await wait(s.add({ name: "a" })).catch((e) => log(e.name));
+          log(await ended(t));
+          s = db.transaction("people").objectStore("people");
+          log((await wait(s.index("name").getAll())).map((p) => p.id), await wait(s.index("tags").count("x")), await wait(s.getAllKeys(IDBKeyRange.bound(2, 10))));
+          const seen = [];
+          await new Promise((ok) => {
+            s.openCursor(null, "prev").onsuccess = ({ target: { result: c } }) => (c ? (seen.push(c.value.name), c.continue()) : ok());
+          });
+          log(seen);
+          t = db.transaction("people", "readwrite");
+          t.objectStore("people").clear();
+          t.objectStore("people").delete(1).onsuccess = () => t.abort();
+          log(await ended(t), await wait(db.transaction("people").objectStore("people").count()));
+          try { db.transaction("people").objectStore("people").put({}); } catch (e) { log(e.name); }
+          log((await indexedDB.databases())[0].name, indexedDB.cmp([1], [1, 2]), indexedDB.cmp("a", 1));
+          db.close();
+          await wait(indexedDB.deleteDatabase("db"));
+          log((await indexedDB.databases()).length);
+        })().catch((e) => log(e.name, e.message, e.stack));
+        "#,
+    );
+    assert_eq!(
+        lines,
+        [
+            "upgrade,0,2",
+            "2,true",
+            "1,2,10",
+            "11",
+            "ConstraintError",
+            "complete",
+            "2,1,10,11,2,2,10",
+            "d,c,a,b",
+            "abort,4",
+            "ReadOnlyError",
+            "db,-1,1",
+            "0",
+        ]
+    );
+}

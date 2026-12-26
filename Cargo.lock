@@ -1216,6 +1216,7 @@ dependencies = [
 name = "headless-chicken-js"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "data-url",
  "headless-chicken-dom",
  "jiff",

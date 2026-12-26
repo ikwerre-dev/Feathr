@@ -37,6 +37,10 @@ pub(crate) enum Chunk {
     View,
     /// Shadow roots, dialogs, frames (`elements.js`).
     Elements,
+    /// Copies, files, cryptography, measurements (`data.js`).
+    Data,
+    /// `indexedDB` (`database.js`).
+    Database,
 }
 
 impl Chunk {
@@ -49,6 +53,8 @@ impl Chunk {
             "net" => Some(Self::Net),
             "view" => Some(Self::View),
             "elements" => Some(Self::Elements),
+            "data" => Some(Self::Data),
+            "database" => Some(Self::Database),
             _ => None,
         }
     }
@@ -62,6 +68,8 @@ impl Chunk {
             Self::Net => "headless-chicken:net",
             Self::View => "headless-chicken:view",
             Self::Elements => "headless-chicken:elements",
+            Self::Data => "headless-chicken:data",
+            Self::Database => "headless-chicken:database",
         }
     }
 
@@ -74,11 +82,13 @@ impl Chunk {
             Self::Net => include_str!("net.js"),
             Self::View => include_str!("view.js"),
             Self::Elements => include_str!("elements.js"),
+            Self::Data => include_str!("data.js"),
+            Self::Database => include_str!("database.js"),
         }
     }
 
     fn cache(self) -> &'static OnceLock<Option<Vec<u8>>> {
-        static CACHES: [OnceLock<Option<Vec<u8>>>; 7] = [const { OnceLock::new() }; 7];
+        static CACHES: [OnceLock<Option<Vec<u8>>>; 9] = [const { OnceLock::new() }; 9];
         &CACHES[self as usize]
     }
 }

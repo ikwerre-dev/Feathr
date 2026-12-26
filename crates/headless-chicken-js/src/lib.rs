@@ -17,6 +17,7 @@
 //! document.
 
 mod bindings;
+mod crypto;
 mod modules;
 mod prelude_cache;
 

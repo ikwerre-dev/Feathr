@@ -1747,6 +1747,12 @@
       if (!parts) throw new TypeError(`Invalid URL: ${input}`);
       URL_FIELDS.forEach((f, i) => (this["_" + f] = parts[i]));
     }
+    static createObjectURL(blob) {
+      return chunk("data").objectUrl(blob);
+    }
+    static revokeObjectURL(url) {
+      loaded.data?.blobs.delete(url);
+    }
     static canParse(input, base) {
       try {
         new URL(input, base);
@@ -1857,12 +1863,13 @@
   const performance = {
     timeOrigin: Date.now(),
     now: () => vnow + realNow(),
-    mark() {},
-    measure() {},
-    getEntriesByType: () => [],
-    getEntriesByName: () => [],
-    clearMarks() {},
-    clearMeasures() {},
+    mark: (...args) => chunk("data").measuring.mark(...args),
+    measure: (...args) => chunk("data").measuring.measure(...args),
+    getEntries: () => loaded.data?.measuring.getEntries() ?? [],
+    getEntriesByType: (type) => loaded.data?.measuring.getEntriesByType(type) ?? [],
+    getEntriesByName: (...args) => loaded.data?.measuring.getEntriesByName(...args) ?? [],
+    clearMarks: (name) => loaded.data?.measuring.clear("mark", name),
+    clearMeasures: (name) => loaded.data?.measuring.clear("measure", name),
     clearResourceTimings() {},
     setResourceTimingBufferSize() {},
     addEventListener() {},
@@ -1984,9 +1991,6 @@
       this._new.clear();
       if (entries.length) this._cb(entries, this);
     }
-  }
-  class PerformanceObserver extends Observer {
-    static supportedEntryTypes = [];
   }
   // Promises rejected without a handler, reported once the jobs that might
   // still handle them have run.
@@ -2271,7 +2275,7 @@
     requestIdleCallback: (fn) => addTimer(() => fn({ didTimeout: false, timeRemaining: () => 50 }), 1, [], false),
     cancelIdleCallback: (id) => timers.delete(id),
     queueMicrotask: (fn) => Promise.resolve().then(fn),
-    structuredClone: (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v))),
+    structuredClone: (v, options) => (typeof v !== "symbol" && Object(v) !== v ? v : chunk("data").structuredClone(v, options)),
     fetch: (input, init) => chunk("net").fetch(input, init),
     URL,
     URLSearchParams,
@@ -2290,7 +2294,7 @@
     close() {},
     focus() {},
     blur() {},
-    postMessage() {},
+    postMessage: (...args) => chunk("data").postMessage(...args),
     print() {},
     addEventListener: (...a) => windowTarget.addEventListener(...a),
     removeEventListener: (...a) => windowTarget.removeEventListener(...a),
@@ -2302,7 +2306,6 @@
       return !e.defaultPrevented;
     },
     IntersectionObserver,
-    PerformanceObserver,
     customElements: {
       define: (name, C) => chunk("webapis").elements.define(name, C),
       get: (name) => chunk("webapis").elements.get(name),
@@ -2311,14 +2314,10 @@
       upgrade: (root) => chunk("webapis").elements.upgrade(root),
     },
     crypto: {
-      getRandomValues(arr) {
-        for (let i = 0; i < arr.length; i++) arr[i] = Math.floor(Math.random() * 256);
-        return arr;
-      },
-      randomUUID() {
-        const h = [...Array(32)].map(() => Math.floor(Math.random() * 16).toString(16));
-        h[12] = "4";
-        return `${h.slice(0, 8).join("")}-${h.slice(8, 12).join("")}-${h.slice(12, 16).join("")}-${h.slice(16, 20).join("")}-${h.slice(20).join("")}`;
+      getRandomValues: (array) => chunk("data").getRandomValues(array),
+      randomUUID: () => chunk("data").randomUUID(),
+      get subtle() {
+        return chunk("data").subtle;
       },
     },
     EventTarget,
@@ -2387,6 +2386,8 @@
   };
   lazyNames("view", "MutationObserver ResizeObserver");
   lazyNames("elements", "ShadowRoot");
+  lazyNames("data", "FileReader CryptoKey SubtleCrypto PerformanceEntry PerformanceMark PerformanceMeasure PerformanceObserver BroadcastChannel");
+  lazyNames("database", "indexedDB IDBFactory IDBDatabase IDBObjectStore IDBIndex IDBKeyRange IDBTransaction IDBRequest IDBOpenDBRequest IDBCursor IDBCursorWithValue IDBVersionChangeEvent");
   lazyNames("net", "Headers Request Response XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload WebSocket EventSource");
   lazyNames(
     "webapis",

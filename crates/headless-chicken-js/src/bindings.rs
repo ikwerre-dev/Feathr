@@ -208,6 +208,23 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, state: Shared) -> Result<()> {
         let id = st.doc.parse_beside(&html);
         Ok(st.handle(id))
     });
+    native!("crypto", _s, move |ctx: Ctx<'js>,
+                                op: String,
+                                name: String,
+                                args: Vec<String>,
+                                number: f64|
+          -> Result<
+        Option<Vec<TypedArray<'js, u8>>>,
+    > {
+        let args: Vec<_> = args.iter().map(|a| from_latin1(a)).collect();
+        crate::crypto::run(&op, &name, &args, number)
+            .map(|out| {
+                out.into_iter()
+                    .map(|bytes| TypedArray::<u8>::new(ctx.clone(), bytes))
+                    .collect()
+            })
+            .transpose()
+    });
     native!("connected", s, move |h: u32| -> bool {
         let st = s.borrow();
         st.node(h).is_some_and(|id| st.doc.is_connected(id))
