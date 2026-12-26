@@ -118,6 +118,9 @@ All notable changes to this project are documented here. The format follows
 - A `max-age` too large for a date made the request fail.
 
 ### Fixed
+- Pages stop running and rendering when nobody waits for them any more, for
+  example because a client disconnected. They used to go on to the end, on top
+  of the limit for pages running at once.
 - One request that never got an answer held a page for up to 30 seconds. Pages
   now wait 10 seconds for the next answer (`JsConfig::request_patience`), and
   so do scripts and what a screenshot draws. `wait_for` still waits longer.

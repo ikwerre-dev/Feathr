@@ -24,6 +24,7 @@ mod page_cache;
 mod report;
 mod screenshot_cache;
 mod session;
+mod stop;
 mod stream;
 
 pub use browser::{Browser, BrowserConfig, Page};
@@ -87,6 +88,7 @@ impl Error {
             Self::Render(RenderError::InvalidSize { .. }) => "invalid_size",
             Self::Render(RenderError::TooSlow) => "too_slow",
             Self::Render(RenderError::Encode(_) | RenderError::Crashed) => "render_failed",
+            Self::Render(RenderError::Cancelled) => "cancelled",
             Self::Session(_) => "session_failed",
             Self::InvalidRequest(_) => "invalid_request",
         }

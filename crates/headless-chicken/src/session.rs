@@ -10,6 +10,7 @@
 //! handle is dropped.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Instant;
 
 use headless_chicken_dom::{Document, ElementData, Link, NodeId};
@@ -24,6 +25,7 @@ use url::Url;
 use crate::Error;
 use crate::browser::Browser;
 use crate::loader::{BatchFetcher, NetLoader, Preloads};
+use crate::stop::{Leash, Stop};
 
 /// Most steps accepted by one [`Browser::run`].
 pub const MAX_STEPS: usize = 200;
@@ -325,17 +327,22 @@ struct Job {
 #[derive(Clone, Debug)]
 pub struct Session {
     jobs: mpsc::Sender<Job>,
+    /// Dropped with the last clone, which also ends a step still running.
+    _leash: Arc<Leash>,
 }
 
 impl Session {
     pub(crate) fn start(browser: Browser) -> Result<Self, Error> {
         let (jobs, mut queue) = mpsc::channel::<Job>(1);
         let runtime = Handle::try_current().map_err(|e| Error::Session(e.to_string()))?;
+        let leash = Leash::new();
+        let stop = leash.stop();
         std::thread::Builder::new()
             .name("headless-chicken-session".into())
             .spawn(move || {
                 let mut driver = Driver {
                     browser,
+                    stop,
                     runtime,
                     jar: CookieJar::new(),
                     page: None,
@@ -349,7 +356,10 @@ impl Session {
                 }
             })
             .map_err(|e| Error::Session(e.to_string()))?;
-        Ok(Self { jobs })
+        Ok(Self {
+            jobs,
+            _leash: Arc::new(leash),
+        })
     }
 
     /// Runs one step and reports what it did. Never fails as a whole: a
@@ -380,6 +390,7 @@ struct Live {
 /// Owns the page on the session thread.
 struct Driver {
     browser: Browser,
+    stop: Stop,
     runtime: Handle,
     jar: CookieJar,
     page: Option<Live>,
@@ -580,6 +591,7 @@ impl Driver {
                         self.runtime.clone(),
                     )),
                     patience: self.browser.inner.js.request_patience,
+                    stop: self.stop.clone(),
                 };
                 let _permit = self
                     .runtime
@@ -664,7 +676,8 @@ impl Driver {
         let mut referrer = self.page.take().map(|old| old.url);
         let inner = std::sync::Arc::clone(&self.browser.inner);
         let fetcher = self.browser.fetcher();
-        let config = self.browser.js_config();
+        let mut config = self.browser.js_config();
+        config.stop = Some(self.stop.flag());
         let mut next = Some((url, form));
         let mut status = 0;
         for _ in 0..MAX_HOPS {
@@ -679,7 +692,13 @@ impl Driver {
             })?;
             status = response.status;
             let doc = Document::parse(&response.body, Some(&response.url));
-            let loader = NetLoader::new(fetcher.clone(), self.runtime.clone(), &doc, &config);
+            let loader = NetLoader::new(
+                fetcher.clone(),
+                self.runtime.clone(),
+                &doc,
+                &config,
+                self.stop.clone(),
+            );
             let _permit = self.runtime.block_on(inner.js_limiter.acquire()).ok();
             let mut js = JsPage::load(doc, Box::new(loader), &config, wait).map_err(|failed| {
                 let (_, report) = *failed;

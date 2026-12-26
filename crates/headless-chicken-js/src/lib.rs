@@ -23,6 +23,8 @@ mod prelude_cache;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use headless_chicken_dom::{Document, MAX_DOM_BYTES, NodeId};
@@ -133,6 +135,19 @@ pub struct JsConfig {
     pub user_agent: String,
     /// The screen scripts see.
     pub viewport: Viewport,
+    /// Ends the run early once another thread sets it to `true`, for when
+    /// nobody waits for the page any more.
+    pub stop: Option<Arc<AtomicBool>>,
+}
+
+impl JsConfig {
+    fn stopped(&self) -> bool {
+        is_set(self.stop.as_ref())
+    }
+}
+
+fn is_set(stop: Option<&Arc<AtomicBool>>) -> bool {
+    stop.is_some_and(|stop| stop.load(Ordering::Relaxed))
 }
 
 impl Default for JsConfig {
@@ -153,6 +168,7 @@ impl Default for JsConfig {
             )
             .to_owned(),
             viewport: Viewport::default(),
+            stop: None,
         }
     }
 }
@@ -370,6 +386,7 @@ pub(crate) struct State {
     pub(crate) user_agent: String,
     pub(crate) viewport: Viewport,
     deadline: Rc<Cell<Instant>>,
+    stop: Option<Arc<AtomicBool>>,
     network_left: Duration,
     /// Longest wait for the next answer.
     patience: Duration,
@@ -430,6 +447,7 @@ impl State {
             user_agent: config.user_agent.clone(),
             viewport: config.viewport,
             deadline,
+            stop: config.stop.clone(),
             network_left: config.network_budget,
             patience: config.request_patience,
             timer_limit: config.max_timers,
@@ -441,7 +459,7 @@ impl State {
     }
 
     fn expired(&self) -> bool {
-        Instant::now() >= self.deadline.get()
+        is_set(self.stop.as_ref()) || Instant::now() >= self.deadline.get()
     }
 
     /// Runs `wait`, which blocks on the network, without charging the page's
@@ -721,8 +739,9 @@ impl JsPage {
         {
             let deadline = Rc::clone(&deadline);
             let interrupted = Rc::clone(&interrupted);
+            let config = config.clone();
             runtime.set_interrupt_handler(Some(Box::new(move || {
-                let stop = Instant::now() >= deadline.get();
+                let stop = config.stopped() || Instant::now() >= deadline.get();
                 if stop {
                     interrupted.set(true);
                 }

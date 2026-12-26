@@ -155,6 +155,10 @@ fn routes() -> Router {
             }),
         )
         .route(
+            "/busy",
+            get(|| async { html("<script>for (;;) {}</script>".to_owned()) }),
+        )
+        .route(
             "/slow-files",
             get(|| async {
                 html("<title>Slow files</title><script src=/slow></script><img src=/slow>\

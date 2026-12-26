@@ -35,6 +35,12 @@ use url::Url;
 pub trait ResourceFetcher: Sync {
     /// Fetches every URL; results are returned in the same order.
     fn fetch(&self, urls: &[Url]) -> Vec<Result<Vec<u8>, String>>;
+
+    /// Whether nobody waits for the picture any more. Checked between steps;
+    /// rendering then ends with [`RenderError::Cancelled`].
+    fn cancelled(&self) -> bool {
+        false
+    }
 }
 
 /// A fetcher that loads nothing: the page renders with inline styles only.
@@ -168,6 +174,9 @@ pub enum RenderError {
     /// The page took longer than [`PAINT_BUDGET`] to draw, or would.
     #[error("the page is too expensive to draw")]
     TooSlow,
+    /// [`ResourceFetcher::cancelled`] asked to stop.
+    #[error("cancelled")]
+    Cancelled,
     /// The renderer failed on this page.
     #[error("the renderer failed on this page")]
     Crashed,
@@ -293,6 +302,9 @@ fn draw(
     let (mut loaded, mut failed) = (0usize, 0usize);
     let mut pixels = limits::MAX_IMAGE_PIXELS;
     for _ in 0..MAX_RESOURCE_ROUNDS {
+        if fetcher.cancelled() {
+            return Err(RenderError::Cancelled);
+        }
         doc.handle_messages();
         let batch = provider.take();
         if batch.is_empty() {
@@ -339,6 +351,9 @@ fn draw(
     doc.handle_messages();
     let resources_ms = ms(resources_started.elapsed());
 
+    if fetcher.cancelled() {
+        return Err(RenderError::Cancelled);
+    }
     let layout_started = Instant::now();
     doc.resolve_at_time_origin();
     clips::contain_escapes(&mut doc);
@@ -360,7 +375,8 @@ fn draw(
     };
     let layout_ms = ms(layout_started.elapsed());
 
-    let (png, paint_ms, encode_ms) = paint_and_encode_strips(&mut doc, ratio, width, height)?;
+    let (png, paint_ms, encode_ms) =
+        paint_and_encode_strips(&mut doc, ratio, width, height, &|| fetcher.cancelled())?;
     let _ = started;
 
     Ok(Screenshot {
@@ -389,6 +405,7 @@ fn paint_and_encode_strips(
     scale: f32,
     width: u32,
     height: u32,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<(Vec<u8>, f64, f64), RenderError> {
     use std::io::Write;
     let err = |e: &dyn std::fmt::Display| RenderError::Encode(e.to_string());
@@ -422,6 +439,9 @@ fn paint_and_encode_strips(
         let mut rgba: Vec<u8> = Vec::with_capacity(width as usize * first_strip_h as usize * 4);
         let mut y: u32 = 0;
         while y < height {
+            if cancelled() {
+                return Err(RenderError::Cancelled);
+            }
             if paint_total > PAINT_BUDGET {
                 return Err(RenderError::TooSlow);
             }
