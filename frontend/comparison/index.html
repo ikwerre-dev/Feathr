@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Headless Chicken and blood-browser compared</title>
+    <meta name="description" content="Speed and memory of two small headless browsers on the same pages, with the tests each one wins." />
+    <link rel="canonical" href="https://headless-chicken.pxxl.pro/comparison/" />
+    <link rel="icon" href="/favicon.ico" sizes="48x48" />
+    <link rel="icon" href="/favicon.png" type="image/png" sizes="192x192" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Headless Chicken" />
+    <meta property="og:url" content="https://headless-chicken.pxxl.pro/comparison/" />
+    <meta property="og:title" content="Headless Chicken and blood-browser compared" />
+    <meta property="og:description" content="Speed and memory of two small headless browsers on the same pages, with the tests each one wins." />
+    <meta property="og:image" content="https://headless-chicken.pxxl.pro/og.jpg" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="stylesheet" href="/src/comparison.css" />
+  </head>
+  <body>
+    <header>
+      <a class="back" href="/">‹ Headless <em>Chicken</em></a>
+      <h1>Chicken against <em>blood-browser</em></h1>
+      <p class="lede">Two headless browsers, each in one small file with no Chromium inside. We gave both the same pages and measured time and memory.</p>
+      <div class="score" id="score"></div>
+      <p class="fine">Tests won out of 17. Closer than 5% counts as even.</p>
+    </header>
+
+    <main>
+      <div id="groups"><noscript>The charts need JavaScript. <a href="https://github.com/ikwerre-dev/headless-chicken/tree/main/bench/comparison">The raw results are on GitHub.</a></noscript></div>
+
+      <section class="pick">
+        <h2>Which one to pick</h2>
+        <div class="cards">
+          <article>
+            <h3>Headless Chicken</h3>
+            <ul>
+              <li>You open lots of different pages and memory matters.</li>
+              <li>Your pages run heavy scripts.</li>
+              <li>You want a browser inside a Rust program.</li>
+              <li>You keep a server waiting for work: 4 MB idle, against 17 MB.</li>
+            </ul>
+            <a href="https://github.com/ikwerre-dev/headless-chicken">Headless Chicken on GitHub</a>
+          </article>
+          <article>
+            <h3>blood-browser</h3>
+            <ul>
+              <li>You mostly open React apps.</li>
+              <li>You take pictures of very long pages.</li>
+              <li>You have Selenium scripts to keep.</li>
+              <li>You want to install it with one command.</li>
+            </ul>
+            <a href="https://github.com/context-dot-dev/blood-browser">blood-browser on GitHub</a>
+          </article>
+        </div>
+        <p class="both">Both run a page's JavaScript, take screenshots, save PDFs and Markdown, work with Playwright and Puppeteer, and serve AI agents over MCP. Both pass all 66 of our browser feature checks.</p>
+      </section>
+
+      <section class="how">
+        <h2>How we measured</h2>
+        <p>We make Headless Chicken, so please check our work. Both browsers opened the same pages from a server on the same computer, taking turns, and every answer was checked. Times are medians. Memory is the most each used, added up over all its processes; for the busy server it is what was in use after the last round.</p>
+        <p>Measured on 26 December 2026 on an Apple M4 with 16 GB, with Headless Chicken at commit 58548ff and the official blood-browser 0.1.1. Other computers and other pages will give other numbers, and memory on a busy server changes from run to run.</p>
+        <p><a href="https://github.com/ikwerre-dev/headless-chicken/tree/main/bench/comparison">Scripts and raw results</a></p>
+      </section>
+    </main>
+
+    <footer>
+      <p>Built by <a href="https://honour.pxxl.pro">Robinson Honour</a>. blood-browser is made by Context.dev, who had no part in this page.</p>
+    </footer>
+    <script type="module" src="/src/comparison.ts"></script>
+  </body>
+</html>

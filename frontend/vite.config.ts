@@ -28,8 +28,8 @@ const contentSecurityPolicy: Plugin = {
 
 export default defineConfig({
   plugins: [contentSecurityPolicy],
-  // The landing page (/), the API demo (/demo.html) and image credits.
-  build: { rollupOptions: { input: ["index.html", "demo.html", "credits.html"] } },
+  // The landing page (/), the API demo (/demo.html), image credits and /comparison.
+  build: { rollupOptions: { input: ["index.html", "demo.html", "credits.html", "comparison/index.html"] } },
   server: {
     port: 5173,
     proxy: {
