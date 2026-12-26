@@ -10,9 +10,18 @@ use jiff::{Timestamp, tz::TimeZone};
 use rquickjs::{Ctx, Exception, Function, Object, Result, TypedArray};
 use url::Url;
 
-use crate::State;
+use crate::{Credentials, PageEvent, PageRequest, State};
 
 type Shared = Rc<RefCell<State>>;
+
+/// Bytes sent as a string with one character for each. Reading a typed
+/// array's memory would need `unsafe`.
+pub(crate) fn from_latin1(text: &str) -> Vec<u8> {
+    if text.is_ascii() {
+        return text.as_bytes().to_vec();
+    }
+    text.chars().map(|c| c as u8).collect()
+}
 
 /// Fails a call that would make the document outgrow its limit.
 fn check_room(ctx: &Ctx<'_>, state: &State, bytes: usize) -> Result<()> {
@@ -333,20 +342,65 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, state: Shared) -> Result<()> {
     // Starts a request and returns its id. The result arrives later through
     // `__headless_chicken_fetched`.
     native!("fetch", s, move |url: String,
-                              headers: Vec<String>|
+                              method: String,
+                              headers: Vec<String>,
+                              body: Option<String>,
+                              binary: bool,
+                              credentials: u32|
           -> u32 {
         let mut st = s.borrow_mut();
-        let resolved = st
-            .doc
-            .base_url()
-            .and_then(|b| b.join(&url).ok())
-            .or_else(|| Url::parse(&url).ok());
+        let resolved = st.resolve(&url);
         let mut headers = headers.into_iter();
         let mut pairs = Vec::new();
         while let (Some(name), Some(value)) = (headers.next(), headers.next()) {
             pairs.push((name, value));
         }
-        st.start_fetch(resolved, url, pairs)
+        let body = body.map(|body| {
+            if binary {
+                from_latin1(&body)
+            } else {
+                body.into_bytes()
+            }
+        });
+        let credentials = match credentials {
+            0 => Credentials::Omit,
+            2 => Credentials::Include,
+            _ => Credentials::SameOrigin,
+        };
+        st.start_fetch(resolved, &url, |url| PageRequest {
+            url,
+            method,
+            headers: pairs,
+            body,
+            credentials,
+        })
+    });
+    // Opens a WebSocket or an event stream; what happens to it arrives
+    // through `__headless_chicken_heard`.
+    native!("connect", s, move |url: String,
+                                protocols: Vec<String>|
+          -> u32 {
+        let mut st = s.borrow_mut();
+        let resolved = st.resolve(&url);
+        st.connect(resolved, protocols)
+    });
+    // 1: text, 2: bytes, 3: close with a code.
+    native!("say", s, move |id: u32,
+                            kind: u32,
+                            data: String,
+                            code: u16| {
+        let said = match kind {
+            1 => PageEvent::Text(data),
+            2 => PageEvent::Bytes(from_latin1(&data)),
+            _ => PageEvent::Closed { code, reason: data },
+        };
+        s.borrow_mut().say(id, said);
+    });
+    native!("cookies", s, move || -> Option<String> {
+        s.borrow_mut().loader.cookies()
+    });
+    native!("setCookie", s, move |cookie: String| -> bool {
+        s.borrow_mut().loader.set_cookie(&cookie)
     });
     native!("error", s, move |message: String| {
         s.borrow_mut().error(message);
@@ -357,10 +411,10 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, state: Shared) -> Result<()> {
             TypedArray::<u8>::new(ctx, text.into_bytes())
         })?,
     )?;
-    // Takes a plain array: reading a typed array's memory needs `unsafe`.
     api.set(
         "decode",
-        Function::new(ctx.clone(), |bytes: Vec<u8>| -> String {
+        Function::new(ctx.clone(), |bytes: String| -> String {
+            let bytes = from_latin1(&bytes);
             let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
             String::from_utf8_lossy(bytes).into_owned()
         })?,

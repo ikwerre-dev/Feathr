@@ -14,7 +14,10 @@ mod cache;
 mod cookies;
 mod gate;
 mod guard;
+mod live;
 mod trackers;
+
+pub use live::{Connection, Said};
 
 pub use cookies::{CookieJar, MAX_COOKIE_BYTES, MAX_COOKIES};
 
@@ -28,7 +31,7 @@ use http::header::{
     ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, COOKIE,
     IF_MODIFIED_SINCE, IF_NONE_MATCH, LOCATION, ORIGIN, REFERER, SET_COOKIE, USER_AGENT,
 };
-use http::{HeaderValue, Request, StatusCode, Version};
+use http::{HeaderValue, Method, Request, StatusCode, Version};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper_rustls::HttpsConnector;
@@ -158,6 +161,9 @@ pub struct RawResponse {
     pub status: u16,
     /// The `Content-Type` header, if any.
     pub content_type: Option<String>,
+    /// Every header the server sent, with lower-case names. Empty when the
+    /// response came from the HTTP cache.
+    pub headers: Vec<(String, String)>,
     /// Body after content decoding.
     pub body: Vec<u8>,
     /// Wall-clock time for the whole request.
@@ -190,6 +196,8 @@ impl RawResponse {
 #[derive(Clone)]
 pub struct Fetcher {
     client: Client<HttpsConnector<HttpConnector<guard::Resolver>>, Full<Bytes>>,
+    /// For WebSockets, which need HTTP/1.1.
+    connector: HttpsConnector<HttpConnector<guard::Resolver>>,
     user_agent: HeaderValue,
     config: Arc<FetchConfig>,
     cache: Option<Arc<cache::HttpCache>>,
@@ -254,6 +262,11 @@ impl Fetcher {
         http.enforce_http(false);
         http.set_nodelay(true);
         http.set_connect_timeout(Some(config.connect_timeout));
+        let connector = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_tls_config(tls.clone())
+            .https_or_http()
+            .enable_http1()
+            .wrap_connector(http.clone());
         let https = hyper_rustls::HttpsConnectorBuilder::new()
             .with_tls_config(tls)
             .https_or_http()
@@ -270,6 +283,7 @@ impl Fetcher {
             .map_err(|_| FetchError::Http("user agent contains invalid characters".into()))?;
         Ok(Self {
             client,
+            connector,
             user_agent,
             config: Arc::new(config.clone()),
             cache: (config.cache_bytes > 0)
@@ -350,18 +364,22 @@ impl Fetcher {
     /// Non-2xx responses are returned (with their status) rather than treated
     /// as errors, like a browser would render an error page.
     pub async fn get(&self, url: &Url) -> Result<Response, FetchError> {
-        self.fetch(url, true).await.map(RawResponse::into_text)
+        self.fetch(url, true, None)
+            .await
+            .map(RawResponse::into_text)
     }
 
     /// Fetches a subresource (script, JSON, text) with `GET`. Same limits as
     /// [`Fetcher::get`], but any content type is accepted.
     pub async fn get_resource(&self, url: &Url) -> Result<Response, FetchError> {
-        self.fetch(url, false).await.map(RawResponse::into_text)
+        self.fetch(url, false, None)
+            .await
+            .map(RawResponse::into_text)
     }
 
     /// Fetches any resource and returns its body as bytes, unmodified.
     pub async fn get_bytes(&self, url: &Url) -> Result<RawResponse, FetchError> {
-        self.fetch(url, false).await
+        self.fetch(url, false, None).await
     }
 
     /// Like [`Fetcher::get_resource`], sending `headers` too. Responses can
@@ -379,7 +397,8 @@ impl Fetcher {
             headers,
             ..Navigation::default()
         };
-        self.uncached(url, false, &request).await
+        let raw = self.uncached(url, false, &request).await?;
+        Ok(raw.into_text())
     }
 
     /// Loads a document the way a user's navigation does: `form` (an
@@ -399,12 +418,105 @@ impl Fetcher {
         referrer: Option<&Url>,
     ) -> Result<Response, FetchError> {
         let request = Navigation {
-            form,
+            method: if form.is_some() {
+                Method::POST
+            } else {
+                Method::GET
+            },
+            body: form.map(|f| Bytes::copy_from_slice(f.as_bytes())),
             jar,
             referrer,
-            headers: &[],
+            ..Navigation::default()
         };
-        self.uncached(url, true, &request).await
+        let raw = self.uncached(url, true, &request).await?;
+        Ok(raw.into_text())
+    }
+
+    /// Makes a request for a script, as `fetch` and `XMLHttpRequest` do.
+    ///
+    /// Anything another origin would not get from a plain link or form is
+    /// only sent after that origin agreed to it (a CORS preflight), and
+    /// cookies of another origin are only used if it allows that.
+    pub async fn call(&self, call: Call<'_>) -> Result<RawResponse, FetchError> {
+        let method = Method::from_bytes(call.method.as_bytes())
+            .ok()
+            .filter(|m| !matches!(*m, Method::CONNECT | Method::TRACE))
+            .ok_or_else(|| FetchError::Http(format!("method `{}` not allowed", call.method)))?;
+        let foreign = call.is_foreign();
+        let jar = call.jar.filter(|_| match call.credentials {
+            Credentials::Omit => false,
+            Credentials::SameOrigin => !foreign,
+            Credentials::Include => true,
+        });
+        let personal = jar.is_some_and(|jar| jar.header_for(call.url).is_some());
+        let plain = method == Method::GET && call.headers.is_empty() && !personal;
+        if plain && !(foreign && jar.is_some()) {
+            return self.fetch(call.url, false, jar).await;
+        }
+        let unusual = call.unusual_headers();
+        let simple = matches!(method, Method::GET | Method::HEAD | Method::POST);
+        if foreign && !(simple && unusual.is_empty()) {
+            self.preflight(&call, &method, &unusual).await?;
+        }
+        let request = Navigation {
+            method,
+            body: call.body.map(Bytes::from),
+            jar,
+            referrer: None,
+            page: Some(call.page),
+            headers: call.headers,
+        };
+        let raw = self.uncached(call.url, false, &request).await?;
+        if foreign && jar.is_some() {
+            let origin = call.page.origin().ascii_serialization();
+            let allowed = header(&raw.headers, "access-control-allow-origin") == origin
+                && header(&raw.headers, "access-control-allow-credentials") == "true";
+            if !allowed {
+                return Err(refused("sending cookies"));
+            }
+        }
+        Ok(raw)
+    }
+
+    async fn preflight(
+        &self,
+        call: &Call<'_>,
+        method: &Method,
+        unusual: &[String],
+    ) -> Result<(), FetchError> {
+        let mut headers = vec![(
+            "access-control-request-method".to_owned(),
+            method.to_string(),
+        )];
+        if !unusual.is_empty() {
+            headers.push((
+                "access-control-request-headers".to_owned(),
+                unusual.join(","),
+            ));
+        }
+        let request = Navigation {
+            method: Method::OPTIONS,
+            page: Some(call.page),
+            headers: &headers,
+            ..Navigation::default()
+        };
+        let answer = self.uncached(call.url, false, &request).await?;
+        let get = |name| header(&answer.headers, name);
+        let origin = call.page.origin().ascii_serialization();
+        if !(200..300).contains(&answer.status)
+            || !lists(get("access-control-allow-origin"), &origin)
+        {
+            return Err(refused("this request"));
+        }
+        let simple = matches!(*method, Method::GET | Method::HEAD | Method::POST);
+        if !simple && !lists(get("access-control-allow-methods"), method.as_str()) {
+            return Err(refused(method.as_str()));
+        }
+        let allowed = get("access-control-allow-headers");
+        match unusual.iter().find(|name| !lists(allowed, name)) {
+            Some(name) => Err(refused(name)),
+            None => Ok(()),
+        }
     }
 
     async fn uncached(
@@ -412,7 +524,7 @@ impl Fetcher {
         url: &Url,
         document_only: bool,
         request: &Navigation<'_>,
-    ) -> Result<Response, FetchError> {
+    ) -> Result<RawResponse, FetchError> {
         let started = Instant::now();
         match tokio::time::timeout(
             self.config.timeout,
@@ -422,7 +534,7 @@ impl Fetcher {
         {
             Ok(Ok(Fetched::Full(mut raw, _))) => {
                 raw.elapsed = started.elapsed();
-                Ok(raw.into_text())
+                Ok(raw)
             }
             Ok(Ok(Fetched::NotModified(_))) => {
                 Err(FetchError::Http("unexpected 304 Not Modified".into()))
@@ -437,7 +549,12 @@ impl Fetcher {
         self.cache.as_ref().map_or(0, |c| c.len())
     }
 
-    async fn fetch(&self, url: &Url, document_only: bool) -> Result<RawResponse, FetchError> {
+    async fn fetch(
+        &self,
+        url: &Url,
+        document_only: bool,
+        jar: Option<&CookieJar>,
+    ) -> Result<RawResponse, FetchError> {
         if self.skip_trackers && trackers::is_tracker(url) {
             return Err(FetchError::Tracker);
         }
@@ -458,7 +575,15 @@ impl Fetcher {
 
         let result = match tokio::time::timeout(
             self.config.timeout,
-            self.fetch_inner(url, document_only, validators, &Navigation::default()),
+            self.fetch_inner(
+                url,
+                document_only,
+                validators,
+                &Navigation {
+                    jar,
+                    ..Navigation::default()
+                },
+            ),
         )
         .await
         {
@@ -538,10 +663,10 @@ impl Fetcher {
         let mut current = url.clone();
         let mut redirects = 0usize;
         // One more try on a new connection, for requests safe to repeat.
-        let mut retry = navigation.form.is_none();
-        let mut form = navigation
-            .form
-            .map(|f| Bytes::copy_from_slice(f.as_bytes()));
+        let mut method = navigation.method.clone();
+        let mut retry = matches!(method, Method::GET | Method::HEAD);
+        let mut payload = navigation.body.clone();
+        let site = navigation.page.or(navigation.referrer);
         'request: loop {
             if !matches!(current.scheme(), "http" | "https") {
                 return Err(FetchError::UnsupportedScheme(current.scheme().to_owned()));
@@ -555,24 +680,32 @@ impl Fetcher {
             if self.config.block_private && guard::names_private_address(&current) {
                 return Err(FetchError::PrivateAddress);
             }
-            let mut builder = match &form {
+            let mut builder = Request::builder()
+                .method(method.clone())
+                .uri(current.as_str());
+            if let Some(body) = &payload {
                 // An explicit length: over HTTP/2 some servers read an
                 // empty body without one.
-                Some(body) => Request::post(current.as_str())
-                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .header(CONTENT_LENGTH, body.len()),
-                None => Request::get(current.as_str()),
-            };
-            if let Some(cookie) = navigation.jar.and_then(|jar| {
-                jar.header_for_navigation(&current, navigation.referrer, form.is_some())
-            }) {
+                builder = builder.header(CONTENT_LENGTH, body.len());
+            }
+            if navigation.page.is_none() && payload.is_some() {
+                builder = builder.header(CONTENT_TYPE, "application/x-www-form-urlencoded");
+            }
+            // Other websites get fewer cookies, and the least when it is
+            // not the user who goes there.
+            let strict = navigation.page.is_some() || payload.is_some();
+            if let Some(cookie) = navigation
+                .jar
+                .and_then(|jar| jar.header_for_navigation(&current, site, strict))
+            {
                 builder = builder.header(COOKIE, cookie);
             }
-            if let Some(from) = navigation.referrer {
+            if let Some(from) = site {
                 if let Some(referer) = referer_for(from, &current) {
                     builder = builder.header(REFERER, referer);
                 }
-                if form.is_some() {
+                let foreign = navigation.page.is_some() && from.origin() != current.origin();
+                if foreign || !matches!(method, Method::GET | Method::HEAD) {
                     builder = builder.header(ORIGIN, from.origin().ascii_serialization());
                 }
             }
@@ -604,7 +737,7 @@ impl Fetcher {
                 .header(USER_AGENT, self.user_agent.clone())
                 .header(ACCEPT, accept)
                 .header(ACCEPT_ENCODING, "gzip, deflate, br")
-                .body(Full::new(form.clone().unwrap_or_default()))
+                .body(Full::new(payload.clone().unwrap_or_default()))
                 .map_err(|e| FetchError::Http(e.to_string()))?;
             let response = match self.send(request).await {
                 Ok(response) => response,
@@ -649,7 +782,10 @@ impl Fetcher {
                     status,
                     StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT
                 ) {
-                    form = None;
+                    payload = None;
+                    if method != Method::HEAD {
+                        method = Method::GET;
+                    }
                 }
                 current = current
                     .join(location)
@@ -671,6 +807,12 @@ impl Fetcher {
             if declared.is_some_and(|len| len > limit) {
                 return Err(FetchError::TooLarge { limit });
             }
+            let all = headers
+                .iter()
+                .filter_map(|(name, value)| {
+                    Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
+                })
+                .collect();
             let encoding = headers
                 .get(CONTENT_ENCODING)
                 .and_then(|v| v.to_str().ok())
@@ -704,6 +846,7 @@ impl Fetcher {
                     url: current,
                     status: status.as_u16(),
                     content_type,
+                    headers: all,
                     body,
                     elapsed: Duration::ZERO,
                     from_cache: false,
@@ -717,10 +860,93 @@ impl Fetcher {
 /// What makes a request a user navigation rather than a plain `GET`.
 #[derive(Default)]
 struct Navigation<'a> {
-    form: Option<&'a str>,
+    method: Method,
+    /// A form, or whatever a script sends.
+    body: Option<Bytes>,
     jar: Option<&'a CookieJar>,
     referrer: Option<&'a Url>,
+    /// The page whose script makes this request.
+    page: Option<&'a Url>,
     headers: &'a [(String, String)],
+}
+
+/// Which requests of a script carry cookies.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Credentials {
+    /// None.
+    Omit,
+    /// Those to the page's own origin.
+    #[default]
+    SameOrigin,
+    /// All of them. Another origin has to allow it.
+    Include,
+}
+
+/// A request made by a script on a page, for [`Fetcher::call`].
+#[derive(Debug)]
+pub struct Call<'a> {
+    /// The page the script runs on.
+    pub page: &'a Url,
+    /// Where the request goes.
+    pub url: &'a Url,
+    /// The method, in upper case.
+    pub method: &'a str,
+    /// Headers the script set.
+    pub headers: &'a [(String, String)],
+    /// What to send.
+    pub body: Option<Vec<u8>>,
+    /// Which cookies to send.
+    pub credentials: Credentials,
+    /// Where cookies come from and go to.
+    pub jar: Option<&'a CookieJar>,
+}
+
+impl Call<'_> {
+    fn is_foreign(&self) -> bool {
+        self.page.origin() != self.url.origin()
+    }
+
+    /// The headers another origin has to agree to first.
+    fn unusual_headers(&self) -> Vec<String> {
+        self.headers
+            .iter()
+            .filter(|(name, value)| !is_simple_header(name, value))
+            .map(|(name, _)| name.to_ascii_lowercase())
+            .collect()
+    }
+}
+
+/// Headers pages may send anywhere without asking (Fetch standard).
+fn is_simple_header(name: &str, value: &str) -> bool {
+    match name.to_ascii_lowercase().as_str() {
+        "accept" | "accept-language" | "content-language" => value.len() <= 128,
+        "content-type" => {
+            let kind = value.split(';').next().unwrap_or("").trim();
+            [
+                "application/x-www-form-urlencoded",
+                "multipart/form-data",
+                "text/plain",
+            ]
+            .iter()
+            .any(|simple| kind.eq_ignore_ascii_case(simple))
+        }
+        _ => false,
+    }
+}
+
+fn header<'a>(headers: &'a [(String, String)], name: &str) -> &'a str {
+    headers
+        .iter()
+        .find(|(n, _)| n == name)
+        .map_or("", |(_, value)| value.trim())
+}
+
+/// Whether a comma-separated header contains `wanted` or `*`.
+fn lists(value: &str, wanted: &str) -> bool {
+    value
+        .split(',')
+        .map(str::trim)
+        .any(|item| item == "*" || item.eq_ignore_ascii_case(wanted))
 }
 
 /// The `Referer` browsers send by default: the full URL (without
@@ -741,6 +967,10 @@ fn referer_for(from: &Url, to: &Url) -> Option<String> {
     } else {
         Some(format!("{}/", from.origin().ascii_serialization()))
     }
+}
+
+fn refused(what: &str) -> FetchError {
+    FetchError::Http(format!("the other website does not allow {what} (CORS)"))
 }
 
 enum Fetched {
@@ -768,6 +998,7 @@ fn from_entry(entry: &cache::Entry, started: Instant) -> RawResponse {
         url: entry.url.clone(),
         status: 200,
         content_type: entry.content_type.clone(),
+        headers: Vec::new(),
         body: entry.body.as_ref().clone(),
         elapsed: started.elapsed(),
         from_cache: true,

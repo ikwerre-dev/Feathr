@@ -56,12 +56,17 @@ __headless_chicken_withInternals((I) => {
         }
       }
     }
-    append(k, v) {
-      this._e.push([String(k), String(v)]);
+    append(k, v, filename) {
+      if (v instanceof Blob && (filename !== undefined || !(v instanceof File))) v = new File([v], filename ?? "blob", { type: v.type });
+      this._e.push([String(k), v instanceof Blob ? v : String(v)]);
     }
-    set(k, v) {
-      this.delete(k);
-      this.append(k, v);
+    set(k, v, filename) {
+      const at = this._e.findIndex(([n]) => n === String(k));
+      this.append(k, v, filename);
+      if (at < 0) return;
+      const entry = this._e.pop();
+      this._e = this._e.filter(([n], i) => n !== String(k) || i === at);
+      this._e[at] = entry;
     }
     delete(k) {
       this._e = this._e.filter(([n]) => n !== String(k));
@@ -137,7 +142,7 @@ __headless_chicken_withInternals((I) => {
           bytes = bytes.subarray(0, start);
         }
       }
-      return F.decode(Array.from(bytes));
+      return F.decode(I.latin1(bytes));
     }
   }
 
@@ -470,7 +475,7 @@ __headless_chicken_withInternals((I) => {
       return new Blob([this._b.slice(a, b)], { type });
     }
     async text() {
-      return F.decode(Array.from(this._b));
+      return F.decode(I.latin1(this._b));
     }
     async arrayBuffer() {
       return this._b.slice().buffer;
@@ -1147,5 +1152,6 @@ __headless_chicken_withInternals((I) => {
     AbortController, AbortSignal, FormData, TextEncoder, TextDecoder, DOMException,
     ReadableStream, WritableStream, TransformStream, TextDecoderStream, TextEncoderStream,
     MessageChannel, MessagePort, Blob, File, Animation,
+    bytesOf, concat, toBytes: (blob) => blob._b, blobAt: () => null,
   });
 });

@@ -31,6 +31,8 @@ pub(crate) enum Chunk {
     WebApis,
     /// `Intl` and the `toLocale…` methods (`intl.js`).
     Intl,
+    /// `fetch`, `XMLHttpRequest`, WebSockets (`net.js`).
+    Net,
 }
 
 impl Chunk {
@@ -40,6 +42,7 @@ impl Chunk {
             "automation" => Some(Self::Automation),
             "webapis" => Some(Self::WebApis),
             "intl" => Some(Self::Intl),
+            "net" => Some(Self::Net),
             _ => None,
         }
     }
@@ -50,6 +53,7 @@ impl Chunk {
             Self::Automation => "headless-chicken:automation",
             Self::WebApis => "headless-chicken:webapis",
             Self::Intl => "headless-chicken:intl",
+            Self::Net => "headless-chicken:net",
         }
     }
 
@@ -59,16 +63,12 @@ impl Chunk {
             Self::Automation => include_str!("automation.js"),
             Self::WebApis => include_str!("webapis.js"),
             Self::Intl => include_str!("intl.js"),
+            Self::Net => include_str!("net.js"),
         }
     }
 
     fn cache(self) -> &'static OnceLock<Option<Vec<u8>>> {
-        static CACHES: [OnceLock<Option<Vec<u8>>>; 4] = [
-            OnceLock::new(),
-            OnceLock::new(),
-            OnceLock::new(),
-            OnceLock::new(),
-        ];
+        static CACHES: [OnceLock<Option<Vec<u8>>>; 5] = [const { OnceLock::new() }; 5];
         &CACHES[self as usize]
     }
 }

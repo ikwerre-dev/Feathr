@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use headless_chicken_dom::{Document, MAX_DOM_BYTES, NodeId};
-use rquickjs::{CatchResultExt, Context, Function, Module, Runtime};
+use rquickjs::{CatchResultExt, Context, Function, IntoJs, Module, Runtime, TypedArray, Value};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -68,8 +68,31 @@ pub trait ResourceLoader {
 
     /// Waits up to `timeout` for a request accepted by
     /// [`start`](Self::start) to finish, in whatever order they do.
-    fn next(&mut self, _timeout: Duration) -> Option<(u32, Result<PageResponse, String>)> {
+    fn next(&mut self, _timeout: Duration) -> Option<(u32, PageEvent)> {
         None
+    }
+
+    /// Starts opening a WebSocket (`ws`, `wss`) or an event stream (`http`,
+    /// `https`). What happens to it is reported by [`next`](Self::next),
+    /// from [`PageEvent::Open`] to [`PageEvent::Closed`]. Returns `false`
+    /// (the default) when that is not possible.
+    fn connect(&mut self, _id: u32, _url: &Url, _protocols: Vec<String>) -> bool {
+        false
+    }
+
+    /// Sends a message over a connection, or closes it.
+    fn say(&mut self, _id: u32, _said: PageEvent) {}
+
+    /// What `document.cookie` shows, or `None` (the default) when this
+    /// loader keeps no cookies.
+    fn cookies(&mut self) -> Option<String> {
+        None
+    }
+
+    /// Stores what a script assigned to `document.cookie`. Returns `false`
+    /// (the default) when this loader keeps no cookies.
+    fn set_cookie(&mut self, _cookie: &str) -> bool {
+        false
     }
 
     /// Aborts any in-flight requests started by [`start`](Self::start) after
@@ -82,8 +105,25 @@ pub trait ResourceLoader {
 pub struct PageRequest {
     /// Absolute URL.
     pub url: Url,
-    /// Headers the page set. The loader decides which may be sent.
+    /// The method, in upper case.
+    pub method: String,
+    /// Headers the page set, without those pages may not set.
     pub headers: Vec<(String, String)>,
+    /// What to send.
+    pub body: Option<Vec<u8>>,
+    /// Which cookies go along.
+    pub credentials: Credentials,
+}
+
+/// Which cookies a [`PageRequest`] carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Credentials {
+    /// None.
+    Omit,
+    /// Those of the page's own origin.
+    SameOrigin,
+    /// Those of any origin that allows it.
+    Include,
 }
 
 /// The answer to a [`PageRequest`].
@@ -91,10 +131,46 @@ pub struct PageRequest {
 pub struct PageResponse {
     /// HTTP status.
     pub status: u16,
-    /// Body as text.
-    pub body: String,
-    /// The `Content-Type` header.
-    pub content_type: Option<String>,
+    /// The body.
+    pub body: Vec<u8>,
+    /// Response headers, with lower-case names.
+    pub headers: Vec<(String, String)>,
+    /// Where the answer came from, after redirects.
+    pub url: Option<Url>,
+}
+
+/// News about a request or connection of the page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PageEvent {
+    /// A [`PageRequest`] was answered, or why it was not.
+    Answer(Result<PageResponse, String>),
+    /// A connection is open. For WebSockets, with the chosen protocol.
+    Open(String),
+    /// A text message, or a piece of an event stream.
+    Text(String),
+    /// A binary message.
+    Bytes(Vec<u8>),
+    /// A connection ended.
+    Closed {
+        /// WebSocket close code; 1006 when it broke.
+        code: u16,
+        /// Why.
+        reason: String,
+    },
+}
+
+impl PageEvent {
+    fn broken(reason: impl Into<String>) -> Self {
+        Self::Closed {
+            code: 1006,
+            reason: reason.into(),
+        }
+    }
+}
+
+/// Response headers pages never see.
+fn hidden_header(name: &str) -> bool {
+    matches!(name, "set-cookie" | "set-cookie2")
 }
 
 /// A loader that refuses every request. Useful for tests and offline runs.
@@ -229,6 +305,16 @@ pub struct Wait {
 fn is_idle(until: &WaitUntil) -> bool {
     *until == WaitUntil::Idle
 }
+
+/// Most WebSockets and event streams a page may have open.
+const MAX_CONNECTIONS: usize = 32;
+
+/// A page with nothing left to do but listen to an open connection counts as
+/// loaded once that was silent for this long,
+const QUIET: Duration = Duration::from_millis(250);
+
+/// or after this long.
+const LISTENING: Duration = Duration::from_secs(3);
 
 /// Longest virtual wait a caller can ask for.
 pub const MAX_WAIT: Duration = Duration::from_secs(600);
@@ -397,8 +483,10 @@ pub(crate) struct State {
     next_fetch: u32,
     /// Requests the loader is working on.
     in_flight: Vec<u32>,
-    /// Finished requests the page has not been told about.
-    fetched: VecDeque<(u32, PageResponse)>,
+    /// WebSockets and event streams, open or about to be.
+    connections: Vec<u32>,
+    /// News the page has not been told about.
+    fetched: VecDeque<(u32, PageEvent)>,
     /// Set when a promise was rejected without a handler.
     rejections: Rc<Cell<bool>>,
 }
@@ -409,8 +497,12 @@ fn embedded(url: &Url) -> Result<PageResponse, String> {
     let (body, _) = data.decode_to_vec().map_err(|err| err.to_string())?;
     Ok(PageResponse {
         status: 200,
-        body: String::from_utf8_lossy(&body).into_owned(),
-        content_type: Some(data.mime_type().to_string()),
+        headers: vec![
+            ("content-type".into(), data.mime_type().to_string()),
+            ("content-length".into(), body.len().to_string()),
+        ],
+        body,
+        url: Some(url.clone()),
     })
 }
 
@@ -467,6 +559,7 @@ impl State {
             timer_limit: config.max_timers,
             next_fetch: 0,
             in_flight: Vec::new(),
+            connections: Vec::new(),
             fetched: VecDeque::new(),
             rejections: Rc::new(Cell::new(false)),
         }
@@ -500,18 +593,24 @@ impl State {
         result
     }
 
+    /// An address used by the page.
+    pub(crate) fn resolve(&self, address: &str) -> Option<Url> {
+        let base = self.doc.base_url();
+        base.and_then(|b| b.join(address).ok())
+            .or_else(|| Url::parse(address).ok())
+    }
+
     /// Starts a page request; its result is delivered by [`deliver`].
     pub(crate) fn start_fetch(
         &mut self,
         url: Option<Url>,
-        raw: String,
-        headers: Vec<(String, String)>,
+        raw: &str,
+        request: impl FnOnce(Url) -> PageRequest,
     ) -> u32 {
         self.next_fetch += 1;
         let id = self.next_fetch;
         let Some(url) = url else {
-            self.console("warn", &format!("fetch {raw} failed: invalid URL"));
-            self.fetched.push_back((id, PageResponse::default()));
+            self.finish_fetch(id, Err(format!("{raw}: invalid URL")));
             return id;
         };
         if url.scheme() == "data" {
@@ -523,62 +622,104 @@ impl State {
             self.finish_fetch(id, Err(format!("{url}: load limit reached")));
             return id;
         }
-        // Custom headers across origins would need a CORS preflight.
-        let same_origin = self
-            .doc
-            .base_url()
-            .is_some_and(|base| base.origin() == url.origin());
-        let headers = headers
-            .into_iter()
-            .filter(|(name, _)| same_origin && !forbidden_header(name))
-            .collect();
-        let request = PageRequest { url, headers };
+        let mut request = request(url);
+        request.headers.retain(|(name, _)| !forbidden_header(name));
         self.loads_left -= 1;
         self.report.network_loads += 1;
         if self.loader.start(id, &request) {
             self.in_flight.push(id);
-        } else {
+        } else if request.method == "GET" {
             let result = self
                 .off_the_clock(|st| st.loader.load(&request.url))
                 .map(|(status, body)| PageResponse {
                     status,
-                    body,
-                    content_type: None,
+                    body: body.into_bytes(),
+                    headers: Vec::new(),
+                    url: None,
                 })
                 .map_err(|err| format!("{}: {err}", request.url));
             self.finish_fetch(id, result);
+        } else {
+            let problem = format!("{}: {} is not supported", request.url, request.method);
+            self.finish_fetch(id, Err(problem));
         }
         id
     }
 
     fn finish_fetch(&mut self, id: u32, result: Result<PageResponse, String>) {
-        let response = result.unwrap_or_else(|err| {
+        if let Err(err) = &result {
             self.console("warn", &format!("fetch failed: {err}"));
-            PageResponse::default()
-        });
-        self.fetched.push_back((id, response));
+        }
+        self.fetched.push_back((id, PageEvent::Answer(result)));
     }
 
-    /// The next finished request, waiting for one if some are in flight.
-    fn next_fetched(&mut self) -> Option<(u32, PageResponse)> {
+    /// Opens a WebSocket or an event stream for the page.
+    pub(crate) fn connect(&mut self, url: Option<Url>, protocols: Vec<String>) -> u32 {
+        self.next_fetch += 1;
+        let id = self.next_fetch;
+        let problem = match url {
+            None => "invalid address",
+            Some(_) if self.loads_left == 0 || self.connections.len() >= MAX_CONNECTIONS => {
+                "too many connections"
+            }
+            Some(url) if self.loader.connect(id, &url, protocols) => {
+                self.loads_left -= 1;
+                self.report.network_loads += 1;
+                self.in_flight.push(id);
+                self.connections.push(id);
+                return id;
+            }
+            Some(_) => "not available",
+        };
+        self.fetched.push_back((id, PageEvent::broken(problem)));
+        id
+    }
+
+    pub(crate) fn say(&mut self, id: u32, said: PageEvent) {
+        if self.connections.contains(&id) {
+            self.loader.say(id, said);
+        }
+    }
+
+    /// Waits up to `budget` for news from the loader.
+    fn listen(&mut self, budget: Duration) -> bool {
+        let Some((id, event)) = self.off_the_clock(|st| st.loader.next(budget)) else {
+            return false;
+        };
+        self.in_flight.retain(|&waiting| waiting != id);
+        match event {
+            PageEvent::Answer(result) => self.finish_fetch(id, result),
+            event => {
+                if matches!(event, PageEvent::Closed { .. }) {
+                    self.connections.retain(|&open| open != id);
+                }
+                self.fetched.push_back((id, event));
+            }
+        }
+        true
+    }
+
+    /// The next piece of news, waiting for one if requests are in flight.
+    fn next_fetched(&mut self) -> Option<(u32, PageEvent)> {
         if self.fetched.is_empty() && !self.in_flight.is_empty() {
             let budget = self.network_left.min(self.patience);
-            match self.off_the_clock(|st| st.loader.next(budget)) {
-                Some((id, result)) => {
-                    self.in_flight.retain(|&waiting| waiting != id);
-                    self.finish_fetch(id, result);
-                }
-                None => {
-                    self.loader.cancel_pending();
-                    let given_up = std::mem::take(&mut self.in_flight);
-                    self.error(format!(
-                        "gave up waiting for {} of the page's requests",
-                        given_up.len()
-                    ));
-                    // The page hears that they failed, so it can show what
-                    // it has instead of waiting forever.
-                    let failed = |id| (id, PageResponse::default());
-                    self.fetched.extend(given_up.into_iter().map(failed));
+            if !self.listen(budget) {
+                self.loader.cancel_pending();
+                let given_up = std::mem::take(&mut self.in_flight);
+                self.error(format!(
+                    "gave up waiting for {} of the page's requests",
+                    given_up.len()
+                ));
+                // The page hears that they failed, so it can show what
+                // it has instead of waiting forever.
+                for id in given_up {
+                    let event = if self.connections.contains(&id) {
+                        self.connections.retain(|&open| open != id);
+                        PageEvent::broken("no answer")
+                    } else {
+                        PageEvent::Answer(Err("no answer".into()))
+                    };
+                    self.fetched.push_back((id, event));
                 }
             }
         }
@@ -634,7 +775,12 @@ impl State {
 
     pub(crate) fn load(&mut self, url: &Url) -> Result<(u16, String), String> {
         if url.scheme() == "data" {
-            return embedded(url).map(|file| (file.status, file.body));
+            return embedded(url).map(|file| {
+                (
+                    file.status,
+                    String::from_utf8_lossy(&file.body).into_owned(),
+                )
+            });
         }
         if self.loads_left == 0 {
             return Err("load limit reached".into());
@@ -876,6 +1022,11 @@ impl JsPage {
             .map_or(self.config.virtual_horizon, Duration::from_millis)
             .min(MAX_WAIT);
         let horizon = now + span.as_millis() as f64;
+        let mut listening = if selector.is_some() {
+            self.config.network_budget
+        } else {
+            LISTENING
+        };
         while !self.state.borrow().expired()
             && self.state.borrow().report.timers_run < self.state.borrow().timer_limit
         {
@@ -900,7 +1051,7 @@ impl JsPage {
                 Err(_) => 0,
             };
             if status != 1 {
-                if !busy {
+                if !busy && !self.overhear(&mut listening, selector.is_some()) {
                     break;
                 }
                 deliver(ctx, &self.state);
@@ -917,6 +1068,19 @@ impl JsPage {
             }
         }
         found()
+    }
+
+    /// Waits a little for something to arrive over an open connection.
+    /// Returns false when nothing did or `left` is used up.
+    fn overhear(&self, left: &mut Duration, patient: bool) -> bool {
+        let mut st = self.state.borrow_mut();
+        if st.connections.is_empty() || left.is_zero() {
+            return false;
+        }
+        let started = Instant::now();
+        let heard = st.listen(if patient { *left } else { QUIET.min(*left) });
+        *left = left.saturating_sub(started.elapsed());
+        heard
     }
 
     /// Runs the timers a page gets to between two key presses: those due
@@ -1364,19 +1528,56 @@ fn call_hook<'js, A: rquickjs::function::IntoArgs<'js>>(
     }
 }
 
+/// Text when it is, and bytes otherwise.
+fn body_value<'js>(ctx: &rquickjs::Ctx<'js>, body: Vec<u8>) -> rquickjs::Result<Value<'js>> {
+    match String::from_utf8(body) {
+        Ok(text) => text.into_js(ctx),
+        Err(bytes) => {
+            TypedArray::<u8>::new(ctx.clone(), bytes.into_bytes()).map(TypedArray::into_value)
+        }
+    }
+}
+
+/// Calls the page's callbacks for one [`PageEvent`].
+fn hand_over(ctx: &rquickjs::Ctx<'_>, state: &Rc<RefCell<State>>, id: u32, event: PageEvent) {
+    const HEARD: &str = "__headless_chicken_heard";
+    match event {
+        PageEvent::Answer(result) => {
+            let answer = result.unwrap_or_default();
+            let headers: Vec<String> = answer
+                .headers
+                .into_iter()
+                .filter(|(name, _)| !hidden_header(name))
+                .flat_map(|(name, value)| [name, value])
+                .collect();
+            let url = answer.url.map(String::from);
+            // Fails only without memory, which the page then hears of.
+            let body =
+                body_value(ctx, answer.body).unwrap_or_else(|_| Value::new_null(ctx.clone()));
+            let args = (id, answer.status, body, headers, url);
+            call_hook(ctx, state, "__headless_chicken_fetched", args);
+        }
+        PageEvent::Open(protocol) => call_hook(ctx, state, HEARD, (id, 0, protocol, 0)),
+        PageEvent::Text(text) => call_hook(ctx, state, HEARD, (id, 1, text, 0)),
+        PageEvent::Bytes(bytes) => {
+            if let Ok(bytes) = TypedArray::<u8>::new(ctx.clone(), bytes) {
+                call_hook(ctx, state, HEARD, (id, 2, bytes, 0));
+            }
+        }
+        PageEvent::Closed { code, reason } => {
+            call_hook(ctx, state, HEARD, (id, 3, reason, code));
+        }
+    }
+}
+
 /// Hands the page one finished request, waiting for it if necessary.
 /// Returns false when there is nothing to wait for.
 fn deliver(ctx: &rquickjs::Ctx<'_>, state: &Rc<RefCell<State>>) -> bool {
     let next = state.borrow_mut().next_fetched();
-    let Some((id, response)) = next else {
+    let Some((id, event)) = next else {
         return false;
     };
-    call_hook(
-        ctx,
-        state,
-        "__headless_chicken_fetched",
-        (id, response.status, response.body, response.content_type),
-    );
+    hand_over(ctx, state, id, event);
     drain(ctx, state);
     run_pending(ctx, state);
     true

@@ -4,9 +4,12 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use headless_chicken_dom::{Document, Limits};
-use headless_chicken_js::{JsConfig, PageRequest, PageResponse, ResourceLoader};
-use headless_chicken_net::{FetchError, Fetcher, RawResponse};
+use headless_chicken_js::{JsConfig, PageEvent, PageRequest, PageResponse, ResourceLoader};
+use headless_chicken_net::{
+    Call, Connection, CookieJar, Credentials, FetchError, Fetcher, RawResponse, Said,
+};
 use tokio::runtime::Handle;
+use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 use url::Url;
@@ -149,11 +152,19 @@ pub(crate) fn render_html(doc: &Document) -> String {
     copy.to_drawable_html(DRAWN)
 }
 
+type Hearing = mpsc::Sender<(u32, Said)>;
+
 /// Loads page subresources from the JavaScript thread by blocking on the
 /// shared async fetcher.
 pub(crate) struct NetLoader {
     preloads: Preloads,
+    page: Option<Url>,
+    jar: CookieJar,
     requests: JoinSet<(u32, Result<PageResponse, String>)>,
+    /// Open connections by id: how to talk to them, and what stops them.
+    connections: HashMap<u32, (mpsc::Sender<Said>, tokio::task::AbortHandle)>,
+    /// What they say.
+    heard: (Hearing, mpsc::Receiver<(u32, Said)>),
     /// Longest wait for one script.
     patience: Duration,
     stop: Stop,
@@ -161,19 +172,25 @@ pub(crate) struct NetLoader {
 
 impl NetLoader {
     /// A loader for `doc` that starts downloading its scripts right away.
+    /// `jar` holds the cookies of the page's requests.
     pub(crate) fn new(
         fetcher: Fetcher,
         runtime: Handle,
         doc: &Document,
         config: &JsConfig,
         stop: Stop,
+        jar: CookieJar,
     ) -> Self {
         let mut preloads = Preloads::new(fetcher, runtime);
         let scripts = headless_chicken_js::script_urls(doc);
         preloads.start(scripts.into_iter().take(config.max_loads));
         Self {
             preloads,
+            page: doc.base_url().cloned(),
+            jar,
             requests: JoinSet::new(),
+            connections: HashMap::new(),
+            heard: mpsc::channel(64),
             patience: config.request_patience,
             stop,
         }
@@ -203,16 +220,27 @@ impl ResourceLoader for NetLoader {
     fn start(&mut self, id: u32, request: &PageRequest) -> bool {
         let fetcher = self.preloads.fetcher.clone();
         let request = request.clone();
+        let page = self.page.clone().unwrap_or_else(|| request.url.clone());
+        let jar = self.jar.clone();
         self.requests.spawn_on(
             async move {
+                let call = Call {
+                    page: &page,
+                    url: &request.url,
+                    method: &request.method,
+                    headers: &request.headers,
+                    body: request.body,
+                    credentials: match request.credentials {
+                        headless_chicken_js::Credentials::Omit => Credentials::Omit,
+                        headless_chicken_js::Credentials::SameOrigin => Credentials::SameOrigin,
+                        headless_chicken_js::Credentials::Include => Credentials::Include,
+                    },
+                    jar: Some(&jar),
+                };
                 let result = fetcher
-                    .get_with_headers(&request.url, &request.headers)
+                    .call(call)
                     .await
-                    .map(|r| PageResponse {
-                        status: r.status,
-                        body: r.body,
-                        content_type: r.content_type,
-                    })
+                    .map(answer)
                     .map_err(|err| format!("{}: {err}", request.url));
                 (id, result)
             },
@@ -221,24 +249,110 @@ impl ResourceLoader for NetLoader {
         true
     }
 
-    fn next(&mut self, timeout: Duration) -> Option<(u32, Result<PageResponse, String>)> {
-        let requests = &mut self.requests;
-        self.preloads
-            .runtime
-            .block_on(async {
-                tokio::select! {
-                    done = requests.join_next() => done,
-                    () = tokio::time::sleep(timeout) => None,
-                    () = self.stop.wait() => None,
+    fn connect(&mut self, id: u32, url: &Url, protocols: Vec<String>) -> bool {
+        let connection = Connection {
+            url: url.clone(),
+            page: self.page.clone().unwrap_or_else(|| url.clone()),
+            protocols,
+            jar: Some(self.jar.clone()),
+        };
+        let fetcher = self.preloads.fetcher.clone();
+        let (say, said) = mpsc::channel(256);
+        let (hear, mut hearing) = mpsc::channel(1);
+        let heard = self.heard.0.clone();
+        let task = self.preloads.runtime.spawn(async move {
+            let pass_on = async {
+                while let Some(event) = hearing.recv().await {
+                    if heard.send((id, event)).await.is_err() {
+                        return;
+                    }
                 }
-            })?
-            .ok()
+            };
+            tokio::join!(fetcher.connect(connection, said, hear), pass_on);
+        });
+        self.connections.insert(id, (say, task.abort_handle()));
+        true
+    }
+
+    fn say(&mut self, id: u32, event: PageEvent) {
+        let said = match event {
+            PageEvent::Text(text) => Said::Text(text),
+            PageEvent::Bytes(bytes) => Said::Bytes(bytes),
+            PageEvent::Closed { code, reason } => Said::Closed { code, reason },
+            PageEvent::Answer(_) | PageEvent::Open(_) => return,
+        };
+        if let Some((say, task)) = self.connections.get(&id) {
+            // A server that reads nothing while the page keeps sending.
+            if matches!(say.try_send(said), Err(mpsc::error::TrySendError::Full(_))) {
+                task.abort();
+                self.connections.remove(&id);
+            }
+        }
+    }
+
+    fn cookies(&mut self) -> Option<String> {
+        let page = self.page.as_ref()?;
+        Some(self.jar.visible_to_scripts(page))
+    }
+
+    fn set_cookie(&mut self, cookie: &str) -> bool {
+        if let Some(page) = &self.page {
+            self.jar.store_from_script(page, cookie);
+        }
+        true
+    }
+
+    fn next(&mut self, timeout: Duration) -> Option<(u32, PageEvent)> {
+        let requests = &mut self.requests;
+        let heard = &mut self.heard.1;
+        self.preloads.runtime.block_on(async {
+            tokio::select! {
+                Some(done) = requests.join_next() => {
+                    let (id, result) = done.ok()?;
+                    Some((id, PageEvent::Answer(result)))
+                }
+                Some((id, said)) = heard.recv() => Some((id, match said {
+                    Said::Open(protocol) => PageEvent::Open(protocol),
+                    Said::Text(text) => PageEvent::Text(text),
+                    Said::Bytes(bytes) => PageEvent::Bytes(bytes),
+                    Said::Closed { code, reason } => PageEvent::Closed { code, reason },
+                })),
+                () = tokio::time::sleep(timeout) => None,
+                () = self.stop.wait() => None,
+            }
+        })
     }
 
     fn cancel_pending(&mut self) {
         // Dropping the previous JoinSet aborts every in-flight task without
         // leaving cancelled completions in the new set.
         self.requests = JoinSet::new();
+    }
+}
+
+impl Drop for NetLoader {
+    fn drop(&mut self) {
+        for (_, task) in self.connections.values() {
+            task.abort();
+        }
+    }
+}
+
+/// An answer the way scripts get it.
+fn answer(raw: RawResponse) -> PageResponse {
+    let mut headers = raw.headers;
+    if headers.is_empty()
+        && let Some(kind) = raw.content_type
+    {
+        headers.push(("content-type".to_owned(), kind));
+    }
+    // They describe what was sent, not the unpacked body.
+    headers.retain(|(name, _)| name != "content-encoding" && name != "content-length");
+    PageResponse {
+        status: raw.status,
+        body: raw.body,
+        headers,
+        url: Some(raw.url),
     }
 }
 

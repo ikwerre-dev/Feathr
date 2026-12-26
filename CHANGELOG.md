@@ -7,6 +7,12 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Page scripts can talk to servers the way they do in a browser: `fetch` and
+  `XMLHttpRequest` with every method, bodies (text, forms, files, bytes),
+  response headers and the cookies of the session, plus `WebSocket`,
+  `EventSource` and `navigator.sendBeacon`. Requests to other origins that
+  need permission ask for it first (CORS), and `document.cookie` shows the
+  session's cookies except `HttpOnly` ones.
 - Selectors with `:checked`, `:disabled`, `:enabled`, `:link`, `:hover`,
   `:focus`, `:target` and the like, which used to be errors, and
   `document.fonts`.
@@ -150,7 +156,7 @@ All notable changes to this project are documented here. The format follows
   animation. Pages are now drawn as they look five seconds in.
 - Menus and dialogs with `position: fixed` were drawn again every 512 pixels, or
   not at all when they sat at the bottom of the screen.
- The script time budget holds for slow built-in functions too. Searching,
+- The script time budget holds for slow built-in functions too. Searching,
   comparing and sorting very long strings, large typed arrays and huge
   `BigInt`s could run far past it, because QuickJS counts steps rather than
   time. It now comes from `vendor/rquickjs-sys`, a copy that counts long work

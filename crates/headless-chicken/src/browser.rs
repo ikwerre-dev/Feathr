@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use headless_chicken_dom::Document;
 use headless_chicken_js::{JsConfig, JsReport, Viewport, Wait};
-use headless_chicken_net::{FetchConfig, Fetcher};
+use headless_chicken_net::{CookieJar, FetchConfig, Fetcher};
 use headless_chicken_signature::{PlanCache, Signature};
 use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
@@ -376,8 +376,14 @@ impl Browser {
             let leash = Leash::new();
             config.stop = Some(leash.stop().flag());
             // Before waiting for an engine slot: scripts download meanwhile.
-            let loader =
-                NetLoader::new(fetcher, Handle::current(), &document, &config, leash.stop());
+            let loader = NetLoader::new(
+                fetcher,
+                Handle::current(),
+                &document,
+                &config,
+                leash.stop(),
+                CookieJar::new(),
+            );
             let slot = Arc::clone(&self.inner.js_limiter).acquire_owned().await;
             let js_started = Instant::now();
             let wait = wait.clone();

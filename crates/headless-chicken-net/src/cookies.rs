@@ -36,6 +36,8 @@ struct Cookie {
     host_only: bool,
     path: String,
     secure: bool,
+    /// Hidden from scripts.
+    http_only: bool,
     same_site: SameSite,
     expires: Option<SystemTime>,
 }
@@ -129,6 +131,35 @@ impl CookieJar {
         )
     }
 
+    /// What `document.cookie` shows on the page `url`.
+    pub fn visible_to_scripts(&self, url: &Url) -> String {
+        let now = SystemTime::now();
+        let cookies = self.lock();
+        let visible: Vec<_> = cookies
+            .iter()
+            .filter(|c| !c.http_only && c.matches(url, now))
+            .map(|c| format!("{}={}", c.name, c.value))
+            .collect();
+        visible.join("; ")
+    }
+
+    /// Stores a cookie set through `document.cookie` on the page `url`.
+    /// Cookies hidden from scripts can neither be made nor replaced.
+    pub fn store_from_script(&self, url: &Url, text: &str) {
+        let Some(cookie) = parse(url, text).filter(|c| !c.http_only) else {
+            return;
+        };
+        let hidden = self.lock().iter().any(|c| {
+            c.http_only
+                && c.name == cookie.name
+                && c.domain == cookie.domain
+                && c.path == cookie.path
+        });
+        if !hidden {
+            self.store(url, text);
+        }
+    }
+
     /// Stores a `Set-Cookie` header received from `url`. Invalid or
     /// oversized cookies are ignored.
     pub fn store(&self, url: &Url, header: &str) {
@@ -179,6 +210,7 @@ fn parse(url: &Url, header: &str) -> Option<Cookie> {
         host_only: true,
         path: default_path(url),
         secure: false,
+        http_only: false,
         same_site: SameSite::None,
         expires: None,
     };
@@ -212,6 +244,7 @@ fn parse(url: &Url, header: &str) -> Option<Cookie> {
             }
             "path" if val.starts_with('/') => cookie.path = val.to_owned(),
             "secure" => cookie.secure = true,
+            "httponly" => cookie.http_only = true,
             "samesite" => {
                 asked_for_none = val.eq_ignore_ascii_case("none");
                 cookie.same_site = match val.to_ascii_lowercase().as_str() {

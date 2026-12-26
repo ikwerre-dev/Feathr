@@ -1125,16 +1125,17 @@ impl ResourceLoader for SlowLoader {
         self.waiting.push((id, request.clone()));
         true
     }
-    fn next(&mut self, _: Duration) -> Option<(u32, Result<PageResponse, String>)> {
+    fn next(&mut self, _: Duration) -> Option<(u32, PageEvent)> {
         std::thread::sleep(self.delay);
         let (id, request) = self.waiting.pop()?;
         let headers: Vec<_> = request.headers.iter().map(|(k, _)| k.as_str()).collect();
         let response = PageResponse {
             status: 200,
-            body: format!("{}{}", request.url.path(), headers.join(",")),
-            content_type: Some("text/x-test".into()),
+            body: format!("{}{}", request.url.path(), headers.join(",")).into_bytes(),
+            headers: vec![("content-type".into(), "text/x-test".into())],
+            url: None,
         };
-        Some((id, Ok(response)))
+        Some((id, PageEvent::Answer(Ok(response))))
     }
 }
 
@@ -1160,7 +1161,7 @@ fn requests_overlap_and_network_waits_are_not_script_time() {
         &config,
     );
     let lines: Vec<_> = report.console.iter().map(|l| l.text.as_str()).collect();
-    assert_eq!(lines, ["/2 text/x-test", "/1rsc text/x-test", "timeout"]);
+    assert_eq!(lines, ["/2rsc text/x-test", "/1rsc text/x-test", "timeout"]);
     assert!(!report.timed_out);
     assert_eq!(report.network_loads, 4);
 }
@@ -1199,7 +1200,7 @@ impl ResourceLoader for TimeoutThenOkLoader {
         self.queued.push((id, req.url.path().to_owned()));
         true
     }
-    fn next(&mut self, _: Duration) -> Option<(u32, Result<PageResponse, String>)> {
+    fn next(&mut self, _: Duration) -> Option<(u32, PageEvent)> {
         if !self.timed_out_once {
             self.timed_out_once = true;
             return None;
@@ -1207,11 +1208,11 @@ impl ResourceLoader for TimeoutThenOkLoader {
         let (id, path) = self.queued.remove(0);
         Some((
             id,
-            Ok(PageResponse {
+            PageEvent::Answer(Ok(PageResponse {
                 status: 200,
-                body: path,
-                content_type: None,
-            }),
+                body: path.into_bytes(),
+                ..PageResponse::default()
+            })),
         ))
     }
     fn cancel_pending(&mut self) {
@@ -1312,7 +1313,7 @@ impl ResourceLoader for SilentLoader {
     fn start(&mut self, _: u32, _: &PageRequest) -> bool {
         true
     }
-    fn next(&mut self, timeout: Duration) -> Option<(u32, Result<PageResponse, String>)> {
+    fn next(&mut self, timeout: Duration) -> Option<(u32, PageEvent)> {
         std::thread::sleep(timeout);
         None
     }

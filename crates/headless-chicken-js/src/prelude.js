@@ -1264,7 +1264,8 @@
   }
   let readyState = "loading";
   let currentScript = null;
-  let cookieJar = new Map();
+  // Only used without a network that keeps cookies.
+  const cookieJar = new Map();
 
   class Document extends Node {
     get nodeName() {
@@ -1342,9 +1343,10 @@
       return "visible";
     }
     get cookie() {
-      return [...cookieJar].map(([k, v]) => `${k}=${v}`).join("; ");
+      return F.cookies() ?? [...cookieJar].map(([k, v]) => `${k}=${v}`).join("; ");
     }
     set cookie(v) {
+      if (F.setCookie(String(v))) return;
       const [pair] = String(v).split(";");
       const i = pair.indexOf("=");
       if (i > 0) cookieJar.set(pair.slice(0, i).trim(), pair.slice(i + 1).trim());
@@ -1485,6 +1487,17 @@
   const document = wrap(F.document());
 
   // ----------------------------------------------------------- URL & co.
+  const formEncode = (s) => encodeURIComponent(s.toWellFormed?.() ?? s).replace(/%20/g, "+").replace(/[!'()~]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase());
+  const formDecode = (s) => {
+    const text = s.replace(/\+/g, " ");
+    if (!text.includes("%")) return text;
+    try {
+      return decodeURIComponent(text);
+    } catch {
+      // Not UTF-8, or a lone percent sign: keep what is not an escape.
+      return F.decode(unescape(unescape(encodeURIComponent(text)).replace(/%(?![0-9a-f]{2})/gi, "%25")));
+    }
+  };
   class URLSearchParams {
     constructor(init = "") {
       this._p = [];
@@ -1492,8 +1505,7 @@
         for (const part of init.replace(/^\?/, "").split("&")) {
           if (!part) continue;
           const i = part.indexOf("=");
-          const dec = (s) => decodeURIComponent(s.replace(/\+/g, " "));
-          this._p.push(i < 0 ? [dec(part), ""] : [dec(part.slice(0, i)), dec(part.slice(i + 1))]);
+          this._p.push(i < 0 ? [formDecode(part), ""] : [formDecode(part.slice(0, i)), formDecode(part.slice(i + 1))]);
         }
       } else if (init && typeof init === "object") {
         const entries = Array.isArray(init) || init[Symbol.iterator] ? init : Object.entries(init);
@@ -1509,8 +1521,11 @@
     getAll(k) {
       return this._p.filter(([n]) => n === k).map(([, v]) => v);
     }
-    has(k) {
-      return this._p.some(([n]) => n === k);
+    has(k, v) {
+      return this._p.some(([n, x]) => n === k && (v === undefined || x === String(v)));
+    }
+    sort() {
+      this._p.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
     }
     set(k, v) {
       const i = this._p.findIndex(([n]) => n === k);
@@ -1540,7 +1555,7 @@
       return this.entries();
     }
     toString() {
-      return this._p.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join("&");
+      return this._p.map(([k, v]) => `${formEncode(k)}=${formEncode(v)}`).join("&");
     }
   }
 
@@ -1706,174 +1721,6 @@
     }
   }
 
-  // ------------------------------------------------------------- network
-  class Headers {
-    constructor(init) {
-      this._h = new Map();
-      if (init) for (const [k, v] of init instanceof Headers ? init._h : init[Symbol.iterator] ? init : Object.entries(init)) this._h.set(k.toLowerCase(), String(v));
-    }
-    get(k) {
-      return this._h.get(String(k).toLowerCase()) ?? null;
-    }
-    set(k, v) {
-      this._h.set(String(k).toLowerCase(), String(v));
-    }
-    has(k) {
-      return this._h.has(String(k).toLowerCase());
-    }
-    append(k, v) {
-      this.set(k, v);
-    }
-    delete(k) {
-      this._h.delete(String(k).toLowerCase());
-    }
-    forEach(fn) {
-      this._h.forEach((v, k) => fn(v, k, this));
-    }
-    entries() {
-      return this._h.entries();
-    }
-    [Symbol.iterator]() {
-      return this._h.entries();
-    }
-  }
-  class Response {
-    constructor(body = "", init = {}) {
-      this._body = String(body ?? "");
-      this.status = init.status ?? 200;
-      this.statusText = init.statusText ?? "";
-      this.ok = this.status >= 200 && this.status < 300;
-      this.headers = new Headers(init.headers);
-      this.url = init.url ?? "";
-      this.redirected = false;
-      this.type = "basic";
-      this.bodyUsed = false;
-    }
-    text() {
-      this.bodyUsed = true;
-      return Promise.resolve(this._body);
-    }
-    json() {
-      this.bodyUsed = true;
-      return new Promise((res) => res(JSON.parse(this._body)));
-    }
-    async arrayBuffer() {
-      return F.encode(await this.text()).buffer;
-    }
-    async bytes() {
-      return F.encode(await this.text());
-    }
-    async blob() {
-      return new Blob([await this.text()], { type: this.headers.get("content-type") ?? "" });
-    }
-    get body() {
-      return (this._stream ??= ReadableStream.from([F.encode(this._body)]));
-    }
-    clone() {
-      return new Response(this._body, this);
-    }
-  }
-  class Request {
-    constructor(input, init = {}) {
-      this.url = typeof input === "string" ? input : (input?.url ?? String(input));
-      this.method = (init.method ?? "GET").toUpperCase();
-      this.headers = new Headers(init.headers);
-    }
-  }
-  function fetch(input, init = {}) {
-    const url = typeof input === "string" ? input : (input?.url ?? String(input));
-    const method = (init.method ?? input?.method ?? "GET").toUpperCase();
-    return new Promise((resolve, reject) => {
-      if (method !== "GET") {
-        reject(new TypeError(`fetch: ${method} is not supported yet`));
-        return;
-      }
-      const signal = init.signal ?? input?.signal;
-      if (signal?.aborted) {
-        reject(signal.reason);
-        return;
-      }
-      signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
-      const headers = new Headers(init.headers ?? input?.headers);
-      load(url, headers, (status, body, type) => {
-        if (!status) reject(new TypeError("Failed to fetch"));
-        else resolve(new Response(body, { status, url: F.resolve(url, null) ?? url, headers: type ? { "content-type": type } : {} }));
-      });
-    });
-  }
-  // Requests run in parallel; Rust calls back as each one finishes.
-  const loading = new Map();
-  function load(url, headers, done) {
-    loading.set(F.fetch(url, [...headers].flat()), done);
-  }
-  globalThis.__headless_chicken_fetched = (id, status, body, type) => {
-    const done = loading.get(id);
-    loading.delete(id);
-    done?.(status, body, type);
-  };
-  class XMLHttpRequest extends EventTarget {
-    constructor() {
-      super();
-      this.readyState = 0;
-      this.status = 0;
-      this.statusText = "";
-      this.responseText = "";
-      this.response = "";
-      this.responseType = "";
-      this.timeout = 0;
-      this.withCredentials = false;
-    }
-    open(method, url) {
-      this._method = String(method).toUpperCase();
-      this._url = String(url);
-      this._headers = new Headers();
-      this._type = null;
-      this.readyState = 1;
-    }
-    setRequestHeader(k, v) {
-      this._headers.set(k, v);
-    }
-    getResponseHeader(name) {
-      return /^content-type$/i.test(name) ? this._type : null;
-    }
-    getAllResponseHeaders() {
-      return this._type ? `content-type: ${this._type}\r\n` : "";
-    }
-    abort() {
-      this._aborted = true;
-    }
-    send() {
-      const done = (status, body, type) => {
-        if (this._aborted) return;
-        this.readyState = 4;
-        if (status) {
-          this.status = status;
-          this._type = type;
-          this.responseURL = F.resolve(this._url, null) ?? this._url;
-          this.responseText = body;
-          this.response = body;
-          if (this.responseType === "json") {
-            try {
-              this.response = JSON.parse(body);
-            } catch {
-              this.response = null;
-            }
-          }
-        }
-        const fire = (type) => {
-          const e = new Event(type);
-          this.dispatchEvent(e);
-        };
-        fire("readystatechange");
-        fire(status ? "load" : "error");
-        fire("loadend");
-      };
-      if (this._method === "GET") load(this._url, this._headers, done);
-      else setTimeout(done, 0);
-    }
-  }
-  for (const [k, v] of Object.entries({ UNSENT: 0, OPENED: 1, HEADERS_RECEIVED: 2, LOADING: 3, DONE: 4 })) XMLHttpRequest[k] = v;
-
   // ------------------------------------------------------------- base64
   const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   function btoa(input) {
@@ -1988,6 +1835,8 @@
     EventTarget,
     reportError,
     stripHash,
+    chunk,
+    latin1,
     activeElement: () => activeElement,
     setNav: (nav) => (pendingNav = nav),
     setDocHref: (href) => (docHref = href),
@@ -2015,6 +1864,12 @@
     return loaded[name];
   }
   const automation = () => chunk("automation");
+  // Bytes as a string of characters below 256, the way they travel to Rust.
+  function latin1(bytes) {
+    let out = "";
+    for (let i = 0; i < bytes.length; i += 8192) out += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+    return out;
+  }
   const [viewWidth, viewHeight, pixelRatio, phone] = F.viewport();
   const MEDIA_WORDS = {
     all: true,
@@ -2176,7 +2031,7 @@
       webdriver: false,
       hardwareConcurrency: 4,
       maxTouchPoints: phone ? 5 : 0,
-      sendBeacon: () => true,
+      sendBeacon: (url, body) => chunk("net").sendBeacon(url, body),
       clipboard: { writeText: () => Promise.resolve(), readText: () => Promise.resolve("") },
       // No `serviceWorker`: pages test for it with `in`.
       appCodeName: "Mozilla",
@@ -2230,11 +2085,7 @@
     cancelIdleCallback: (id) => timers.delete(id),
     queueMicrotask: (fn) => Promise.resolve().then(fn),
     structuredClone: (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v))),
-    fetch,
-    Headers,
-    Request,
-    Response,
-    XMLHttpRequest,
+    fetch: (input, init) => chunk("net").fetch(input, init),
     URL,
     URLSearchParams,
     atob,
@@ -2331,21 +2182,26 @@
   for (const [k, v] of Object.entries(globals)) {
     Object.defineProperty(globalThis, k, { value: v, writable: true, configurable: true, enumerable: false });
   }
-  // Classes pages mostly test for or extend. Reading one loads the chunk.
-  for (const name of (
-    "ErrorEvent PromiseRejectionEvent MessageEvent ProgressEvent PopStateEvent HashChangeEvent PageTransitionEvent StorageEvent TransitionEvent AnimationEvent SubmitEvent WheelEvent DragEvent ClipboardEvent CloseEvent CompositionEvent " +
-    "NodeList HTMLCollection NamedNodeMap DOMTokenList DOMStringMap Attr DocumentType ShadowRoot Range Selection NodeFilter TreeWalker NodeIterator DOMParser XMLSerializer " +
-    "CSSStyleDeclaration StyleSheet CSSStyleSheet StyleSheetList CSSRule SVGAnimatedString Path2D CanvasRenderingContext2D HTMLUnknownElement IntersectionObserverEntry Navigator Location Screen Performance " +
-    // Elements without a class of their own.
-    "HTMLAreaElement HTMLBRElement HTMLDetailsElement HTMLDialogElement HTMLEmbedElement HTMLFieldSetElement HTMLHeadingElement HTMLHRElement HTMLLabelElement HTMLLIElement HTMLObjectElement HTMLOListElement HTMLOptGroupElement HTMLParagraphElement HTMLPictureElement HTMLPreElement HTMLProgressElement HTMLQuoteElement HTMLSlotElement HTMLSourceElement HTMLTableElement HTMLTableCellElement HTMLTableRowElement HTMLTableSectionElement HTMLTitleElement HTMLTrackElement HTMLUListElement"
-  ).split(" ")) {
-    Object.defineProperty(globalThis, name, {
-      get: () => chunk("webapis")[name],
-      set: (value) => Object.defineProperty(globalThis, name, { value, writable: true, configurable: true }),
-      configurable: true,
-      enumerable: false,
-    });
-  }
+  // Classes many pages never use. Reading one loads its chunk.
+  const lazyNames = (from, names) => {
+    for (const name of names.split(" ")) {
+      Object.defineProperty(globalThis, name, {
+        get: () => chunk(from)[name],
+        set: (value) => Object.defineProperty(globalThis, name, { value, writable: true, configurable: true }),
+        configurable: true,
+        enumerable: false,
+      });
+    }
+  };
+  lazyNames("net", "Headers Request Response XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload WebSocket EventSource");
+  lazyNames(
+    "webapis",
+      "ErrorEvent PromiseRejectionEvent MessageEvent ProgressEvent PopStateEvent HashChangeEvent PageTransitionEvent StorageEvent TransitionEvent AnimationEvent SubmitEvent WheelEvent DragEvent ClipboardEvent CloseEvent CompositionEvent " +
+      "NodeList HTMLCollection NamedNodeMap DOMTokenList DOMStringMap Attr DocumentType ShadowRoot Range Selection NodeFilter TreeWalker NodeIterator DOMParser XMLSerializer " +
+      "CSSStyleDeclaration StyleSheet CSSStyleSheet StyleSheetList CSSRule SVGAnimatedString Path2D CanvasRenderingContext2D HTMLUnknownElement IntersectionObserverEntry Navigator Location Screen Performance " +
+      // Elements without a class of their own.
+      "HTMLAreaElement HTMLBRElement HTMLDetailsElement HTMLDialogElement HTMLEmbedElement HTMLFieldSetElement HTMLHeadingElement HTMLHRElement HTMLLabelElement HTMLLIElement HTMLObjectElement HTMLOListElement HTMLOptGroupElement HTMLParagraphElement HTMLPictureElement HTMLPreElement HTMLProgressElement HTMLQuoteElement HTMLSlotElement HTMLSourceElement HTMLTableElement HTMLTableCellElement HTMLTableRowElement HTMLTableSectionElement HTMLTitleElement HTMLTrackElement HTMLUListElement",
+  );
   document.adoptedStyleSheets = [];
   globalThis.onerror = null;
   globalThis.onload = null;
@@ -2369,6 +2225,8 @@
     return nav ? [nav.url, nav.body === null ? "GET" : "POST", nav.body ?? ""] : null;
   };
   globalThis.__headless_chicken_vnow = () => vnow;
+  globalThis.__headless_chicken_fetched = (...answer) => chunk("net").fetched(...answer);
+  globalThis.__headless_chicken_heard = (...said) => chunk("net").heard(...said);
   globalThis.__headless_chicken_rejection = (promise, reason, handled) => {
     if (handled) rejected.delete(promise);
     else rejected.set(promise, reason);

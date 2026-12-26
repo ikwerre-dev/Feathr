@@ -717,6 +717,7 @@ impl Driver {
                 &doc,
                 &config,
                 self.stop.clone(),
+                self.jar.clone(),
             );
             let _permit = self.runtime.block_on(inner.js_limiter.acquire()).ok();
             let mut js = JsPage::load(doc, Box::new(loader), &config, wait).map_err(|failed| {
@@ -953,6 +954,137 @@ mod tests {
 
     fn steps(json: serde_json::Value) -> Vec<Step> {
         serde_json::from_value(json).unwrap()
+    }
+
+    /// Runs `script` on the page at `path` and returns what it logged.
+    async fn logged(server: &FixtureServer, path: &str, script: &str) -> Vec<String> {
+        let report = browser()
+            .run(
+                server.url(path).as_str(),
+                &Wait::default(),
+                steps(serde_json::json!([
+                    { "action": "eval", "script": format!("(async () => {{ {script} }})().then(() => out(\"done\"), (e) => out(\"failed: \" + e)); globalThis.lines = []; function out(x) {{ lines.push(x); }}") },
+                    { "action": "wait", "ms": 1000 },
+                    { "action": "eval", "script": "JSON.stringify(lines)" },
+                ])),
+            )
+            .await
+            .unwrap();
+        assert!(report.ok, "{:#?}", report.steps);
+        let value = report.steps[3].value.as_ref().unwrap();
+        serde_json::from_str(value.as_str().unwrap()).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn scripts_send_requests_with_bodies_and_cookies() {
+        let server = FixtureServer::start().await;
+        let lines = logged(
+            &server,
+            "/login",
+            r#"
+            document.cookie = "mine=yes";
+            let r = await fetch("/echo", { method: "post", body: JSON.stringify({ a: 1 }), headers: { "Content-Type": "application/json", "X-Asked": "x" } });
+            out([r.status, r.statusText, r.headers.get("x-kind"), r.headers.has("set-cookie"), await r.text()].join("|"));
+            out(document.cookie);
+            document.cookie = "hidden=stolen";
+            r = await fetch("/echo", { method: "PUT", body: new URLSearchParams({ q: "a b" }) });
+            out(await r.text());
+            r = await fetch("/bytes", { method: "POST", body: new Uint8Array([1, 200, 255]) });
+            out([...new Uint8Array(await r.arrayBuffer())].join());
+            const x = new XMLHttpRequest();
+            await new Promise((done) => {
+                x.onload = done;
+                x.open("DELETE", "/echo");
+                x.send();
+            });
+            out([x.status, x.getResponseHeader("X-Kind"), x.responseText].join("|"));
+            "#,
+        )
+        .await;
+        assert_eq!(
+            lines,
+            [
+                "201|Created|echo|false|POST application/json cookie=mine=yes asked=x {\"a\":1}",
+                "mine=yes; seen=1",
+                "PUT application/x-www-form-urlencoded;charset=UTF-8 cookie=mine=yes; seen=1; hidden=1 asked=- q=a+b",
+                "255,200,1",
+                "201|echo|DELETE - cookie=mine=yes; seen=1; hidden=1 asked=- ",
+                "done"
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn other_origins_are_asked_before_unusual_requests() {
+        let server = FixtureServer::start().await;
+        // The same server under another name is another origin.
+        let other = server.url("").as_str().replace("127.0.0.1", "localhost");
+        let script = r#"
+            const send = async (path, init) => {
+                try { out(await (await fetch("OTHER" + path, init)).text()); }
+                catch (e) { out(e.name); }
+            };
+            document.cookie = "mine=yes";
+            await send("shared-echo", { method: "PUT", headers: { "X-Asked": "x" }, body: "b" });
+            await send("shared-echo", { method: "DELETE" });
+            await send("shared-echo", { headers: { "X-Other": "x" } });
+            await send("shared-echo", { credentials: "include" });
+            await send("echo", { method: "PUT" });
+            await send("echo", { method: "POST", body: "plain" });
+        "#
+        .replace("OTHER", &other);
+        assert_eq!(
+            logged(&server, "/login", &script).await,
+            [
+                "PUT text/plain;charset=UTF-8 cookie=- asked=x b",
+                "TypeError",
+                "TypeError",
+                "TypeError",
+                "TypeError",
+                "POST text/plain;charset=UTF-8 cookie=- asked=- plain",
+                "done"
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sockets_and_event_streams_talk() {
+        let server = FixtureServer::start().await;
+        let lines = logged(
+            &server,
+            "/login",
+            r#"
+            const socket = new WebSocket("/socket", ["loud"]);
+            socket.binaryType = "arraybuffer";
+            await new Promise((done) => {
+                socket.onopen = () => { out("open " + socket.protocol); socket.send("hello"); };
+                socket.onmessage = ({ data }) => {
+                    if (typeof data === "string") { out(data); socket.send(new Uint8Array([1, 200])); }
+                    else { out([...new Uint8Array(data)].join()); socket.send("bye"); }
+                };
+                socket.onclose = (e) => { out([e.code, e.reason, e.wasClean].join()); done(); };
+            });
+            const events = new EventSource("/events");
+            await new Promise((done) => {
+                events.onmessage = (e) => out(e.data);
+                events.addEventListener("news", (e) => out(e.lastEventId + ":" + e.data));
+                events.onerror = done;
+            });
+            "#,
+        )
+        .await;
+        assert_eq!(
+            lines,
+            [
+                "open loud",
+                "HELLO",
+                "200,1",
+                "4001,see you,true",
+                "one",
+                "7:two\nlines",
+                "done"
+            ]
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
