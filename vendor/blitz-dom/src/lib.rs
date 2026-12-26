@@ -141,6 +141,7 @@ pub fn build_single_font_ctx(font_data: &[u8]) -> FontContext {
             shared: false,
             system_fonts: false,
         }),
+        ..FontContext::default()
     };
     let decoded = decode_font_bytes(font_data).into_owned();
     let registered = ctx

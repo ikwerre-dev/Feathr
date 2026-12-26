@@ -605,6 +605,15 @@ impl LayoutPassState<'_> {
             indent_options,
         );
 
+        // headless-chicken: the widths of plain text never change, so measure it once.
+        let is_plain = inline_layout.boxes.is_empty()
+            && inline_layout.layout.inline_boxes().len() == 0
+            && text_indent.length.to_length().is_some_and(|l| l.px() == 0.0);
+        if !is_plain {
+            inline_layout.content_widths = None;
+            inline_layout.one_line = None;
+        }
+
         let pbw = container_pb.horizontal_components().sum();
         let width = known_dimensions
             .width
@@ -615,7 +624,11 @@ impl LayoutPassState<'_> {
                 // This is a little tricky as the size of the inline boxes may depend on whether we are sizing under
                 // and a min-content or max-content constraint. So if we want to compute both widths in one pass then
                 // we need to store both a min-content and max-content size on each box.
-                let content_sizes = inline_layout.layout.calculate_content_widths();
+                let content_sizes = if is_plain {
+                    inline_layout.content_widths()
+                } else {
+                    inline_layout.layout.calculate_content_widths()
+                };
                 let min_content_width = content_sizes.min / scale;
                 let max_content_width = content_sizes.max / scale;
 
@@ -777,7 +790,11 @@ impl LayoutPassState<'_> {
         // few ulps of slack in that case so that the content doesn't wrap.
         let device_width = width * scale;
         let max_advance = {
-            let max_content_width = inline_layout.layout.calculate_content_widths().max;
+            let max_content_width = if is_plain {
+                inline_layout.content_widths().max
+            } else {
+                inline_layout.layout.calculate_content_widths().max
+            };
             let fit_width = device_width.max(max_content_width);
             let rounding_error = (fit_width + pbw * scale).abs() * 8.0 * f32::EPSILON;
             if (max_content_width - device_width).abs() <= rounding_error {
@@ -799,6 +816,11 @@ impl LayoutPassState<'_> {
             })
             .unwrap_or((parley::layout::Alignment::Start, None));
 
+        // headless-chicken
+        #[cfg(not(feature = "floats"))]
+        let same_alignment =
+            last_line_alignment.is_none() && inline_layout.layout.alignment() == Some(alignment);
+
         inline_layout.layout.set_alignment(
             alignment,
             AlignmentOptions {
@@ -809,7 +831,13 @@ impl LayoutPassState<'_> {
 
         #[cfg(not(feature = "floats"))]
         {
-            inline_layout.layout.break_all_lines(Some(max_advance));
+            // headless-chicken: a table asks for the same line several times.
+            if !same_alignment || inline_layout.one_line != Some(max_advance) {
+                inline_layout.layout.break_all_lines(Some(max_advance));
+            }
+            inline_layout.one_line =
+                (is_plain && last_line_alignment.is_none() && inline_layout.layout.len() == 1)
+                    .then_some(max_advance);
         }
 
         // Out-of-flow candidates bubbled up from this container and its in-flow subtree.

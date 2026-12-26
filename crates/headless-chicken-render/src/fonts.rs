@@ -2,16 +2,18 @@
 //!
 //! A small set of well-known font files is registered per platform and
 //! mapped to the CSS generic families. The collection is built once per
-//! process and cloned for each document. `HEADLESS_CHICKEN_FONT_DIRS` (a
+//! process and cloned for each document. Files are mapped, not read, so a
+//! page only takes memory for the parts of the fonts it uses.
+//! `HEADLESS_CHICKEN_FONT_DIRS` (a
 //! path-separated list) adds directories whose `.ttf`/`.otf`/`.ttc` files are
 //! all registered.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 use parley::FontContext;
 use parley::fontique::{
-    Blob, Collection, CollectionOptions, FallbackKey, FamilyId, GenericFamily, Script, SourceCache,
+    Collection, CollectionOptions, FallbackKey, FamilyId, GenericFamily, Script, SourceCache,
 };
 
 /// Candidate files per generic family, first existing file wins. Several
@@ -64,8 +66,6 @@ const SYSTEM_UI: &[&str] = &[
     "C:\\Windows\\Fonts\\segoeui.ttf",
 ];
 const SYSTEM_UI_HINTS: &[&str] = &["system-ui", "-apple-system", "BlinkMacSystemFont"];
-
-static SYSTEM_UI_DATA: OnceLock<Option<Blob<u8>>> = OnceLock::new();
 
 /// Per-script fallback fonts, loaded only when a page contains that script
 /// (several are 20+ MB). Each entry: ISO 15924 script tags, Unicode ranges
@@ -148,56 +148,34 @@ const SCRIPT_FALLBACKS: &[ScriptFallback] = &[
 const WIDE_COVERAGE: &[&str] = &["/System/Library/Fonts/Supplemental/Arial Unicode.ttf"];
 
 static COLLECTION: OnceLock<Collection> = OnceLock::new();
-static FALLBACK_DATA: OnceLock<Vec<OnceLock<Vec<Blob<u8>>>>> = OnceLock::new();
 
 /// A font context with Headless Chicken's base fonts plus fallbacks for any scripts
 /// that appear in `text` (the page source is a good enough sample).
 pub(crate) fn context(text: &str) -> FontContext {
     let mut collection = COLLECTION.get_or_init(build).clone();
-    if SYSTEM_UI_HINTS.iter().any(|hint| text.contains(hint))
-        && let Some(blob) = SYSTEM_UI_DATA.get_or_init(|| {
-            SYSTEM_UI
-                .iter()
-                .map(Path::new)
-                .find(|p| p.exists())
-                .and_then(read_blob)
-        })
-    {
-        let families: Vec<FamilyId> = collection
-            .register_fonts(blob.clone(), None)
-            .into_iter()
-            .map(|(f, _)| f)
-            .collect();
-        collection.set_generic_families(GenericFamily::SystemUi, families.into_iter());
+    if SYSTEM_UI_HINTS.iter().any(|hint| text.contains(hint)) {
+        let families = first_of(&mut collection, SYSTEM_UI);
+        if !families.is_empty() {
+            collection.set_generic_families(GenericFamily::SystemUi, families.into_iter());
+        }
     }
     let needed = scripts_in(text);
     if needed.iter().any(|n| *n) {
-        let cache = FALLBACK_DATA
-            .get_or_init(|| SCRIPT_FALLBACKS.iter().map(|_| OnceLock::new()).collect());
-        let wide: Vec<Blob<u8>> = WIDE_COVERAGE
-            .iter()
-            .filter_map(|f| read_blob(Path::new(f)))
-            .collect();
-        for (index, fallback) in SCRIPT_FALLBACKS.iter().enumerate() {
-            if !needed[index] {
+        let mut wide: Option<Vec<FamilyId>> = None;
+        for (fallback, needed) in SCRIPT_FALLBACKS.iter().zip(needed) {
+            if !needed {
                 continue;
             }
-            let blobs = cache[index].get_or_init(|| {
-                fallback
-                    .files
-                    .iter()
-                    .filter_map(|f| read_blob(Path::new(f)))
-                    .collect()
-            });
             let mut families: Vec<FamilyId> = Vec::new();
-            for blob in blobs.iter().chain(&wide) {
-                families.extend(
-                    collection
-                        .register_fonts(blob.clone(), None)
-                        .into_iter()
-                        .map(|(f, _)| f),
-                );
+            for file in fallback.files {
+                families.extend(register(&mut collection, Path::new(file)));
             }
+            families.extend(&*wide.get_or_insert_with(|| {
+                WIDE_COVERAGE
+                    .iter()
+                    .flat_map(|file| register(&mut collection, Path::new(file)))
+                    .collect()
+            }));
             for script in fallback.scripts {
                 collection.append_fallbacks(
                     FallbackKey::new(Script::from_bytes(*script), None),
@@ -209,6 +187,7 @@ pub(crate) fn context(text: &str) -> FontContext {
     FontContext {
         collection,
         source_cache: SourceCache::default(),
+        ..FontContext::default()
     }
 }
 
@@ -233,36 +212,44 @@ fn scripts_in(text: &str) -> Vec<bool> {
     needed
 }
 
-fn read_blob(path: &Path) -> Option<Blob<u8>> {
-    std::fs::read(path)
-        .ok()
-        .map(|data| Blob::new(Arc::new(data)))
+/// Adds the first of `files` that exists.
+fn first_of(collection: &mut Collection, files: &[&str]) -> Vec<FamilyId> {
+    files
+        .iter()
+        .map(Path::new)
+        .find(|path| path.exists())
+        .map(|path| register(collection, path))
+        .unwrap_or_default()
 }
 
+/// Adds the fonts of a file and returns their families, plainest name first
+/// ("Helvetica" before "Helvetica Light").
 fn register(collection: &mut Collection, path: &Path) -> Vec<FamilyId> {
-    match std::fs::read(path) {
-        Ok(data) => collection
-            .register_fonts(Blob::new(Arc::new(data)), None)
-            .into_iter()
-            .map(|(family, _)| family)
-            .collect(),
-        Err(_) => Vec::new(),
+    // Fonts added from a path are not reported back, so look on the side.
+    let mut alone = Collection::new(PRIVATE);
+    alone.load_fonts_from_paths([path]);
+    let mut names: Vec<String> = alone.family_names().map(str::to_owned).collect();
+    if names.is_empty() {
+        return Vec::new();
     }
+    names.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+    collection.load_fonts_from_paths([path]);
+    names
+        .iter()
+        .filter_map(|name| collection.family_id(name))
+        .collect()
 }
+
+const PRIVATE: CollectionOptions = CollectionOptions {
+    shared: false,
+    system_fonts: false,
+};
 
 fn build() -> Collection {
-    let mut collection = Collection::new(CollectionOptions {
-        shared: false,
-        system_fonts: false,
-    });
+    let mut collection = Collection::new(PRIVATE);
     let mut any: Vec<FamilyId> = Vec::new();
     for (generic, files) in CANDIDATES {
-        let families = files
-            .iter()
-            .map(Path::new)
-            .find(|p| p.exists())
-            .map(|p| register(&mut collection, p))
-            .unwrap_or_default();
+        let families = first_of(&mut collection, files);
         if !families.is_empty() {
             collection.set_generic_families(*generic, families.iter().copied());
             any.extend(&families);
@@ -304,4 +291,35 @@ fn font_files(dir: &Path) -> Vec<PathBuf> {
                 .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "ttf" | "otf" | "ttc"))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn families_come_in_the_same_order_every_time() {
+        // Names of fonts are kept in a map with a random order.
+        let families = || {
+            let mut fonts = context("\u{e2a}\u{4f60}\u{627}");
+            let mut names = Vec::new();
+            for script in [*b"Thai", *b"Hani", *b"Arab"] {
+                let key = FallbackKey::new(Script::from_bytes(script), None);
+                let ids: Vec<_> = fonts.collection.fallback_families(key).collect();
+                names.extend(
+                    ids.into_iter()
+                        .filter_map(|id| fonts.collection.family_name(id).map(str::to_owned)),
+                );
+            }
+            names
+        };
+        let first = families();
+        assert!((0..8).all(|_| families() == first));
+    }
+
+    #[test]
+    fn missing_files_add_nothing() {
+        let mut collection = Collection::new(PRIVATE);
+        assert!(register(&mut collection, Path::new("/no/such/font.ttf")).is_empty());
+    }
 }

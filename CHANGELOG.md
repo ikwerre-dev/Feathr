@@ -137,6 +137,10 @@ All notable changes to this project are documented here. The format follows
   the limit (32 MB), and `--no-cache` turns it off.
 - Errors name external scripts by their address instead of `script-12.js`, and
   `import()` in them is relative to that address, as in browsers.
+- Long tables are laid out faster: the font of a text is looked up
+  once, and plain text in a cell is measured and broken into a line once.
+- Screenshots take less memory: fonts are mapped, not read, so only
+  the parts a page uses count.
 - Long pages are laid out on several threads.
 - Screenshots of long pages take about a quarter less memory: the page is laid
   out once if nothing arrived since, its text is freed before drawing, and
@@ -212,6 +216,8 @@ All notable changes to this project are documented here. The format follows
 - A `max-age` too large for a date made the request fail.
 
 ### Fixed
+- Text that needs a fallback font, such as Thai or Chinese, could look a little
+  different from one screenshot to the next.
 
 - `js.errors` gives the reason and place when a promise job fails, instead of
   only saying that one did.

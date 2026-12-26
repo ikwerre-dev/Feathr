@@ -13,6 +13,7 @@ use super::layout::Layout;
 use super::resolve::{ResolveContext, ResolvedStyle};
 use super::style::{Brush, FontFeature};
 use crate::FloatedBox;
+use crate::font::FirstFonts;
 use crate::util::{nearly_eq, nearly_zero};
 use crate::{FontContext, FontData, Spacing};
 
@@ -179,7 +180,7 @@ pub(crate) fn shape_text<'a, B: Brush>(
         })
     };
 
-    let font_selector = FontSelector::new(&mut fq, rcx, styles);
+    let font_selector = FontSelector::new(&mut fq, &mut fcx.first_fonts, rcx, styles);
 
     scx.shape_text(
         text,
@@ -224,6 +225,10 @@ enum LastResortFont {
 
 struct FontSelector<'a, 'b, B: Brush> {
     query: &'b mut Query<'a>,
+    /// headless-chicken: see `FirstFonts`. `first` is a style and its entry.
+    first_fonts: &'b mut FirstFonts,
+    first: Option<(u16, usize)>,
+    fallbacks: Option<fontique::FallbackKey>,
     fonts_id: Option<usize>,
     rcx: &'a ResolveContext,
     styles: &'a [ResolvedStyle<B>],
@@ -244,6 +249,7 @@ impl<'a, 'b, B: Brush> FontSelector<'a, 'b, B> {
     /// instead.
     fn new(
         query: &'b mut Query<'a>,
+        first_fonts: &'b mut FirstFonts,
         rcx: &'a ResolveContext,
         styles: &'a [ResolvedStyle<B>],
     ) -> Self {
@@ -251,6 +257,9 @@ impl<'a, 'b, B: Brush> FontSelector<'a, 'b, B> {
 
         Self {
             query,
+            first_fonts,
+            first: None,
+            fallbacks: None,
             fonts_id: None,
             rcx,
             styles,
@@ -268,7 +277,8 @@ impl<'a, 'b, B: Brush> parley_engine::FontSelector for FontSelector<'a, 'b, B> {
         segment: &parley_engine::itemize::Segment,
         options: &ShapeOptions<'_>,
     ) {
-        self.query.set_fallbacks(fontique::FallbackKey::new(
+        // headless-chicken: set when a character needs them.
+        self.fallbacks = Some(fontique::FallbackKey::new(
             segment.script,
             options.language.as_ref(),
         ));
@@ -283,6 +293,40 @@ impl<'a, 'b, B: Brush> parley_engine::FontSelector for FontSelector<'a, 'b, B> {
     ) -> Option<FontInstanceRef<'_>> {
         let style_index = cluster.style_index();
         let is_emoji = cluster.is_emoji();
+
+        // headless-chicken: the usual case, without a query.
+        if let ([single], false) = (cluster.chars(), is_emoji) {
+            let index = match self.first {
+                Some((of, index)) if of == style_index => index,
+                _ => {
+                    let style = &self.styles[style_index as usize];
+                    let attrs = fontique::Attributes {
+                        width: style.font_width,
+                        weight: style.font_weight,
+                        style: style.font_style,
+                    };
+                    let families = self.rcx.stack(style.font_family).unwrap_or(&[]);
+                    let (index, used) = self.first_fonts.find(self.query, families, attrs);
+                    if used {
+                        self.fonts_id = None;
+                        self.attrs = attrs;
+                        self.query_yields_font = None;
+                    }
+                    self.first = Some((style_index, index));
+                    index
+                }
+            };
+            if self.first_fonts.get(index).is_some_and(|f| f.has(single.ch)) {
+                return self
+                    .first_fonts
+                    .get(index)
+                    .and_then(|f| f.font.as_ref())
+                    .map(FontInstance::as_ref);
+            }
+        }
+        if let Some(key) = self.fallbacks.take() {
+            self.query.set_fallbacks(key);
+        }
 
         if style_index != self.style_index || is_emoji || self.fonts_id.is_none() {
             self.style_index = style_index;

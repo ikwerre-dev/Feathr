@@ -505,6 +505,7 @@ impl BaseDocument {
                             not(target_arch = "wasm32")
                         )),
                     }),
+                    ..FontContext::default()
                 };
                 font_ctx
                     .collection
@@ -1711,6 +1712,7 @@ impl BaseDocument {
                 global_font_ctx
                     .collection
                     .register_fonts(font.clone(), Some(info_override));
+                global_font_ctx.first_fonts.clear(); // headless-chicken
 
                 #[cfg(feature = "parallel-construct")]
                 {
@@ -1722,6 +1724,7 @@ impl BaseDocument {
                         font_ctx
                             .collection
                             .register_fonts(font.clone(), Some(info_override));
+                        font_ctx.first_fonts.clear(); // headless-chicken
                     });
                 }
                 drop(global_font_ctx);
