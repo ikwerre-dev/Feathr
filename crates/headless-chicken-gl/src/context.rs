@@ -917,10 +917,15 @@ impl Context {
             self.fail(gl::INVALID_FRAMEBUFFER_OPERATION);
             return None;
         }
-        let image = self.read_source()?;
         let float = kind == gl::FLOAT;
         let pixel = if float { 16 } else { 4 };
-        let mut out = vec![0; width as usize * height as usize * pixel];
+        let size = width as usize * height as usize * pixel;
+        if size > MAX_MEMORY {
+            self.fail(gl::OUT_OF_MEMORY);
+            return None;
+        }
+        let image = self.read_source()?;
+        let mut out = vec![0; size];
         for row in 0..height {
             for col in 0..width {
                 let (sx, sy) = (x.saturating_add(col), y.saturating_add(row));

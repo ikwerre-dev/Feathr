@@ -93,6 +93,8 @@ pub(crate) struct Texture {
     min: u32,
     mag: u32,
     wrap: [u32; 2],
+    /// `TEXTURE_MAX_LEVEL`: later levels are not used.
+    max_level: u32,
 }
 
 impl Default for Texture {
@@ -103,6 +105,7 @@ impl Default for Texture {
             min: gl::NEAREST_MIPMAP_LINEAR,
             mag: gl::LINEAR,
             wrap: [gl::REPEAT; 2],
+            max_level: 1000,
         }
     }
 }
@@ -131,7 +134,7 @@ impl Texture {
         let levels = if mip == Mip::None {
             1
         } else {
-            w.max(h).max(1).ilog2() + 1
+            w.max(h).max(1).ilog2().min(self.max_level) + 1
         };
         for face in faces {
             for level in 0..levels {
@@ -154,7 +157,8 @@ impl Texture {
         });
         let mut slices: [&[Image]; 6] = [&[]; 6];
         for (to, from) in slices.iter_mut().zip(faces) {
-            *to = from;
+            let used = from.len().min(self.max_level as usize + 1);
+            *to = from.get(..used)?;
         }
         Some(Sampler {
             faces: slices,
@@ -882,8 +886,10 @@ impl Context {
             gl::TEXTURE_WRAP_S | gl::TEXTURE_WRAP_T => {
                 matches!(value, gl::REPEAT | gl::CLAMP_TO_EDGE | gl::MIRRORED_REPEAT)
             }
-            // Levels, comparison, third axis and anisotropy have no effect.
-            0x8072 | 0x813A..=0x813D | 0x884C | 0x884D | 0x84FE => return,
+            gl::TEXTURE_MAX_LEVEL => self.options.webgl2 && value <= 1000,
+            // The first level, limits of the level, comparison, third axis
+            // and anisotropy have no effect.
+            0x8072 | 0x813A..=0x813C | 0x884C | 0x884D | 0x84FE => return,
             _ => false,
         };
         if !valid {
@@ -896,6 +902,7 @@ impl Context {
             gl::TEXTURE_MIN_FILTER => t.min = value,
             gl::TEXTURE_MAG_FILTER => t.mag = value,
             gl::TEXTURE_WRAP_S => t.wrap[0] = value,
+            gl::TEXTURE_MAX_LEVEL => t.max_level = value,
             _ => t.wrap[1] = value,
         }
     }
@@ -908,6 +915,7 @@ impl Context {
             gl::TEXTURE_MAG_FILTER => t.mag,
             gl::TEXTURE_WRAP_S => t.wrap[0],
             gl::TEXTURE_WRAP_T => t.wrap[1],
+            gl::TEXTURE_MAX_LEVEL => t.max_level,
             _ => return None,
         })
     }

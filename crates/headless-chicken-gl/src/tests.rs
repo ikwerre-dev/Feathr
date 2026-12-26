@@ -492,6 +492,33 @@ fn filters_textures() {
 }
 
 #[test]
+fn needs_no_levels_after_the_last() {
+    let mut c = paint(
+        1,
+        "precision highp float; uniform sampler2D map; void main() { gl_FragColor = texture2D(map, vec2(0.5)); }",
+    );
+    let t = c.create_texture();
+    c.bind_texture(gl::TEXTURE_2D, t);
+    let color = [9; 16];
+    c.tex_image(
+        gl::TEXTURE_2D,
+        0,
+        gl::RGBA,
+        2,
+        2,
+        gl::RGBA,
+        gl::UNSIGNED_BYTE,
+        4,
+        Some(&color),
+    );
+    c.draw_arrays(gl::TRIANGLES, 0, 6, 1, &never);
+    assert_eq!(pixel(&mut c, 0, 0), [0, 0, 0, 255]);
+    c.tex_parameter(gl::TEXTURE_2D, gl::TEXTURE_MAX_LEVEL, 0);
+    c.draw_arrays(gl::TRIANGLES, 0, 6, 1, &never);
+    assert_eq!(pixel(&mut c, 0, 0), [9; 4]);
+}
+
+#[test]
 fn converts_texture_formats() {
     for (format, kind, data, want) in [
         (gl::RGB, gl::UNSIGNED_BYTE, vec![1, 2, 3], [1, 2, 3, 255]),
