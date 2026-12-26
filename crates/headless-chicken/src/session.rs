@@ -10,6 +10,7 @@
 //! handle is dropped.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Instant;
 
 use headless_chicken_dom::{Document, ElementData, Link, NodeId};
@@ -24,6 +25,7 @@ use url::Url;
 use crate::Error;
 use crate::browser::Browser;
 use crate::loader::{BatchFetcher, NetLoader, Preloads};
+use crate::stop::{Leash, Stop};
 
 /// Most steps accepted by one [`Browser::run`].
 pub const MAX_STEPS: usize = 200;
@@ -131,11 +133,24 @@ pub enum Step {
         /// Include the visible text.
         #[serde(default)]
         text: bool,
+        /// Include the page's HTML as it is after its scripts ran.
+        #[serde(default)]
+        html: bool,
+        /// Include the page as Markdown.
+        #[serde(default)]
+        markdown: bool,
+        /// Include every table as rows of text.
+        #[serde(default)]
+        tables: bool,
+        /// Include what the page says about itself: description, social media
+        /// cards, icons, structured data.
+        #[serde(default)]
+        metadata: bool,
     },
     /// List the elements a user can interact with, each with a selector
     /// that finds it again. Made for agents deciding what to do next.
     Snapshot,
-    /// Render the page to PNG.
+    /// Render the page to a picture.
     Screenshot {
         /// Size, scale and full-page settings.
         #[serde(flatten)]
@@ -284,6 +299,18 @@ pub struct StepResult {
     /// `extract` text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// The HTML, when requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html: Option<String>,
+    /// The page as Markdown, when requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub markdown: Option<String>,
+    /// The tables, when requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tables: Option<Vec<headless_chicken_dom::Table>>,
+    /// What the page says about itself, when requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<headless_chicken_dom::Metadata>,
     /// `snapshot` elements.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elements: Option<Vec<SnapshotElement>>,
@@ -325,17 +352,22 @@ struct Job {
 #[derive(Clone, Debug)]
 pub struct Session {
     jobs: mpsc::Sender<Job>,
+    /// Dropped with the last clone, which also ends a step still running.
+    _leash: Arc<Leash>,
 }
 
 impl Session {
     pub(crate) fn start(browser: Browser) -> Result<Self, Error> {
         let (jobs, mut queue) = mpsc::channel::<Job>(1);
         let runtime = Handle::try_current().map_err(|e| Error::Session(e.to_string()))?;
+        let leash = Leash::new();
+        let stop = leash.stop();
         std::thread::Builder::new()
             .name("headless-chicken-session".into())
             .spawn(move || {
                 let mut driver = Driver {
                     browser,
+                    stop,
                     runtime,
                     jar: CookieJar::new(),
                     page: None,
@@ -349,7 +381,10 @@ impl Session {
                 }
             })
             .map_err(|e| Error::Session(e.to_string()))?;
-        Ok(Self { jobs })
+        Ok(Self {
+            jobs,
+            _leash: Arc::new(leash),
+        })
     }
 
     /// Runs one step and reports what it did. Never fails as a whole: a
@@ -377,9 +412,22 @@ struct Live {
     js: JsPage,
 }
 
+/// Who started a navigation. Sites learn where a link or form was, but not
+/// which page was open before someone typed an address.
+enum Origin {
+    /// A link, form or script of the open page.
+    Page,
+    /// A `goto` or `back` step.
+    User {
+        /// Whether `back` returns to the page open now.
+        remember: bool,
+    },
+}
+
 /// Owns the page on the session thread.
 struct Driver {
     browser: Browser,
+    stop: Stop,
     runtime: Handle,
     jar: CookieJar,
     page: Option<Live>,
@@ -470,7 +518,7 @@ impl Driver {
                 if let Some(css) = &wait.wait_for {
                     Document::parse("", None).count(css)?;
                 }
-                let status = self.navigate(url, None, &wait, true)?;
+                let status = self.navigate(url, None, &wait, Origin::User { remember: true })?;
                 let found = self
                     .page
                     .as_ref()
@@ -530,15 +578,24 @@ impl Driver {
                 selectors,
                 links,
                 text,
+                html,
+                markdown,
+                tables,
+                metadata,
             } => {
                 let page = self.page()?;
                 let doc = page.js.document();
+                let doc = doc.flattened();
                 let matches = crate::report::select_all(&doc, &selectors)?;
                 Ok(Outcome {
                     result: StepResult {
                         matches: Some(matches),
                         links: links.then(|| doc.links()),
                         text: text.then(|| doc.text()),
+                        html: html.then(|| doc.to_html()),
+                        markdown: markdown.then(|| doc.to_markdown()),
+                        tables: tables.then(|| doc.tables()),
+                        metadata: metadata.then(|| doc.metadata()),
                         ..Default::default()
                     },
                     ..Default::default()
@@ -546,7 +603,7 @@ impl Driver {
             }
             Step::Snapshot => {
                 let page = self.page()?;
-                let elements = snapshot(&page.js.document());
+                let elements = snapshot(&page.js.document().flattened());
                 Ok(Outcome {
                     result: StepResult {
                         elements: Some(elements),
@@ -559,7 +616,7 @@ impl Driver {
                 let (html, base) = {
                     let page = self.page()?;
                     (
-                        crate::loader::render_html(&page.js.document()),
+                        crate::loader::render_html(&page.js.document().flattened()),
                         page.url.clone(),
                     )
                 };
@@ -576,9 +633,11 @@ impl Driver {
                 }
                 let fetcher = BatchFetcher {
                     preloads: std::sync::Mutex::new(Preloads::new(
-                        self.browser.fetcher(),
+                        self.browser.file_fetcher(),
                         self.runtime.clone(),
                     )),
+                    patience: self.browser.inner.js.request_patience,
+                    stop: self.stop.clone(),
                 };
                 let _permit = self
                     .runtime
@@ -597,7 +656,12 @@ impl Driver {
                     .history
                     .pop()
                     .ok_or_else(|| StepError::new("no_history", "there is no previous page"))?;
-                let status = self.navigate(previous, None, &Wait::default(), false)?;
+                let status = self.navigate(
+                    previous,
+                    None,
+                    &Wait::default(),
+                    Origin::User { remember: false },
+                )?;
                 Ok(Outcome {
                     status: Some(status),
                     navigated: true,
@@ -633,7 +697,7 @@ impl Driver {
         let navigation = self.page()?.js.take_navigation();
         match navigation {
             Some(nav) => {
-                let status = self.navigate(nav.url, nav.form, &Wait::default(), true)?;
+                let status = self.navigate(nav.url, nav.form, &Wait::default(), Origin::Page)?;
                 Ok(Outcome {
                     status: Some(status),
                     navigated: true,
@@ -651,8 +715,9 @@ impl Driver {
         url: Url,
         form: Option<String>,
         wait: &Wait,
-        remember: bool,
+        origin: Origin,
     ) -> Result<u16, StepError> {
+        let remember = !matches!(origin, Origin::User { remember: false });
         if remember && let Some(old) = &self.page {
             if self.history.len() >= MAX_HISTORY {
                 self.history.remove(0);
@@ -660,10 +725,12 @@ impl Driver {
             self.history.push(old.url.clone());
         }
         // The old page's engine is released before the next one starts.
-        let mut referrer = self.page.take().map(|old| old.url);
+        let old = self.page.take().map(|old| old.url);
+        let mut referrer = old.filter(|_| matches!(origin, Origin::Page));
         let inner = std::sync::Arc::clone(&self.browser.inner);
         let fetcher = self.browser.fetcher();
-        let config = self.browser.js_config();
+        let mut config = self.browser.js_config();
+        config.stop = Some(self.stop.flag());
         let mut next = Some((url, form));
         let mut status = 0;
         for _ in 0..MAX_HOPS {
@@ -679,10 +746,12 @@ impl Driver {
             status = response.status;
             let doc = Document::parse(&response.body, Some(&response.url));
             let loader = NetLoader::new(
-                fetcher.clone(),
+                self.browser.file_fetcher(),
                 self.runtime.clone(),
                 &doc,
-                config.max_loads,
+                &config,
+                self.stop.clone(),
+                self.jar.clone(),
             );
             let _permit = self.runtime.block_on(inner.js_limiter.acquire()).ok();
             let mut js = JsPage::load(doc, Box::new(loader), &config, wait).map_err(|failed| {
@@ -919,6 +988,274 @@ mod tests {
 
     fn steps(json: serde_json::Value) -> Vec<Step> {
         serde_json::from_value(json).unwrap()
+    }
+
+    /// Runs `script` on the page at `path` and returns what it logged.
+    async fn logged(server: &FixtureServer, path: &str, script: &str) -> Vec<String> {
+        let report = browser()
+            .run(
+                server.url(path).as_str(),
+                &Wait::default(),
+                steps(serde_json::json!([
+                    { "action": "eval", "script": format!("globalThis.lines = []; function out(x) {{ lines.push(x); }} (async () => {{ {script} }})().then(() => out(\"done\"), (e) => out(\"failed: \" + e + e.stack));") },
+                    { "action": "wait", "ms": 1000 },
+                    { "action": "eval", "script": "JSON.stringify(lines)" },
+                ])),
+            )
+            .await
+            .unwrap();
+        assert!(report.ok, "{:#?}", report.steps);
+        let value = report.steps[3].value.as_ref().unwrap();
+        serde_json::from_str(value.as_str().unwrap()).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn scripts_send_requests_with_bodies_and_cookies() {
+        let server = FixtureServer::start().await;
+        let lines = logged(
+            &server,
+            "/login",
+            r#"
+            document.cookie = "mine=yes";
+            let r = await fetch("/echo", { method: "post", body: JSON.stringify({ a: 1 }), headers: { "Content-Type": "application/json", "X-Asked": "x" } });
+            out([r.status, r.statusText, r.headers.get("x-kind"), r.headers.has("set-cookie"), await r.text()].join("|"));
+            out(document.cookie);
+            document.cookie = "hidden=stolen";
+            r = await fetch("/echo", { method: "PUT", body: new URLSearchParams({ q: "a b" }) });
+            out(await r.text());
+            r = await fetch("/bytes", { method: "POST", body: new Uint8Array([1, 200, 255]) });
+            out([...new Uint8Array(await r.arrayBuffer())].join());
+            const x = new XMLHttpRequest();
+            await new Promise((done) => {
+                x.onload = done;
+                x.open("DELETE", "/echo");
+                x.send();
+            });
+            out([x.status, x.getResponseHeader("X-Kind"), x.responseText].join("|"));
+            "#,
+        )
+        .await;
+        assert_eq!(
+            lines,
+            [
+                "201|Created|echo|false|POST application/json cookie=mine=yes asked=x {\"a\":1}",
+                "mine=yes; seen=1",
+                "PUT application/x-www-form-urlencoded;charset=UTF-8 cookie=mine=yes; seen=1; hidden=1 asked=- q=a+b",
+                "255,200,1",
+                "201|echo|DELETE - cookie=mine=yes; seen=1; hidden=1 asked=- ",
+                "done"
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn other_origins_are_asked_before_unusual_requests() {
+        let server = FixtureServer::start().await;
+        // The same server under another name is another origin.
+        let other = server.url("").as_str().replace("127.0.0.1", "localhost");
+        let script = r#"
+            const send = async (path, init) => {
+                try { out(await (await fetch("OTHER" + path, init)).text()); }
+                catch (e) { out(e.name); }
+            };
+            document.cookie = "mine=yes";
+            await send("shared-echo", { method: "PUT", headers: { "X-Asked": "x" }, body: "b" });
+            await send("shared-echo", { method: "DELETE" });
+            await send("shared-echo", { headers: { "X-Other": "x" } });
+            await send("shared-echo", { credentials: "include" });
+            await send("echo", { method: "PUT" });
+            await send("echo", { method: "POST", body: "plain" });
+        "#
+        .replace("OTHER", &other);
+        assert_eq!(
+            logged(&server, "/login", &script).await,
+            [
+                "PUT text/plain;charset=UTF-8 cookie=- asked=x b",
+                "TypeError",
+                "TypeError",
+                "TypeError",
+                "TypeError",
+                "POST text/plain;charset=UTF-8 cookie=- asked=- plain",
+                "done"
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn scripts_draw_on_canvases() {
+        let server = FixtureServer::start().await;
+        let lines = logged(
+            &server,
+            "/login",
+            r##"
+            const canvas = document.createElement("canvas");
+            [canvas.width, canvas.height] = [100, 50];
+            const c = canvas.getContext("2d");
+            const at = (x, y) => [...c.getImageData(x, y, 1, 1).data].join();
+            c.fillStyle = "rgb(200 0 0)";
+            c.fillRect(0, 0, 50, 50);
+            const fade = c.createLinearGradient(50, 0, 100, 0);
+            fade.addColorStop(0, "#000");
+            fade.addColorStop(1, "#fff");
+            c.fillStyle = fade;
+            c.fillRect(50, 0, 50, 50);
+            out([c.fillStyle === fade, at(10, 10), at(75, 10)[0] > "0", at(200, 10)].join(" "));
+            c.save();
+            c.beginPath();
+            c.rect(0, 0, 5, 50);
+            c.clip();
+            c.translate(0, 10);
+            c.fillStyle = "blue";
+            c.fillRect(0, 0, 20, 20);
+            c.restore();
+            c.clearRect(20, 0, 10, 10);
+            out([at(2, 15), at(8, 15), at(25, 5), c.fillStyle === fade].join(" "));
+            c.fillStyle = "nonsense";
+            c.globalAlpha = 7;
+            const size = c.measureText("wide words").width;
+            c.font = "20px sans-serif";
+            out([c.globalAlpha, c.measureText("wide words").width / size, c.isPointInPath(new Path2D("M0 0h10v10h-10z"), 5, 5)].join(" "));
+            const image = new Image();
+            const url = canvas.toDataURL();
+            image.onload = async () => {
+                c.clearRect(0, 0, 100, 50);
+                c.drawImage(image, 0, 0);
+                out([image.naturalWidth, image.naturalHeight, image.complete, at(8, 15), url.slice(0, 22)].join(" "));
+                const gl = document.createElement("canvas").getContext("webgl");
+                gl.clearColor(0, 1, 0, 1);
+                gl.clear(gl.COLOR_BUFFER_BIT);
+                c.drawImage(gl.canvas, 0, 0);
+                const blob = await new Promise((done) => canvas.toBlob(done, "image/jpeg"));
+                const bitmap = await createImageBitmap(blob);
+                out([at(8, 15), blob.type, bitmap.width, gl instanceof WebGLRenderingContext].join(" "));
+            };
+            image.onerror = () => out("failed");
+            image.src = url;
+            const missing = new Image();
+            missing.addEventListener("error", () => out("missing"));
+            missing.src = "/nowhere.png";
+            "##,
+        )
+        .await;
+        assert_eq!(
+            lines[..3],
+            [
+                "true 200,0,0,255 true 0,0,0,0",
+                "0,0,255,255 200,0,0,255 0,0,0,0 true",
+                "1 2 true",
+            ]
+        );
+        let mut rest = lines[3..].to_vec();
+        rest.sort();
+        assert_eq!(
+            rest,
+            [
+                "0,255,0,255 image/jpeg 100 true",
+                "100 50 true 200,0,0,255 data:image/png;base64,",
+                "done",
+                "missing",
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn scripts_see_where_things_are() {
+        let server = FixtureServer::start().await;
+        let lines = logged(
+            &server,
+            "/login",
+            r#"
+            const css = document.createElement("style");
+            css.textContent = `body { margin: 0; font: 16px/20px sans-serif }
+                #grid { display: grid; grid-template-columns: 100px 1fr; width: 500px; margin: 10px 20px; position: relative }
+                #b { padding: 5px; border: 2px solid red; height: 50px; transform: translateX(7px); color: green }
+                #list { height: 40px; overflow: auto } .gone { display: none }
+                @media (min-width: 1000px) { #a { opacity: .5 } }`;
+            document.head.append(css);
+            document.body.innerHTML = "<div id=grid><div id=a>a</div><div id=b>b</div></div><div id=list><p style=height:300px;margin:0></p></div><p class=gone>x</p>";
+            const $ = (id) => document.getElementById(id);
+            const box = (el) => { const r = el.getBoundingClientRect(); return [r.x, r.y, r.width, r.height].join(); };
+            out(box($("grid")) + " " + box($("a")) + " " + box($("b")));
+            const b = $("b");
+            out([b.offsetLeft, b.offsetTop, b.offsetWidth, b.offsetHeight, b.clientLeft, b.clientWidth, b.offsetParent.id].join());
+            const style = getComputedStyle(b);
+            out([style.color, style.paddingLeft, style.getPropertyValue("height"), getComputedStyle($("a")).opacity, "display" in style, style.nothing].join());
+            const gone = document.querySelector(".gone");
+            out([gone.offsetWidth, gone.offsetParent, gone.getClientRects().length, getComputedStyle(gone).display].join());
+            b.style.width = "80px";
+            b.after("text");
+            out(b.offsetWidth + "," + document.elementFromPoint(160, 20).id);
+            const list = $("list");
+            list.addEventListener("scroll", () => out("scrolled " + list.scrollTop));
+            list.scrollTop = 5000;
+            out([list.scrollHeight, list.clientHeight, list.scrollTop].join());
+            out([CSS.supports("display", "grid"), CSS.supports("(display: nonsense)")].join());
+            await new Promise((done) => {
+                let seen = 0;
+                new ResizeObserver(([{ contentRect: r }]) => {
+                    out("size " + [r.width, r.height].join());
+                    if (seen++) done(); else b.style.height = "90px";
+                }).observe(b);
+            });
+            "#,
+        )
+        .await;
+        assert_eq!(
+            lines,
+            [
+                "20,10,500,64 20,10,100,64 127,10,400,64",
+                "100,0,400,64,2,396,grid",
+                "rgb(0, 128, 0),5px,50px,0.5,true,",
+                "0,,0,none",
+                "94,b",
+                "300,40,260",
+                "true,false",
+                "scrolled 260",
+                "size 80,50",
+                "size 80,90",
+                "done"
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sockets_and_event_streams_talk() {
+        let server = FixtureServer::start().await;
+        let lines = logged(
+            &server,
+            "/login",
+            r#"
+            const socket = new WebSocket("/socket", ["loud"]);
+            socket.binaryType = "arraybuffer";
+            await new Promise((done) => {
+                socket.onopen = () => { out("open " + socket.protocol); socket.send("hello"); };
+                socket.onmessage = ({ data }) => {
+                    if (typeof data === "string") { out(data); socket.send(new Uint8Array([1, 200])); }
+                    else { out([...new Uint8Array(data)].join()); socket.send("bye"); }
+                };
+                socket.onclose = (e) => { out([e.code, e.reason, e.wasClean].join()); done(); };
+            });
+            const events = new EventSource("/events");
+            await new Promise((done) => {
+                events.onmessage = (e) => out(e.data);
+                events.addEventListener("news", (e) => out(e.lastEventId + ":" + e.data));
+                events.onerror = done;
+            });
+            "#,
+        )
+        .await;
+        assert_eq!(
+            lines,
+            [
+                "open loud",
+                "HELLO",
+                "200,1",
+                "4001,see you,true",
+                "one",
+                "7:two\nlines",
+                "done"
+            ]
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

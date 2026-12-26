@@ -1,0 +1,32 @@
+[package]
+name = "headless-chicken-cdp"
+description = "Chrome DevTools Protocol server for the Headless Chicken headless browser, for Puppeteer and Playwright scripts."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+axum = { workspace = true, features = ["ws"] }
+base64.workspace = true
+data-url.workspace = true
+futures-util.workspace = true
+getrandom = "0.4"
+headless-chicken.workspace = true
+http.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+headless-chicken-testkit.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+tokio-tungstenite = { workspace = true, features = ["connect"] }
+
+[lints]
+workspace = true

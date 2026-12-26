@@ -1,24 +1,17 @@
-//! Loads the DOM prelude, and its lazily loaded parts, from bytecode
-//! compiled once per process.
+//! Loads the DOM prelude, and its lazily loaded parts, from bytecode.
 //!
-//! Parsing the ~50 KB prelude costs about 2 ms, which would otherwise be paid
-//! by every page that runs JavaScript. Each chunk is compiled to QuickJS
-//! bytecode the first time it is needed and every later page loads the
-//! bytecode instead. Loading still costs time in proportion to the
+//! Parsing the prelude takes milliseconds, which would otherwise be paid by
+//! every page that runs JavaScript. The build script compiles each chunk to
+//! QuickJS bytecode instead. Loading still costs time in proportion to the
 //! bytecode's size, so code most pages never run (automation, rarely used
 //! Web APIs) lives in separate chunks that are loaded on first use.
 //!
 //! This is the one place in Headless Chicken that uses `unsafe`, so the rule is kept
-//! narrow: only bytecode produced by this same process, from sources
-//! embedded in this binary, is ever loaded. Bytecode from anywhere else
-//! (files, network, pages) must never reach `Module::load`.
+//! narrow: only bytecode that the build script made from sources in this
+//! crate, and that is part of the program, is ever loaded. Bytecode from
+//! anywhere else (files, network, pages) must never reach `Module::load`.
 
-use std::sync::OnceLock;
-
-use rquickjs::module::WriteOptions;
-use rquickjs::{CatchResultExt, Context, Ctx, Module, Runtime};
-
-use crate::PRELUDE;
+use rquickjs::{CatchResultExt, Ctx, Module};
 
 /// A piece of the prelude.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +24,28 @@ pub(crate) enum Chunk {
     WebApis,
     /// `Intl` and the `toLocale…` methods (`intl.js`).
     Intl,
+    /// `fetch`, `XMLHttpRequest`, WebSockets (`net.js`).
+    Net,
+    /// Computed styles, scrolling and observers (`view.js`).
+    View,
+    /// Shadow roots, dialogs, frames (`elements.js`).
+    Elements,
+    /// Copies, files, cryptography, measurements (`data.js`).
+    Data,
+    /// `indexedDB` (`database.js`).
+    Database,
+    /// Pictures: two-dimensional canvases and images (`canvas.js`).
+    Canvas,
+    /// WebGL contexts (`webgl.js`).
+    Webgl,
+    /// Web workers (`realm.js`).
+    Realm,
+    /// WebAssembly (`wasm.js`).
+    Wasm,
+    /// Commands of developer tools (`inspector.js`).
+    Inspector,
+    /// `document.evaluate` for developer tools (`xpath.js`).
+    XPath,
 }
 
 impl Chunk {
@@ -40,120 +55,80 @@ impl Chunk {
             "automation" => Some(Self::Automation),
             "webapis" => Some(Self::WebApis),
             "intl" => Some(Self::Intl),
+            "net" => Some(Self::Net),
+            "view" => Some(Self::View),
+            "elements" => Some(Self::Elements),
+            "data" => Some(Self::Data),
+            "database" => Some(Self::Database),
+            "canvas" => Some(Self::Canvas),
+            "webgl" => Some(Self::Webgl),
+            "realm" => Some(Self::Realm),
+            "wasm" => Some(Self::Wasm),
+            "inspector" => Some(Self::Inspector),
+            "xpath" => Some(Self::XPath),
             _ => None,
         }
     }
 
-    fn module_name(self) -> &'static str {
+    fn name(self) -> &'static str {
         match self {
-            Self::Prelude => "headless-chicken:prelude",
-            Self::Automation => "headless-chicken:automation",
-            Self::WebApis => "headless-chicken:webapis",
-            Self::Intl => "headless-chicken:intl",
+            Self::Prelude => "prelude",
+            Self::Automation => "automation",
+            Self::WebApis => "webapis",
+            Self::Intl => "intl",
+            Self::Net => "net",
+            Self::View => "view",
+            Self::Elements => "elements",
+            Self::Data => "data",
+            Self::Database => "database",
+            Self::Canvas => "canvas",
+            Self::Webgl => "webgl",
+            Self::Realm => "realm",
+            Self::Wasm => "wasm",
+            Self::Inspector => "inspector",
+            Self::XPath => "xpath",
         }
     }
 
-    fn source(self) -> &'static str {
+    fn bytecode(self) -> &'static [u8] {
+        macro_rules! made {
+            ($name:literal) => {
+                include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".bin"))
+            };
+        }
         match self {
-            Self::Prelude => PRELUDE,
-            Self::Automation => include_str!("automation.js"),
-            Self::WebApis => include_str!("webapis.js"),
-            Self::Intl => include_str!("intl.js"),
+            Self::Prelude => made!("prelude"),
+            Self::Automation => made!("automation"),
+            Self::WebApis => made!("webapis"),
+            Self::Intl => made!("intl"),
+            Self::Net => made!("net"),
+            Self::View => made!("view"),
+            Self::Elements => made!("elements"),
+            Self::Data => made!("data"),
+            Self::Database => made!("database"),
+            Self::Canvas => made!("canvas"),
+            Self::Webgl => made!("webgl"),
+            Self::Realm => made!("realm"),
+            Self::Wasm => made!("wasm"),
+            Self::Inspector => made!("inspector"),
+            Self::XPath => made!("xpath"),
         }
     }
-
-    fn cache(self) -> &'static OnceLock<Option<Vec<u8>>> {
-        static CACHES: [OnceLock<Option<Vec<u8>>>; 4] = [
-            OnceLock::new(),
-            OnceLock::new(),
-            OnceLock::new(),
-            OnceLock::new(),
-        ];
-        &CACHES[self as usize]
-    }
 }
 
-fn compile(chunk: Chunk) -> Option<Vec<u8>> {
-    let runtime = Runtime::new().ok()?;
-    let context = Context::full(&runtime).ok()?;
-    // Source text and line tables are not needed at runtime: stripping them
-    // makes the bytecode much smaller and faster to load for every page.
-    let options = WriteOptions {
-        strip_source: true,
-        strip_debug: true,
-        ..WriteOptions::default()
-    };
-    context.with(|ctx| {
-        Module::declare(ctx, chunk.module_name(), chunk.source())
-            .ok()?
-            .write(options)
-            .ok()
-    })
-}
-
-/// Evaluates a chunk in `ctx`, from cached bytecode when available.
+/// Evaluates a chunk in `ctx`.
 pub(crate) fn evaluate(ctx: &Ctx<'_>, chunk: Chunk) -> Result<(), String> {
-    let module = match chunk.cache().get_or_init(|| compile(chunk)) {
-        #[allow(unsafe_code)]
-        // SAFETY: the bytes were produced by `Module::write` in this process
-        // from a trusted, embedded source with the same QuickJS build, so
-        // they are well-formed bytecode for this engine.
-        Some(bytes) => unsafe { Module::load(ctx.clone(), bytes) },
-        None => Module::declare(ctx.clone(), chunk.module_name(), chunk.source()),
-    };
+    #[allow(unsafe_code)]
+    // SAFETY: the build script made the bytes with `Module::write` from
+    // sources in this crate and with the same version of QuickJS, so they
+    // are well-formed bytecode for this engine.
+    let module = unsafe { Module::load(ctx.clone(), chunk.bytecode()) };
     let (_, promise) = module
         .and_then(Module::eval)
         .catch(ctx)
-        .map_err(|e| format!("{} failed: {e}", chunk.module_name()))?;
+        .map_err(|e| format!("{} failed: {e}", chunk.name()))?;
     promise
         .finish::<()>()
         .catch(ctx)
-        .map_err(|e| format!("{} failed: {e}", chunk.module_name()))
-}
-
-#[cfg(test)]
-mod probe {
-    #![allow(clippy::unwrap_used, clippy::print_stderr)]
-    use super::*;
-
-    #[test]
-    #[ignore = "timing probe, run manually"]
-    fn probe_load_vs_eval() {
-        let bytes = Chunk::Prelude
-            .cache()
-            .get_or_init(|| compile(Chunk::Prelude))
-            .clone()
-            .unwrap();
-        let (mut load, mut eval) = (Vec::new(), Vec::new());
-        for _ in 0..50 {
-            let rt = Runtime::new().unwrap();
-            let ctx = Context::full(&rt).unwrap();
-            ctx.with(|ctx| {
-                // The prelude needs the natives; give it a stub object so
-                // evaluation runs (and fails) the same way each time.
-                ctx.globals()
-                    .set(
-                        "__headless_chicken",
-                        rquickjs::Object::new(ctx.clone()).unwrap(),
-                    )
-                    .unwrap();
-                let t = std::time::Instant::now();
-                #[allow(unsafe_code)]
-                // SAFETY: same-process bytecode from `compile`.
-                let m = unsafe { Module::load(ctx.clone(), &bytes) }.unwrap();
-                load.push(t.elapsed().as_micros());
-                let t = std::time::Instant::now();
-                let _ = m.eval().map(|(_, p)| p.finish::<()>());
-                eval.push(t.elapsed().as_micros());
-            });
-        }
-        load.sort_unstable();
-        eval.sort_unstable();
-        eprintln!(
-            "bytecode {} KB | load {}us eval(to first native call) {}us",
-            bytes.len() / 1024,
-            load[25],
-            eval[25]
-        );
-    }
+        .map_err(|e| format!("{} failed: {e}", chunk.name()))
 }

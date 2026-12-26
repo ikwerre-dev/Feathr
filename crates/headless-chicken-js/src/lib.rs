@@ -11,26 +11,36 @@
 //!   immediately in wall time, so JS-rendered pages settle in milliseconds;
 //! * `fetch`/`XMLHttpRequest` go through a caller-supplied [`ResourceLoader`].
 //!
-//! Every run is bounded: memory limit, stack limit, wall-clock budget
+//! Every run is bounded: memory limit, stack limit, time budget
 //! (enforced inside the interpreter, so `while (true) {}` is stopped),
 //! timer count, virtual-time horizon, number of network loads and size of the
 //! document.
 
 mod bindings;
+mod budget;
+mod crypto;
+mod gl;
+mod inspect;
 mod modules;
 mod prelude_cache;
+mod wasm;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use headless_chicken_dom::{Document, MAX_DOM_BYTES, NodeId};
-use rquickjs::{CatchResultExt, Context, Function, Module, Runtime};
+use headless_chicken_dom::{Change, Document, Geometry, Limits, MAX_DOM_BYTES, NodeId};
+use rquickjs::{
+    CatchResultExt, Context, Function, IntoJs, Module, Persistent, Runtime, TypedArray, Value,
+};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-const PRELUDE: &str = include_str!("prelude.js");
+use budget::Budget;
+pub use inspect::Inspector;
 
 /// Script `type` values that are executed as classic scripts.
 const CLASSIC_TYPES: &[&str] = &[
@@ -47,6 +57,12 @@ const CLASSIC_TYPES: &[&str] = &[
 ///
 /// Called synchronously from the JavaScript thread.
 pub trait ResourceLoader {
+    /// Whether `load` would answer without waiting for a download that was
+    /// started before.
+    fn is_here(&self, _url: &Url) -> bool {
+        true
+    }
+
     /// Fetches `url` and returns its status and body as text.
     fn load(&mut self, url: &Url) -> Result<(u16, String), String>;
 
@@ -66,8 +82,44 @@ pub trait ResourceLoader {
 
     /// Waits up to `timeout` for a request accepted by
     /// [`start`](Self::start) to finish, in whatever order they do.
-    fn next(&mut self, _timeout: Duration) -> Option<(u32, Result<PageResponse, String>)> {
+    fn next(&mut self, _timeout: Duration) -> Option<(u32, PageEvent)> {
         None
+    }
+
+    /// Starts opening a WebSocket (`ws`, `wss`) or an event stream (`http`,
+    /// `https`). What happens to it is reported by [`next`](Self::next),
+    /// from [`PageEvent::Open`] to [`PageEvent::Closed`]. Returns `false`
+    /// (the default) when that is not possible.
+    fn connect(&mut self, _id: u32, _url: &Url, _protocols: Vec<String>) -> bool {
+        false
+    }
+
+    /// Sends a message over a connection, or closes it.
+    fn say(&mut self, _id: u32, _said: PageEvent) {}
+
+    /// The layout of the page, for scripts that ask where things are and how
+    /// they look. Called once, the first time one does. `None` (the default)
+    /// makes every element look as if it had no box.
+    fn layout(&mut self, _viewport: Viewport) -> Option<Box<dyn PageLayout>> {
+        None
+    }
+
+    /// What draws on the canvases of the page. Called once, the first time
+    /// a script draws. `None` (the default) leaves every picture blank.
+    fn painter(&mut self) -> Option<Box<dyn Painter>> {
+        None
+    }
+
+    /// What `document.cookie` shows, or `None` (the default) when this
+    /// loader keeps no cookies.
+    fn cookies(&mut self) -> Option<String> {
+        None
+    }
+
+    /// Stores what a script assigned to `document.cookie`. Returns `false`
+    /// (the default) when this loader keeps no cookies.
+    fn set_cookie(&mut self, _cookie: &str) -> bool {
+        false
     }
 
     /// Aborts any in-flight requests started by [`start`](Self::start) after
@@ -80,8 +132,27 @@ pub trait ResourceLoader {
 pub struct PageRequest {
     /// Absolute URL.
     pub url: Url,
-    /// Headers the page set. The loader decides which may be sent.
+    /// The method, in upper case.
+    pub method: String,
+    /// Headers the page set, without those pages may not set.
     pub headers: Vec<(String, String)>,
+    /// What to send.
+    pub body: Option<Vec<u8>>,
+    /// Which cookies go along.
+    pub credentials: Credentials,
+    /// Whether this is an image to show, which may come from any site.
+    pub image: bool,
+}
+
+/// Which cookies a [`PageRequest`] carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Credentials {
+    /// None.
+    Omit,
+    /// Those of the page's own origin.
+    SameOrigin,
+    /// Those of any origin that allows it.
+    Include,
 }
 
 /// The answer to a [`PageRequest`].
@@ -89,10 +160,92 @@ pub struct PageRequest {
 pub struct PageResponse {
     /// HTTP status.
     pub status: u16,
-    /// Body as text.
-    pub body: String,
-    /// The `Content-Type` header.
-    pub content_type: Option<String>,
+    /// The body.
+    pub body: Vec<u8>,
+    /// Response headers, with lower-case names.
+    pub headers: Vec<(String, String)>,
+    /// Where the answer came from, after redirects.
+    pub url: Option<Url>,
+}
+
+/// News about a request or connection of the page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PageEvent {
+    /// A [`PageRequest`] was answered, or why it was not.
+    Answer(Result<PageResponse, String>),
+    /// A connection is open. For WebSockets, with the chosen protocol.
+    Open(String),
+    /// A text message, or a piece of an event stream.
+    Text(String),
+    /// A binary message.
+    Bytes(Vec<u8>),
+    /// A connection ended.
+    Closed {
+        /// WebSocket close code; 1006 when it broke.
+        code: u16,
+        /// Why.
+        reason: String,
+    },
+}
+
+impl PageEvent {
+    fn broken(reason: impl Into<String>) -> Self {
+        Self::Closed {
+            code: 1006,
+            reason: reason.into(),
+        }
+    }
+}
+
+/// Response headers pages never see.
+fn hidden_header(name: &str) -> bool {
+    matches!(name, "set-cookie" | "set-cookie2")
+}
+
+/// The layout of a page that scripts are changing. An answer that would take
+/// longer than `patience` is given up.
+pub trait PageLayout {
+    /// Follows changes of the document. Returns whether
+    /// [`load`](Self::load) should run before anything is asked.
+    fn apply(&mut self, changes: Vec<Change>, patience: Duration) -> bool;
+    /// Loads the stylesheets the page needs now.
+    fn load(&mut self, patience: Duration);
+    /// Where an element is, if it has a box.
+    fn geometry(&mut self, id: NodeId, patience: Duration) -> Option<Geometry>;
+    /// The value of a CSS property as `getComputedStyle` gives it.
+    fn style(&mut self, id: NodeId, property: String, patience: Duration) -> Option<String>;
+    /// The topmost element at a point of the viewport.
+    fn element_at(&mut self, x: f64, y: f64, patience: Duration) -> Option<NodeId>;
+    /// Scrolls an element, or the page if it is the root element.
+    fn scroll(&mut self, id: NodeId, x: f64, y: f64, patience: Duration);
+    /// Whether a condition as in `@supports` holds.
+    fn supports(&mut self, condition: String, patience: Duration) -> bool;
+}
+
+/// The size of a text: its width, then how far its letters and its font reach
+/// above and below the baseline.
+pub type TextExtent = [f64; 5];
+
+/// Draws the pictures of a page. A picture is known by a number.
+pub trait Painter {
+    /// A CSS color as red, green, blue and opacity.
+    fn color(&mut self, css: &str) -> Option<[u8; 4]>;
+    /// An empty picture, unless it would be too large.
+    fn make(&mut self, width: u32, height: u32) -> Option<u32>;
+    /// Takes an image file. Gives the picture, its width and its height.
+    fn decode(&mut self, file: Vec<u8>) -> Option<(u32, u32, u32)>;
+    /// Lets go of a picture.
+    fn discard(&mut self, id: u32);
+    /// Runs drawing commands until `deadline`. Returns whether it ran all.
+    fn draw(&mut self, id: u32, commands: &[f64], texts: &[String], deadline: Instant) -> bool;
+    /// How large a text is in a CSS `font`.
+    fn measure(&mut self, font: &str, text: &str) -> TextExtent;
+    /// Red, green, blue and opacity of the pixels of a part of a picture.
+    fn read(&mut self, id: u32, x: i32, y: i32, width: u32, height: u32) -> Option<Vec<u8>>;
+    /// Replaces pixels, given in rows of `width`.
+    fn write(&mut self, id: u32, x: i32, y: i32, width: u32, pixels: Vec<u8>);
+    /// The picture as a file of a MIME type, or another type if it must be.
+    fn encode(&mut self, id: u32, kind: &str, quality: f64) -> Option<(&'static str, Vec<u8>)>;
 }
 
 /// A loader that refuses every request. Useful for tests and offline runs.
@@ -112,13 +265,19 @@ pub struct JsConfig {
     pub memory_limit: usize,
     /// Interpreter stack limit in bytes.
     pub max_stack: usize,
-    /// Wall-clock budget for all scripts, events and timers.
+    /// Processor time all scripts, events and timers may use together.
     ///
-    /// Waiting for the network does not count; see `network_budget`.
+    /// Waiting for the network does not count; see `network_budget`. When
+    /// the computer is busy with other work, a run may take up to three times
+    /// as long on the clock.
     pub time_budget: Duration,
     /// Total time one load or action may spend waiting for the network.
     /// Later requests fail once it is used up.
     pub network_budget: Duration,
+    /// How long to wait for the next answer when a page has nothing else to
+    /// do. Requests still unanswered then fail, as if the connection was
+    /// lost. Waiting for a selector uses the whole `network_budget` instead.
+    pub request_patience: Duration,
     /// How far the virtual clock may advance while running timers.
     pub virtual_horizon: Duration,
     /// Maximum timer callbacks executed.
@@ -129,6 +288,19 @@ pub struct JsConfig {
     pub user_agent: String,
     /// The screen scripts see.
     pub viewport: Viewport,
+    /// Ends the run early once another thread sets it to `true`, for when
+    /// nobody waits for the page any more.
+    pub stop: Option<Arc<AtomicBool>>,
+}
+
+impl JsConfig {
+    fn stopped(&self) -> bool {
+        is_set(self.stop.as_ref())
+    }
+}
+
+fn is_set(stop: Option<&Arc<AtomicBool>>) -> bool {
+    stop.is_some_and(|stop| stop.load(Ordering::Relaxed))
 }
 
 impl Default for JsConfig {
@@ -138,9 +310,10 @@ impl Default for JsConfig {
             max_stack: 512 * 1024,
             time_budget: Duration::from_secs(3),
             network_budget: Duration::from_secs(30),
+            request_patience: Duration::from_secs(10),
             virtual_horizon: Duration::from_secs(10),
             max_timers: 10_000,
-            max_loads: 64,
+            max_loads: 256,
             user_agent: concat!(
                 "Mozilla/5.0 (compatible; HeadlessChicken/",
                 env!("CARGO_PKG_VERSION"),
@@ -148,6 +321,7 @@ impl Default for JsConfig {
             )
             .to_owned(),
             viewport: Viewport::default(),
+            stop: None,
         }
     }
 }
@@ -209,6 +383,36 @@ fn is_idle(until: &WaitUntil) -> bool {
     *until == WaitUntil::Idle
 }
 
+/// How much of a document is laid out for scripts: as deep as browsers nest
+/// elements, and more nodes than any real page has.
+const LAID_OUT: Limits = Limits {
+    depth: 512,
+    nodes: 100_000,
+    text: usize::MAX,
+};
+
+/// Longest wait for stylesheets when a script first asks for the layout.
+const LAYOUT_PATIENCE: Duration = Duration::from_secs(5);
+
+/// Bytes of all WebAssembly modules of a page.
+pub(crate) const MAX_WASM: usize = 64 << 20;
+
+/// Elements whose ids scripts can use as variables.
+const MAX_NAMES: usize = 1000;
+
+/// Images scripts can load on one page.
+const MAX_IMAGES: usize = 200;
+
+/// Most WebSockets and event streams a page may have open.
+const MAX_CONNECTIONS: usize = 32;
+
+/// A page with nothing left to do but listen to an open connection counts as
+/// loaded once that was silent for this long,
+const QUIET: Duration = Duration::from_millis(250);
+
+/// or after this long.
+const LISTENING: Duration = Duration::from_secs(3);
+
 /// Longest virtual wait a caller can ask for.
 pub const MAX_WAIT: Duration = Duration::from_secs(600);
 
@@ -234,7 +438,7 @@ pub struct JsReport {
     pub errors: Vec<String>,
     /// Console output (capped).
     pub console: Vec<ConsoleLine>,
-    /// True when the wall-clock budget stopped execution.
+    /// True when the time budget stopped execution.
     pub timed_out: bool,
     /// Network loads made by scripts (external scripts, `fetch`, XHR).
     #[serde(default)]
@@ -355,26 +559,69 @@ fn script_kind(doc: &Document, id: NodeId) -> ScriptKind {
 pub(crate) struct State {
     pub(crate) doc: Document,
     handles: Vec<NodeId>,
-    ids: HashMap<NodeId, u32>,
+    ids: Vec<u32>,
     pub(crate) report: JsReport,
     pub(crate) loader: Box<dyn ResourceLoader>,
     pub(crate) loads_left: usize,
     pub(crate) pending_scripts: Vec<NodeId>,
     pub(crate) executed: std::collections::HashSet<NodeId>,
+    /// Read when a module first needs it.
+    imports: Option<modules::ImportMap>,
     pub(crate) started: Instant,
+    /// How much of the time since `started` the page's clock shows already,
+    /// in milliseconds. Zero unless the clock follows real time.
+    pub(crate) clock_base: f64,
+    /// Who watches and drives this page, for [`JsPage::inspected`].
+    inspector: Option<Box<dyn Inspector>>,
     pub(crate) user_agent: String,
     pub(crate) viewport: Viewport,
-    deadline: Rc<Cell<Instant>>,
+    deadline: Rc<Budget>,
+    stop: Option<Arc<AtomicBool>>,
     network_left: Duration,
+    /// Longest wait for the next answer.
+    patience: Duration,
     /// Stop running timers once this many have run.
     timer_limit: usize,
     next_fetch: u32,
     /// Requests the loader is working on.
-    in_flight: usize,
-    /// Finished requests the page has not been told about.
-    fetched: VecDeque<(u32, PageResponse)>,
+    in_flight: Vec<u32>,
+    /// WebSockets and event streams, open or about to be.
+    connections: Vec<u32>,
+    /// News the page has not been told about.
+    fetched: VecDeque<(u32, PageEvent)>,
     /// Set when a promise was rejected without a handler.
     rejections: Rc<Cell<bool>>,
+    /// Made when a script first needs it; `Some(None)` if there is none.
+    layout: Option<Option<Box<dyn PageLayout>>>,
+    /// Like `layout`.
+    painter: Option<Option<Box<dyn Painter>>>,
+    /// WebAssembly modules.
+    pub(crate) wasm: HashMap<u32, wasm::Module>,
+    /// Global objects for workers that scripts wait for.
+    pub(crate) realms_wanted: usize,
+    /// Ids that are global variables already.
+    named: std::collections::HashSet<String>,
+    /// Requests for images.
+    images: Vec<u32>,
+    /// Images the page may still load.
+    pub(crate) images_left: usize,
+    /// Conditions scripts asked about; the answers never change.
+    supported: HashMap<String, bool>,
+}
+
+/// The contents of a `data:` URL, which needs no loader.
+fn embedded(url: &Url) -> Result<PageResponse, String> {
+    let data = data_url::DataUrl::process(url.as_str()).map_err(|err| err.to_string())?;
+    let (body, _) = data.decode_to_vec().map_err(|err| err.to_string())?;
+    Ok(PageResponse {
+        status: 200,
+        headers: vec![
+            ("content-type".into(), data.mime_type().to_string()),
+            ("content-length".into(), body.len().to_string()),
+        ],
+        body,
+        url: Some(url.clone()),
+    })
 }
 
 /// Request headers a page may not set itself (a subset of the Fetch
@@ -408,32 +655,59 @@ impl State {
         doc: Document,
         loader: Box<dyn ResourceLoader>,
         config: &JsConfig,
-        deadline: Rc<Cell<Instant>>,
+        deadline: Rc<Budget>,
     ) -> Self {
         Self {
             doc,
             handles: Vec::new(),
-            ids: HashMap::new(),
+            ids: Vec::new(),
             report: JsReport::default(),
             loader,
             loads_left: config.max_loads,
             pending_scripts: Vec::new(),
             executed: std::collections::HashSet::new(),
+            imports: None,
             started: Instant::now(),
+            clock_base: 0.0,
+            inspector: None,
             user_agent: config.user_agent.clone(),
             viewport: config.viewport,
             deadline,
+            stop: config.stop.clone(),
             network_left: config.network_budget,
+            patience: config.request_patience,
             timer_limit: config.max_timers,
             next_fetch: 0,
-            in_flight: 0,
+            in_flight: Vec::new(),
+            connections: Vec::new(),
             fetched: VecDeque::new(),
             rejections: Rc::new(Cell::new(false)),
+            layout: None,
+            painter: None,
+            wasm: HashMap::new(),
+            realms_wanted: 0,
+            named: std::collections::HashSet::new(),
+            images: Vec::new(),
+            images_left: MAX_IMAGES,
+            supported: HashMap::new(),
         }
     }
 
+    /// Starts downloading what a module is about to import.
+    fn prefetch_imports(&mut self, source: &str, base: &Url) {
+        let urls = modules::imported(source, base, self.loads_left);
+        if !urls.is_empty() {
+            self.loader.prefetch(&urls);
+        }
+    }
+
+    fn import_map(&mut self) -> &modules::ImportMap {
+        self.imports
+            .get_or_insert_with(|| modules::ImportMap::of(&self.doc))
+    }
+
     fn expired(&self) -> bool {
-        Instant::now() >= self.deadline.get()
+        is_set(self.stop.as_ref()) || self.deadline.is_used_up()
     }
 
     /// Runs `wait`, which blocks on the network, without charging the page's
@@ -443,78 +717,240 @@ impl State {
         let result = wait(self);
         let waited = started.elapsed();
         self.network_left = self.network_left.saturating_sub(waited);
-        self.deadline.set(self.deadline.get() + waited);
+        self.deadline.extend(waited);
         result
+    }
+
+    /// Asks the layout, once it knows every change of the document.
+    pub(crate) fn layout<T>(
+        &mut self,
+        ask: impl FnOnce(&mut dyn PageLayout, Duration) -> T,
+    ) -> Option<T> {
+        if self.layout.is_none() {
+            let made = self.loader.layout(self.viewport);
+            if made.is_some() {
+                self.doc.watch(LAID_OUT);
+            }
+            self.layout = Some(made);
+        }
+        let mut layout = self.layout.take().flatten()?;
+        let changes = self.doc.take_changes();
+        if !changes.is_empty() && layout.apply(changes, self.time_left()) {
+            let patience = self.network_left.min(LAYOUT_PATIENCE);
+            self.off_the_clock(|_| layout.load(patience));
+        }
+        let answer = ask(&mut *layout, self.time_left());
+        self.layout = Some(Some(layout));
+        Some(answer)
+    }
+
+    /// Asks the painter. The default without one.
+    pub(crate) fn paint<T: Default>(
+        &mut self,
+        ask: impl FnOnce(&mut dyn Painter, Instant) -> T,
+    ) -> T {
+        let deadline = self.deadline.deadline();
+        let painter = self.painter.get_or_insert_with(|| self.loader.painter());
+        painter
+            .as_deref_mut()
+            .map_or_else(T::default, |painter| ask(painter, deadline))
+    }
+
+    pub(crate) fn paints(&self) -> bool {
+        !matches!(self.painter, Some(None))
+    }
+
+    /// Ids of elements a script mentions, which are variables for it.
+    fn names_in(&mut self, source: &str) -> Vec<String> {
+        // Libraries and bundles don't count on them.
+        if source.len() > 64 * 1024 {
+            return Vec::new();
+        }
+        let root = self.doc.document_id();
+        let with_id = self.doc.query(root, "[id]", false).unwrap_or_default();
+        let mut names = Vec::new();
+        for id in with_id.into_iter().take(MAX_NAMES) {
+            let Some(name) = self.doc.attribute(id, "id") else {
+                continue;
+            };
+            let letter = |c: char| c.is_ascii_alphabetic() || c == '_' || c == '$';
+            let fits = name.len() <= 64
+                && name.starts_with(letter)
+                && name.chars().all(|c| letter(c) || c.is_ascii_digit());
+            if fits && !self.named.contains(name) && source.contains(name) {
+                self.named.insert(name.to_owned());
+                names.push(name.to_owned());
+            }
+        }
+        names
+    }
+
+    /// Starts loading an image. The page hears of it through
+    /// `__headless_chicken_pictured`.
+    pub(crate) fn start_image(&mut self, raw: &str) -> u32 {
+        let url = self.resolve(raw);
+        // Images must not use up what scripts need.
+        let loads = std::mem::replace(&mut self.loads_left, self.images_left);
+        let id = self.start_fetch(url, raw, |url| PageRequest {
+            url,
+            method: "GET".into(),
+            headers: Vec::new(),
+            body: None,
+            credentials: Credentials::SameOrigin,
+            image: true,
+        });
+        self.images_left = std::mem::replace(&mut self.loads_left, loads);
+        self.images.push(id);
+        id
+    }
+
+    fn time_left(&self) -> Duration {
+        self.deadline
+            .deadline()
+            .saturating_duration_since(Instant::now())
+    }
+
+    pub(crate) fn supports(&mut self, condition: String) -> bool {
+        if let Some(&known) = self.supported.get(&condition) {
+            return known;
+        }
+        let asked = condition.clone();
+        let answer = self
+            .layout(|layout, patience| layout.supports(asked, patience))
+            .unwrap_or(true);
+        if self.supported.len() < 1024 {
+            self.supported.insert(condition, answer);
+        }
+        answer
+    }
+
+    /// An address used by the page.
+    pub(crate) fn resolve(&self, address: &str) -> Option<Url> {
+        let base = self.doc.base_url();
+        base.and_then(|b| b.join(address).ok())
+            .or_else(|| Url::parse(address).ok())
     }
 
     /// Starts a page request; its result is delivered by [`deliver`].
     pub(crate) fn start_fetch(
         &mut self,
         url: Option<Url>,
-        raw: String,
-        headers: Vec<(String, String)>,
+        raw: &str,
+        request: impl FnOnce(Url) -> PageRequest,
     ) -> u32 {
         self.next_fetch += 1;
         let id = self.next_fetch;
         let Some(url) = url else {
-            self.console("warn", &format!("fetch {raw} failed: invalid URL"));
-            self.fetched.push_back((id, PageResponse::default()));
+            self.finish_fetch(id, Err(format!("{raw}: invalid URL")));
             return id;
         };
+        if url.scheme() == "data" {
+            let result = embedded(&url).map_err(|err| format!("data: URL: {err}"));
+            self.finish_fetch(id, result);
+            return id;
+        }
         if self.loads_left == 0 || self.network_left.is_zero() {
             self.finish_fetch(id, Err(format!("{url}: load limit reached")));
             return id;
         }
-        // Custom headers across origins would need a CORS preflight.
-        let same_origin = self
-            .doc
-            .base_url()
-            .is_some_and(|base| base.origin() == url.origin());
-        let headers = headers
-            .into_iter()
-            .filter(|(name, _)| same_origin && !forbidden_header(name))
-            .collect();
-        let request = PageRequest { url, headers };
+        let mut request = request(url);
+        request.headers.retain(|(name, _)| !forbidden_header(name));
         self.loads_left -= 1;
         self.report.network_loads += 1;
         if self.loader.start(id, &request) {
-            self.in_flight += 1;
-        } else {
+            self.in_flight.push(id);
+        } else if request.method == "GET" {
             let result = self
                 .off_the_clock(|st| st.loader.load(&request.url))
                 .map(|(status, body)| PageResponse {
                     status,
-                    body,
-                    content_type: None,
+                    body: body.into_bytes(),
+                    headers: Vec::new(),
+                    url: None,
                 })
                 .map_err(|err| format!("{}: {err}", request.url));
             self.finish_fetch(id, result);
+        } else {
+            let problem = format!("{}: {} is not supported", request.url, request.method);
+            self.finish_fetch(id, Err(problem));
         }
         id
     }
 
     fn finish_fetch(&mut self, id: u32, result: Result<PageResponse, String>) {
-        let response = result.unwrap_or_else(|err| {
+        if let Err(err) = &result {
             self.console("warn", &format!("fetch failed: {err}"));
-            PageResponse::default()
-        });
-        self.fetched.push_back((id, response));
+        }
+        self.fetched.push_back((id, PageEvent::Answer(result)));
     }
 
-    /// The next finished request, waiting for one if some are in flight.
-    fn next_fetched(&mut self) -> Option<(u32, PageResponse)> {
-        if self.fetched.is_empty() && self.in_flight > 0 {
-            let budget = self.network_left;
-            match self.off_the_clock(|st| st.loader.next(budget)) {
-                Some((id, result)) => {
-                    self.in_flight -= 1;
-                    self.finish_fetch(id, result);
+    /// Opens a WebSocket or an event stream for the page.
+    pub(crate) fn connect(&mut self, url: Option<Url>, protocols: Vec<String>) -> u32 {
+        self.next_fetch += 1;
+        let id = self.next_fetch;
+        let problem = match url {
+            None => "invalid address",
+            Some(_) if self.loads_left == 0 || self.connections.len() >= MAX_CONNECTIONS => {
+                "too many connections"
+            }
+            Some(url) if self.loader.connect(id, &url, protocols) => {
+                self.loads_left -= 1;
+                self.report.network_loads += 1;
+                self.in_flight.push(id);
+                self.connections.push(id);
+                return id;
+            }
+            Some(_) => "not available",
+        };
+        self.fetched.push_back((id, PageEvent::broken(problem)));
+        id
+    }
+
+    pub(crate) fn say(&mut self, id: u32, said: PageEvent) {
+        if self.connections.contains(&id) {
+            self.loader.say(id, said);
+        }
+    }
+
+    /// Waits up to `budget` for news from the loader.
+    fn listen(&mut self, budget: Duration) -> bool {
+        let Some((id, event)) = self.off_the_clock(|st| st.loader.next(budget)) else {
+            return false;
+        };
+        self.in_flight.retain(|&waiting| waiting != id);
+        match event {
+            PageEvent::Answer(result) => self.finish_fetch(id, result),
+            event => {
+                if matches!(event, PageEvent::Closed { .. }) {
+                    self.connections.retain(|&open| open != id);
                 }
-                None => {
-                    self.in_flight = 0;
-                    self.network_left = Duration::ZERO;
-                    self.loader.cancel_pending();
-                    self.error("gave up waiting for the page's requests".into());
+                self.fetched.push_back((id, event));
+            }
+        }
+        true
+    }
+
+    /// The next piece of news, waiting for one if requests are in flight.
+    fn next_fetched(&mut self) -> Option<(u32, PageEvent)> {
+        if self.fetched.is_empty() && !self.in_flight.is_empty() {
+            let budget = self.network_left.min(self.patience);
+            if !self.listen(budget) {
+                self.loader.cancel_pending();
+                let given_up = std::mem::take(&mut self.in_flight);
+                self.error(format!(
+                    "gave up waiting for {} of the page's requests",
+                    given_up.len()
+                ));
+                // The page hears that they failed, so it can show what
+                // it has instead of waiting forever.
+                for id in given_up {
+                    let event = if self.connections.contains(&id) {
+                        self.connections.retain(|&open| open != id);
+                        PageEvent::broken("no answer")
+                    } else {
+                        PageEvent::Answer(Err("no answer".into()))
+                    };
+                    self.fetched.push_back((id, event));
                 }
             }
         }
@@ -522,13 +958,15 @@ impl State {
     }
 
     pub(crate) fn handle(&mut self, id: NodeId) -> u32 {
-        if let Some(h) = self.ids.get(&id) {
-            return *h;
+        let at = id.index();
+        if self.ids.len() <= at {
+            self.ids.resize((at + 1).next_power_of_two(), 0);
         }
-        self.handles.push(id);
-        let h = self.handles.len() as u32;
-        self.ids.insert(id, h);
-        h
+        if self.ids[at] == 0 {
+            self.handles.push(id);
+            self.ids[at] = self.handles.len() as u32;
+        }
+        self.ids[at]
     }
 
     pub(crate) fn node(&self, h: u32) -> Option<NodeId> {
@@ -536,6 +974,9 @@ impl State {
     }
 
     pub(crate) fn console(&mut self, level: &str, text: &str) {
+        if let Some(inspector) = &mut self.inspector {
+            return inspector.log(level, text);
+        }
         if self.report.console.len() < MAX_CONSOLE_LINES {
             self.report.console.push(ConsoleLine {
                 level: clip(level),
@@ -545,6 +986,9 @@ impl State {
     }
 
     pub(crate) fn error(&mut self, message: String) {
+        if let Some(inspector) = &mut self.inspector {
+            return inspector.log("error", &message);
+        }
         if self.report.errors.len() < MAX_ERRORS {
             self.report.errors.push(clip(&message));
         }
@@ -569,6 +1013,14 @@ impl State {
     }
 
     pub(crate) fn load(&mut self, url: &Url) -> Result<(u16, String), String> {
+        if url.scheme() == "data" {
+            return embedded(url).map(|file| {
+                (
+                    file.status,
+                    String::from_utf8_lossy(&file.body).into_owned(),
+                )
+            });
+        }
         if self.loads_left == 0 {
             return Err("load limit reached".into());
         }
@@ -595,16 +1047,53 @@ pub fn run_page(
     }
 }
 
+/// Like [`run_page`], but hands over the result before it takes the
+/// interpreter apart, which can take as long as a small page's scripts.
+pub fn run_page_then(
+    doc: Document,
+    loader: Box<dyn ResourceLoader>,
+    config: &JsConfig,
+    wait: &Wait,
+    done: impl FnOnce(Document, JsReport),
+) {
+    match JsPage::load(doc, loader, config, wait) {
+        Ok(page) => {
+            let (doc, report) = {
+                let mut state = page.state.borrow_mut();
+                let mut report = std::mem::take(&mut state.report);
+                report.elapsed_ms = ms(state.started.elapsed());
+                (
+                    std::mem::replace(&mut state.doc, Document::parse("", None)),
+                    report,
+                )
+            };
+            done(doc, report);
+        }
+        Err(failed) => done(failed.0, failed.1),
+    }
+}
+
+/// What to do after a turn of the event loop.
+enum Flow {
+    Again,
+    Stop,
+    Found,
+}
+
 /// A page whose JavaScript keeps running between calls, so a caller can
 /// click, type and wait on it like a user would.
 ///
 /// Not `Send`: the interpreter lives on the thread that created it.
 pub struct JsPage {
-    // Field order is drop order: the context must go before the runtime.
+    // Field order is drop order: contexts must go before the runtime.
+    /// Global objects of the page's workers.
+    realms: RefCell<Vec<Context>>,
+    /// Set for a page with an [`Inspector`].
+    inspection: Option<inspect::Inspection>,
     context: Context,
     runtime: Runtime,
     state: Rc<RefCell<State>>,
-    deadline: Rc<Cell<Instant>>,
+    deadline: Rc<Budget>,
     interrupted: Rc<Cell<bool>>,
     config: JsConfig,
 }
@@ -623,6 +1112,8 @@ pub struct Navigation {
     /// `application/x-www-form-urlencoded` body for a `POST` form; `None`
     /// means `GET`.
     pub form: Option<String>,
+    /// The `target` of the link or form, such as `_blank`; empty without one.
+    pub target: String,
 }
 
 /// Why an interaction failed.
@@ -669,8 +1160,7 @@ impl JsPage {
         config: &JsConfig,
         wait: &Wait,
     ) -> Result<Self, Box<(Document, JsReport)>> {
-        let started = Instant::now();
-        let deadline = Rc::new(Cell::new(started + config.time_budget));
+        let deadline = Rc::new(Budget::new(config.time_budget));
         let state = State::new(doc, loader, config, Rc::clone(&deadline));
         let state = Rc::new(RefCell::new(state));
         let page = match Self::start(&state, config, deadline) {
@@ -687,7 +1177,7 @@ impl JsPage {
     fn start(
         state: &Rc<RefCell<State>>,
         config: &JsConfig,
-        deadline: Rc<Cell<Instant>>,
+        deadline: Rc<Budget>,
     ) -> Result<Self, String> {
         let runtime = Runtime::new().map_err(|e| e.to_string())?;
         runtime.set_memory_limit(config.memory_limit);
@@ -704,11 +1194,17 @@ impl JsPage {
             modules::Loader(Rc::clone(state)),
         );
         let interrupted = Rc::new(Cell::new(false));
+        let stop: Rc<dyn Fn() -> bool>;
         {
             let deadline = Rc::clone(&deadline);
             let interrupted = Rc::clone(&interrupted);
+            let config = config.clone();
+            stop = {
+                let (deadline, config) = (Rc::clone(&deadline), config.clone());
+                Rc::new(move || config.stopped() || deadline.is_used_up())
+            };
             runtime.set_interrupt_handler(Some(Box::new(move || {
-                let stop = Instant::now() >= deadline.get();
+                let stop = config.stopped() || deadline.is_used_up();
                 if stop {
                     interrupted.set(true);
                 }
@@ -732,11 +1228,13 @@ impl JsPage {
         }
         let context = Context::full(&runtime).map_err(|e| e.to_string())?;
         context.with(|ctx| -> Result<(), String> {
-            bindings::install(&ctx, Rc::clone(state))
+            bindings::install(&ctx, Rc::clone(state), stop)
                 .map_err(|e| format!("installing bindings: {e}"))?;
             prelude_cache::evaluate(&ctx, prelude_cache::Chunk::Prelude)
         })?;
         Ok(Self {
+            realms: RefCell::default(),
+            inspection: None,
             context,
             runtime,
             state: Rc::clone(state),
@@ -746,17 +1244,21 @@ impl JsPage {
         })
     }
 
+    /// Parser-inserted scripts first, then modules and `defer` scripts.
+    fn initial_scripts(&self) -> VecDeque<NodeId> {
+        let st = self.state.borrow();
+        let (now, later): (Vec<NodeId>, Vec<NodeId>) = st
+            .doc
+            .elements_by_tag("script")
+            .into_iter()
+            .partition(|&id| !script_kind(&st.doc, id).deferred(&st.doc, id));
+        now.into_iter().chain(later).collect()
+    }
+
     fn run_initial(&self, wait: &Wait) {
-        // Parser-inserted scripts first, then modules and `defer` scripts.
-        let (now, later): (Vec<NodeId>, Vec<NodeId>) = {
-            let st = self.state.borrow();
-            st.doc
-                .elements_by_tag("script")
-                .into_iter()
-                .partition(|&id| !script_kind(&st.doc, id).deferred(&st.doc, id))
-        };
+        let scripts = self.initial_scripts();
         self.context.with(|ctx| {
-            for script in now.into_iter().chain(later) {
+            for script in scripts {
                 if self.state.borrow().expired() {
                     break;
                 }
@@ -768,17 +1270,21 @@ impl JsPage {
                 drain(&ctx, &self.state);
                 run_pending(&ctx, &self.state);
             }
-            let found = self.settle(&ctx, wait);
-            self.state.borrow_mut().report.wait_for_found = found;
-            call_hook(&ctx, &self.state, "__headless_chicken_syncForms", ());
         });
+        let found = self.settle(wait);
+        self.state.borrow_mut().report.wait_for_found = found;
+        self.sync();
         self.note_timeout();
     }
 
     /// Runs timers as `wait` asks. Returns whether `wait_for` matched, or
     /// `None` without one.
-    fn settle(&self, ctx: &rquickjs::Ctx<'_>, wait: &Wait) -> Option<bool> {
+    fn settle(&self, wait: &Wait) -> Option<bool> {
         let selector = wait.wait_for.as_deref();
+        self.state.borrow_mut().patience = match selector {
+            Some(_) => self.config.network_budget,
+            None => self.config.request_patience,
+        };
         let found = || {
             selector.map(|css| {
                 let st = self.state.borrow();
@@ -791,60 +1297,124 @@ impl JsPage {
             return Some(true);
         }
         if selector.is_none() && wait.wait_until == WaitUntil::Load {
-            while !self.state.borrow().expired() && deliver(ctx, &self.state) {}
+            while !self.state.borrow().expired() {
+                self.make_realms();
+                if !self.context.with(|ctx| deliver(&ctx, &self.state)) {
+                    break;
+                }
+            }
             return None;
         }
-        let now: f64 = ctx
-            .globals()
-            .get::<_, Function<'_>>("__headless_chicken_vnow")
-            .and_then(|f| f.call(()))
-            .unwrap_or(0.0);
+        let now: f64 = self.context.with(|ctx| {
+            ctx.globals()
+                .get::<_, Function<'_>>("__headless_chicken_vnow")
+                .and_then(|f| f.call(()))
+                .unwrap_or(0.0)
+        });
         let span = wait
             .wait_ms
             .map_or(self.config.virtual_horizon, Duration::from_millis)
             .min(MAX_WAIT);
         let horizon = now + span.as_millis() as f64;
+        let mut listening = if selector.is_some() {
+            self.config.network_budget
+        } else {
+            LISTENING
+        };
         while !self.state.borrow().expired()
             && self.state.borrow().report.timers_run < self.state.borrow().timer_limit
         {
-            // The clock only moves once nothing is loading, so a page's own
-            // request timeouts don't fire while the network is busy.
-            let busy = {
-                let st = self.state.borrow();
-                st.in_flight > 0 || !st.fetched.is_empty()
-            };
-            let until = if busy { -1.0 } else { horizon };
-            let status: i32 = match ctx
-                .globals()
-                .get::<_, Function<'_>>("__headless_chicken_runNextTimer")
-            {
-                Ok(f) => match f.call((until,)).catch(ctx) {
-                    Ok(code) => code,
-                    Err(err) => {
-                        self.state.borrow_mut().error(err.to_string());
-                        1
+            self.make_realms();
+            let flow = self.context.with(|ctx| {
+                // The clock only moves once nothing is loading, so a page's own
+                // request timeouts don't fire while the network is busy.
+                let busy = {
+                    let st = self.state.borrow();
+                    !st.in_flight.is_empty() || !st.fetched.is_empty() || st.realms_wanted > 0
+                };
+                let until = if busy { -1.0 } else { horizon };
+                let status: i32 = match ctx
+                    .globals()
+                    .get::<_, Function<'_>>("__headless_chicken_runNextTimer")
+                {
+                    Ok(f) => match f.call((until,)).catch(&ctx) {
+                        Ok(code) => code,
+                        Err(err) => {
+                            self.state.borrow_mut().error(err.to_string());
+                            1
+                        }
+                    },
+                    Err(_) => 0,
+                };
+                if status != 1 {
+                    if !busy && !self.overhear(&mut listening, selector.is_some()) {
+                        return Flow::Stop;
                     }
-                },
-                Err(_) => 0,
-            };
-            if status != 1 {
-                if !busy {
-                    break;
+                    deliver(&ctx, &self.state);
+                    if found() == Some(true) {
+                        return Flow::Found;
+                    }
+                    return Flow::Again;
                 }
-                deliver(ctx, &self.state);
+                self.state.borrow_mut().report.timers_run += 1;
+                drain(&ctx, &self.state);
+                run_pending(&ctx, &self.state);
                 if found() == Some(true) {
-                    return Some(true);
+                    return Flow::Found;
                 }
-                continue;
-            }
-            self.state.borrow_mut().report.timers_run += 1;
-            drain(ctx, &self.state);
-            run_pending(ctx, &self.state);
-            if found() == Some(true) {
-                return Some(true);
+                Flow::Again
+            });
+            match flow {
+                Flow::Again => {}
+                Flow::Stop => break,
+                Flow::Found => return Some(true),
             }
         }
         found()
+    }
+
+    /// Makes the global objects scripts wait for. No other context may be in
+    /// use meanwhile.
+    fn make_realms(&self) {
+        let wanted = std::mem::take(&mut self.state.borrow_mut().realms_wanted);
+        for _ in 0..wanted {
+            if let Err(err) = self.make_realm() {
+                self.state
+                    .borrow_mut()
+                    .error(format!("starting a worker: {err}"));
+            }
+        }
+    }
+
+    fn make_realm(&self) -> Result<(), String> {
+        let realm = Context::full(&self.runtime).map_err(|e| e.to_string())?;
+        let global = realm.with(|ctx| -> Result<_, String> {
+            bindings::install(&ctx, Rc::clone(&self.state), Rc::new(|| true))
+                .map_err(|e| format!("installing bindings: {e}"))?;
+            prelude_cache::evaluate(&ctx, prelude_cache::Chunk::Prelude)?;
+            Ok(Persistent::save(&ctx, ctx.globals()))
+        })?;
+        self.context.with(|ctx| {
+            if let Ok(global) = global.restore(&ctx) {
+                call_hook(&ctx, &self.state, "__headless_chicken_realm", (global,));
+                drain(&ctx, &self.state);
+            }
+        });
+        self.realms.borrow_mut().push(realm);
+        Ok(())
+    }
+
+    /// Waits a little for something to arrive over an open connection.
+    /// Returns false when nothing did or `left` is used up.
+    fn overhear(&self, left: &mut Duration, patient: bool) -> bool {
+        let mut st = self.state.borrow_mut();
+        if st.connections.is_empty() || left.is_zero() {
+            return false;
+        }
+        let started = Instant::now();
+        let heard = st.listen(if patient { *left } else { QUIET.min(*left) });
+        *left = left.saturating_sub(started.elapsed());
+        heard
     }
 
     /// Runs the timers a page gets to between two key presses: those due
@@ -862,10 +1432,10 @@ impl JsPage {
         while !self.state.borrow().expired()
             && self.state.borrow().report.timers_run < self.state.borrow().timer_limit
         {
-            let until = if self.state.borrow().in_flight > 0 {
-                -1.0
-            } else {
+            let until = if self.state.borrow().in_flight.is_empty() {
                 now + FRAME_MS
+            } else {
+                -1.0
             };
             match run_next.call::<_, i32>((until,)).catch(ctx) {
                 Ok(1) => {}
@@ -877,16 +1447,23 @@ impl JsPage {
         }
     }
 
+    /// Copies what only scripts see, such as typed text, into the document.
+    fn sync(&self) {
+        self.context.with(|ctx| {
+            call_hook(&ctx, &self.state, "__headless_chicken_syncForms", ());
+        });
+    }
+
     fn note_timeout(&self) {
-        if self.interrupted.get() || Instant::now() >= self.deadline.get() {
+        if self.interrupted.get() || self.deadline.is_used_up() {
             self.state.borrow_mut().report.timed_out = true;
         }
     }
 
-    /// Gives the next call a fresh wall-clock budget.
+    /// Gives the next call a fresh time budget.
     fn renew_budget(&self) {
         self.interrupted.set(false);
-        self.deadline.set(Instant::now() + self.config.time_budget);
+        self.deadline.renew(self.config.time_budget);
         let mut st = self.state.borrow_mut();
         st.network_left = self.config.network_budget;
         st.loads_left = self.config.max_loads;
@@ -960,10 +1537,10 @@ impl JsPage {
                 .map_err(|e| ActError::Script(e.to_string()));
             drain(&ctx, &self.state);
             run_pending(&ctx, &self.state);
-            self.settle(&ctx, &Wait::default());
-            call_hook(&ctx, &self.state, "__headless_chicken_syncForms", ());
             result
         });
+        self.settle(&Wait::default());
+        self.sync();
         self.note_timeout();
         result
     }
@@ -972,11 +1549,8 @@ impl JsPage {
     /// `wait_ms` of virtual time). Returns whether `wait_for` matched.
     pub fn wait(&mut self, wait: &Wait) -> Option<bool> {
         self.renew_budget();
-        let found = self.context.with(|ctx| {
-            let found = self.settle(&ctx, wait);
-            call_hook(&ctx, &self.state, "__headless_chicken_syncForms", ());
-            found
-        });
+        let found = self.settle(wait);
+        self.sync();
         self.note_timeout();
         found
     }
@@ -990,23 +1564,34 @@ impl JsPage {
             )));
         }
         self.renew_budget();
-        let result = self.context.with(|ctx| {
+        let value = self.context.with(|ctx| {
             let mut options = rquickjs::context::EvalOptions::default();
             options.strict = false;
             options.filename = Some("eval.js".to_owned());
             let value = ctx
-                .eval_with_options::<rquickjs::Value<'_>, _>(source, options)
+                .eval_with_options::<Value<'_>, _>(source, options)
                 .catch(&ctx)
                 .map_err(|e| ActError::Script(e.to_string()));
             drain(&ctx, &self.state);
             run_pending(&ctx, &self.state);
-            call_hook(&ctx, &self.state, "__headless_chicken_syncForms", ());
-            let mut value = value?;
+            value.map(|value| {
+                let waits = value
+                    .as_promise()
+                    .is_some_and(|p| p.state() == rquickjs::promise::PromiseState::Pending);
+                (Persistent::save(&ctx, value), waits)
+            })
+        });
+        if matches!(value, Ok((_, true))) {
+            self.settle(&Wait::default());
+        }
+        self.sync();
+        let result = self.context.with(|ctx| {
+            let mut value = value?
+                .0
+                .restore(&ctx)
+                .map_err(|e| ActError::Script(e.to_string()))?;
             if let Some(promise) = value.as_promise().cloned() {
-                if promise.state() == rquickjs::promise::PromiseState::Pending {
-                    self.settle(&ctx, &Wait::default());
-                }
-                value = match promise.result::<rquickjs::Value<'_>>() {
+                value = match promise.result::<Value<'_>>() {
                     Some(result) => result
                         .catch(&ctx)
                         .map_err(|e| ActError::Script(e.to_string()))?,
@@ -1045,19 +1630,24 @@ impl JsPage {
         });
         let mut raw = raw?.into_iter();
         let (url, method, body) = (raw.next()?, raw.next()?, raw.next()?);
+        let target = raw.next().unwrap_or_default();
         let form = (method == "POST").then_some(body);
         let url = Url::parse(&url).ok()?;
-        matches!(url.scheme(), "http" | "https").then_some(Navigation { url, form })
+        matches!(url.scheme(), "http" | "https").then_some(Navigation { url, form, target })
     }
 
     /// Stops the page and returns its document and report.
     pub fn finish(self) -> (Document, JsReport) {
         let Self {
+            realms,
+            inspection,
             context,
             runtime,
             state,
             ..
         } = self;
+        drop(realms);
+        drop(inspection);
         drop(context);
         drop(runtime);
         into_parts(state)
@@ -1194,7 +1784,10 @@ fn run_script(ctx: &rquickjs::Ctx<'_>, state: &Rc<RefCell<State>>, script: NodeI
                 None,
             ),
             ScriptKind::ExternalModule(src) => match load_script(&mut st, base.as_ref(), &src) {
-                Some((url, source)) => (Some(source), Some(url.to_string())),
+                Some((url, source)) => {
+                    st.prefetch_imports(&source, &url);
+                    (Some(source), Some(url.to_string()))
+                }
                 None => (None, None),
             },
         };
@@ -1210,16 +1803,24 @@ fn run_script(ctx: &rquickjs::Ctx<'_>, state: &Rc<RefCell<State>>, script: NodeI
         }
     };
 
+    let name_of = inspect::script_name(state, script);
     // `document.currentScript` is null while a module runs.
     let classic = module.is_none();
     if classic {
         call_hook(ctx, state, "__headless_chicken_currentScript", (handle,));
+        let names = state.borrow_mut().names_in(&source);
+        if !names.is_empty() {
+            call_hook(ctx, state, "__headless_chicken_names", (names,));
+        }
     }
     let result = match module {
         // Declaring a module loads its imports through `modules::Loader`,
         // so no borrow of the state may be held here.
-        Some(name) => Module::declare(ctx.clone(), name, source)
-            .and_then(Module::eval)
+        Some(name) => Module::declare(ctx.clone(), name.as_str(), source)
+            .and_then(|module| {
+                module.meta()?.set("url", name)?;
+                module.eval()
+            })
             .catch(ctx)
             .map(|(_, promise)| Some(promise)),
         None => {
@@ -1228,7 +1829,7 @@ fn run_script(ctx: &rquickjs::Ctx<'_>, state: &Rc<RefCell<State>>, script: NodeI
             // assigning read-only props).
             let mut options = rquickjs::context::EvalOptions::default();
             options.strict = false;
-            options.filename = Some(format!("script-{handle}.js"));
+            options.filename = Some(name_of.unwrap_or_else(|| format!("script-{handle}.js")));
             ctx.eval_with_options::<(), _>(source, options)
                 .catch(ctx)
                 .map(|()| None)
@@ -1243,11 +1844,11 @@ fn run_script(ctx: &rquickjs::Ctx<'_>, state: &Rc<RefCell<State>>, script: NodeI
     match result {
         Ok(Some(promise)) => {
             if let Some(Err(err)) = promise.result::<()>().map(|r| r.catch(ctx)) {
-                state.borrow_mut().error(err.to_string());
+                inspect::uncaught(ctx, state, err);
             }
         }
         Ok(None) => {}
-        Err(err) => state.borrow_mut().error(err.to_string()),
+        Err(err) => inspect::uncaught(ctx, state, err),
     }
 }
 
@@ -1286,19 +1887,65 @@ fn call_hook<'js, A: rquickjs::function::IntoArgs<'js>>(
     }
 }
 
+/// Text when it is, and bytes otherwise.
+fn body_value<'js>(ctx: &rquickjs::Ctx<'js>, body: Vec<u8>) -> rquickjs::Result<Value<'js>> {
+    match String::from_utf8(body) {
+        Ok(text) => text.into_js(ctx),
+        Err(bytes) => {
+            TypedArray::<u8>::new(ctx.clone(), bytes.into_bytes()).map(TypedArray::into_value)
+        }
+    }
+}
+
+/// Calls the page's callbacks for one [`PageEvent`].
+fn hand_over(ctx: &rquickjs::Ctx<'_>, state: &Rc<RefCell<State>>, id: u32, event: PageEvent) {
+    const HEARD: &str = "__headless_chicken_heard";
+    match event {
+        PageEvent::Answer(result) if state.borrow().images.contains(&id) => {
+            let mut st = state.borrow_mut();
+            st.images.retain(|&image| image != id);
+            let file = result.ok().filter(|answer| answer.status < 400);
+            let picture = file.and_then(|file| st.paint(|painter, _| painter.decode(file.body)));
+            drop(st);
+            let picture = picture.map(|(id, width, height)| vec![id, width, height]);
+            call_hook(ctx, state, "__headless_chicken_pictured", (id, picture));
+        }
+        PageEvent::Answer(result) => {
+            let answer = result.unwrap_or_default();
+            let headers: Vec<String> = answer
+                .headers
+                .into_iter()
+                .filter(|(name, _)| !hidden_header(name))
+                .flat_map(|(name, value)| [name, value])
+                .collect();
+            let url = answer.url.map(String::from);
+            // Fails only without memory, which the page then hears of.
+            let body =
+                body_value(ctx, answer.body).unwrap_or_else(|_| Value::new_null(ctx.clone()));
+            let args = (id, answer.status, body, headers, url);
+            call_hook(ctx, state, "__headless_chicken_fetched", args);
+        }
+        PageEvent::Open(protocol) => call_hook(ctx, state, HEARD, (id, 0, protocol, 0)),
+        PageEvent::Text(text) => call_hook(ctx, state, HEARD, (id, 1, text, 0)),
+        PageEvent::Bytes(bytes) => {
+            if let Ok(bytes) = TypedArray::<u8>::new(ctx.clone(), bytes) {
+                call_hook(ctx, state, HEARD, (id, 2, bytes, 0));
+            }
+        }
+        PageEvent::Closed { code, reason } => {
+            call_hook(ctx, state, HEARD, (id, 3, reason, code));
+        }
+    }
+}
+
 /// Hands the page one finished request, waiting for it if necessary.
 /// Returns false when there is nothing to wait for.
 fn deliver(ctx: &rquickjs::Ctx<'_>, state: &Rc<RefCell<State>>) -> bool {
     let next = state.borrow_mut().next_fetched();
-    let Some((id, response)) = next else {
+    let Some((id, event)) = next else {
         return false;
     };
-    call_hook(
-        ctx,
-        state,
-        "__headless_chicken_fetched",
-        (id, response.status, response.body, response.content_type),
-    );
+    hand_over(ctx, state, id, event);
     drain(ctx, state);
     run_pending(ctx, state);
     true
@@ -1311,7 +1958,13 @@ fn drain(ctx: &rquickjs::Ctx<'_>, state: &Rc<RefCell<State>>) {
         for _ in 0..100_000 {
             match ctx.drain_jobs() {
                 Ok(()) => return,
-                Err(err) => state.borrow_mut().error(err.to_string()),
+                Err(err) => {
+                    let reason = err
+                        .into_value(ctx)
+                        .map(|thrown| rquickjs::CaughtError::from_error(ctx, ctx.throw(thrown)))
+                        .map_or_else(|err| err.to_string(), |err| err.to_string());
+                    state.borrow_mut().error(reason);
+                }
             }
         }
     };

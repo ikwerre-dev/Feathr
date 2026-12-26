@@ -6,13 +6,23 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use headless_chicken_dom::{NodeId, NodeKind};
 use jiff::{Timestamp, tz::TimeZone};
 use rquickjs::{Ctx, Exception, Function, Object, Result, TypedArray};
 use url::Url;
 
-use crate::State;
+use crate::{Credentials, PageEvent, PageRequest, State};
 
 type Shared = Rc<RefCell<State>>;
+
+/// Bytes sent as a string with one character for each. Reading a typed
+/// array's memory would need `unsafe`.
+pub(crate) fn from_latin1(text: &str) -> Vec<u8> {
+    if text.is_ascii() {
+        return text.as_bytes().to_vec();
+    }
+    text.chars().map(|c| c as u8).collect()
+}
 
 /// Fails a call that would make the document outgrow its limit.
 fn check_room(ctx: &Ctx<'_>, state: &State, bytes: usize) -> Result<()> {
@@ -23,7 +33,11 @@ fn check_room(ctx: &Ctx<'_>, state: &State, bytes: usize) -> Result<()> {
     }
 }
 
-pub(crate) fn install<'js>(ctx: &Ctx<'js>, state: Shared) -> Result<()> {
+pub(crate) fn install<'js>(
+    ctx: &Ctx<'js>,
+    state: Shared,
+    stop: Rc<dyn Fn() -> bool>,
+) -> Result<()> {
     let api = Object::new(ctx.clone())?;
 
     macro_rules! native {
@@ -52,9 +66,11 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, state: Shared) -> Result<()> {
     });
     native!("parent", s, move |h: u32| -> u32 {
         let mut st = s.borrow_mut();
-        match st.node(h).and_then(|id| st.doc.parent(id)) {
-            Some(p) => st.handle(p),
-            None => 0,
+        let Some(id) = st.node(h) else { return 0 };
+        match st.doc.parent(id) {
+            // The contents of a template are a tree of their own.
+            Some(p) if !is_fragment(&st, id) => st.handle(p),
+            _ => 0,
         }
     });
     native!("children", s, move |h: u32| -> Vec<u32> {
@@ -62,8 +78,23 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, state: Shared) -> Result<()> {
         let Some(id) = st.node(h) else {
             return Vec::new();
         };
-        let kids = st.doc.children(id);
+        let mut kids = st.doc.children(id);
+        kids.retain(|&k| !is_fragment(&st, k));
         kids.into_iter().map(|k| st.handle(k)).collect()
+    });
+    // 0: first child, 1: last child, 2: next sibling, 3: previous sibling.
+    native!("near", s, move |h: u32, which: u32| -> u32 {
+        let mut st = s.borrow_mut();
+        let Some(id) = st.node(h) else {
+            return 0;
+        };
+        let found = match which {
+            0 => st.doc.first_child(id),
+            1 => st.doc.last_child(id),
+            2 => st.doc.next_sibling(id),
+            _ => st.doc.previous_sibling(id),
+        };
+        found.map_or(0, |id| st.handle(id))
     });
     native!("text", s, move |h: u32| -> String {
         let st = s.borrow();
@@ -147,10 +178,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, state: Shared) -> Result<()> {
         let r = st.node(reference);
         let ok = st.doc.insert_before(p, c, r);
         // Scripts inserted into the live document run after the current one.
-        if ok
-            && st.doc.tag_name(c) == Some("script")
-            && st.doc.is_inclusive_descendant(c, st.doc.document_id())
-        {
+        if ok && st.doc.tag_name(c) == Some("script") && st.doc.is_connected(c) {
             st.queue_script(c);
         }
         ok
@@ -175,6 +203,87 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, state: Shared) -> Result<()> {
                 None => 0,
             },
         )
+    });
+    native!("parseDocument", s, move |ctx: Ctx<'js>,
+                                      html: String|
+          -> Result<u32> {
+        let mut st = s.borrow_mut();
+        check_room(&ctx, &st, html.len())?;
+        let id = st.doc.parse_beside(&html);
+        Ok(st.handle(id))
+    });
+    native!("crypto", _s, move |ctx: Ctx<'js>,
+                                op: String,
+                                name: String,
+                                args: Vec<String>,
+                                number: f64|
+          -> Result<
+        Option<Vec<TypedArray<'js, u8>>>,
+    > {
+        let args: Vec<_> = args.iter().map(|a| from_latin1(a)).collect();
+        crate::crypto::run(&op, &name, &args, number)
+            .map(|out| {
+                out.into_iter()
+                    .map(|bytes| TypedArray::<u8>::new(ctx.clone(), bytes))
+                    .collect()
+            })
+            .transpose()
+    });
+    native!("connected", s, move |h: u32| -> bool {
+        let st = s.borrow();
+        st.node(h).is_some_and(|id| st.doc.is_connected(id))
+    });
+    native!("customIn", s, move |h: u32| -> Vec<u32> {
+        let mut st = s.borrow_mut();
+        let Some(id) = st.node(h) else {
+            return Vec::new();
+        };
+        let found = st.doc.custom_elements(id);
+        found.into_iter().map(|id| st.handle(id)).collect()
+    });
+    native!("templateContent", s, move |h: u32| -> u32 {
+        let mut st = s.borrow_mut();
+        let Some(id) = st.node(h) else { return 0 };
+        let contents = st.doc.template_contents(id);
+        st.handle(contents)
+    });
+    native!("attachShadow", s, move |host: u32, root: u32| -> bool {
+        let mut st = s.borrow_mut();
+        match (st.node(host), st.node(root)) {
+            (Some(host), Some(root)) => st.doc.attach_shadow(host, root),
+            _ => false,
+        }
+    });
+    native!("shadowRoot", s, move |h: u32| -> u32 {
+        let mut st = s.borrow_mut();
+        match st.node(h).and_then(|id| st.doc.shadow_root(id)) {
+            Some(root) => st.handle(root),
+            None => 0,
+        }
+    });
+    native!("shadowHost", s, move |h: u32| -> u32 {
+        let mut st = s.borrow_mut();
+        match st.node(h).and_then(|id| st.doc.shadow_host(id)) {
+            Some(host) => st.handle(host),
+            None => 0,
+        }
+    });
+    native!("assigned", s, move |h: u32| -> Vec<u32> {
+        let mut st = s.borrow_mut();
+        let nodes = st.node(h).map(|id| st.doc.assigned_nodes(id));
+        let nodes = nodes.unwrap_or_default();
+        nodes.into_iter().map(|id| st.handle(id)).collect()
+    });
+    native!("adoptStyles", s, move |ctx: Ctx<'js>,
+                                    h: u32,
+                                    css: String|
+          -> Result<()> {
+        let mut st = s.borrow_mut();
+        check_room(&ctx, &st, css.len())?;
+        if let Some(id) = st.node(h) {
+            st.doc.adopt_styles(id, &css);
+        }
+        Ok(())
     });
     native!("innerHTML", s, move |h: u32| -> String {
         let st = s.borrow();
@@ -280,7 +389,8 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, state: Shared) -> Result<()> {
         ])
     });
     native!("elapsed", s, move || -> f64 {
-        s.borrow().started.elapsed().as_secs_f64() * 1000.0
+        let st = s.borrow();
+        st.started.elapsed().as_secs_f64() * 1000.0 - st.clock_base
     });
     native!("resolve", s, move |input: String,
                                 base: Option<String>|
@@ -319,20 +429,297 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, state: Shared) -> Result<()> {
     // Starts a request and returns its id. The result arrives later through
     // `__headless_chicken_fetched`.
     native!("fetch", s, move |url: String,
-                              headers: Vec<String>|
+                              method: String,
+                              headers: Vec<String>,
+                              body: Option<String>,
+                              binary: bool,
+                              credentials: u32|
           -> u32 {
         let mut st = s.borrow_mut();
-        let resolved = st
-            .doc
-            .base_url()
-            .and_then(|b| b.join(&url).ok())
-            .or_else(|| Url::parse(&url).ok());
+        let resolved = st.resolve(&url);
         let mut headers = headers.into_iter();
         let mut pairs = Vec::new();
         while let (Some(name), Some(value)) = (headers.next(), headers.next()) {
             pairs.push((name, value));
         }
-        st.start_fetch(resolved, url, pairs)
+        let body = body.map(|body| {
+            if binary {
+                from_latin1(&body)
+            } else {
+                body.into_bytes()
+            }
+        });
+        let credentials = match credentials {
+            0 => Credentials::Omit,
+            2 => Credentials::Include,
+            _ => Credentials::SameOrigin,
+        };
+        st.start_fetch(resolved, &url, |url| PageRequest {
+            url,
+            method,
+            headers: pairs,
+            body,
+            credentials,
+            image: false,
+        })
+    });
+    let contexts = crate::gl::install(ctx, &api, stop)?;
+    // The picture of a WebGL context: its number and size.
+    native!("glPaint", s, move |id: u32| -> Option<Vec<u32>> {
+        let (width, height, pixels) = contexts.picture(id)?;
+        s.borrow_mut().paint(|painter, _| {
+            let made = painter.make(width, height)?;
+            painter.write(made, 0, 0, width, pixels);
+            Some(vec![made, width, height])
+        })
+    });
+    native!("loadImage", s, move |url: String| -> u32 {
+        s.borrow_mut().start_image(&url)
+    });
+    native!("color", s, move |css: String| -> Option<Vec<u8>> {
+        let mut st = s.borrow_mut();
+        let color = st.paint(|painter, _| painter.color(&css));
+        // Where nothing is drawn, every color will do.
+        let color = color.or_else(|| (!st.paints()).then_some([0, 0, 0, 255]));
+        color.map(Vec::from)
+    });
+    native!("makePicture", s, move |width: u32, height: u32| -> u32 {
+        s.borrow_mut()
+            .paint(|painter, _| painter.make(width, height))
+            .unwrap_or(0)
+    });
+    native!("decodeImage", s, move |file: String| -> Option<Vec<u32>> {
+        let (id, width, height) = s
+            .borrow_mut()
+            .paint(|painter, _| painter.decode(from_latin1(&file)))?;
+        Some(vec![id, width, height])
+    });
+    native!("discard", s, move |id: u32| {
+        // Runs whenever QuickJS lets go of something.
+        if let Ok(mut st) = s.try_borrow_mut() {
+            st.paint(|painter, _| painter.discard(id));
+        }
+    });
+    native!("draw", s, move |id: u32,
+                             commands: Vec<f64>,
+                             texts: Vec<String>| {
+        s.borrow_mut()
+            .paint(|painter, deadline| painter.draw(id, &commands, &texts, deadline));
+    });
+    native!("measure", s, move |font: String,
+                                text: String|
+          -> Vec<f64> {
+        let size = s
+            .borrow_mut()
+            .paint(|painter, _| painter.measure(&font, &text));
+        size.to_vec()
+    });
+    native!("write", s, move |id: u32,
+                              x: i32,
+                              y: i32,
+                              width: u32,
+                              data: String| {
+        s.borrow_mut()
+            .paint(|painter, _| painter.write(id, x, y, width, from_latin1(&data)));
+    });
+    {
+        let s = Rc::clone(&state);
+        let read = move |ctx: Ctx<'js>, id: u32, x: i32, y: i32, width: u32, height: u32| {
+            let pixels = s
+                .borrow_mut()
+                .paint(|painter, _| painter.read(id, x, y, width, height));
+            pixels
+                .map(|pixels| TypedArray::<u8>::new(ctx, pixels))
+                .transpose()
+        };
+        api.set("read", Function::new(ctx.clone(), read)?)?;
+        let s = Rc::clone(&state);
+        let encode = move |ctx: Ctx<'js>, id: u32, kind: String, quality: f64| {
+            let file = s
+                .borrow_mut()
+                .paint(|painter, _| painter.encode(id, &kind, quality));
+            file.map(|(kind, file)| {
+                let made = rquickjs::Array::new(ctx.clone())?;
+                made.set(0, kind)?;
+                made.set(1, TypedArray::<u8>::new(ctx, file)?)?;
+                Ok::<_, rquickjs::Error>(made)
+            })
+            .transpose()
+        };
+        api.set("encodeImage", Function::new(ctx.clone(), encode)?)?;
+    }
+    // Shows a picture on a canvas in screenshots.
+    native!("showPicture", s, move |h: u32, id: u32| {
+        let mut st = s.borrow_mut();
+        let Some(node) = st.node(h) else { return };
+        if let Some((_, file)) = st.paint(|painter, _| painter.encode(id, "image/png", 0.0)) {
+            st.doc.draw_as(node, &file);
+        }
+    });
+    // Asks for another global object, for a worker. It arrives through
+    // `__headless_chicken_realm`.
+    native!("makeRealm", s, move || s.borrow_mut().realms_wanted += 1);
+    // A script a worker waits for.
+    native!("importScript", s, move |url: String| -> Option<String> {
+        let mut st = s.borrow_mut();
+        crate::load_script(&mut st, None, &url).map(|(_, source)| source)
+    });
+    api.set(
+        "runScript",
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>, source: String, name: String| -> Result<()> {
+                let mut options = rquickjs::context::EvalOptions::default();
+                options.strict = false;
+                options.filename = Some(name);
+                ctx.eval_with_options(source, options)
+            },
+        )?,
+    )?;
+    // The source is only given for modules that are not at their address.
+    native!("runModule", s, move |ctx: Ctx<'js>,
+                                  url: String,
+                                  source: Option<String>|
+          -> Result<rquickjs::Promise<'js>> {
+        let source = match source {
+            Some(source) => Some(source),
+            None => crate::load_script(&mut s.borrow_mut(), None, &url).map(|(_, source)| source),
+        };
+        let source = source
+            .ok_or_else(|| Exception::throw_type(&ctx, &format!("{url} could not be loaded")))?;
+        let module = rquickjs::Module::declare(ctx.clone(), url.as_str(), source)?;
+        module.meta()?.set("url", url)?;
+        Ok(module.eval()?.1)
+    });
+    native!("paints", s, move || s.borrow_mut().paints());
+    native!("wasmValid", s, move |bytes: String| -> bool {
+        let _ = &s;
+        crate::wasm::Module::check(&from_latin1(&bytes)).is_ok()
+    });
+    // The number of a module and what is in it, or 0 and what is wrong.
+    native!("wasmRead", s, move |ctx: Ctx<'js>, bytes: String| {
+        let mut st = s.borrow_mut();
+        let used: usize = st.wasm.values().map(crate::wasm::Module::size).sum();
+        let read = if used + bytes.len() > crate::MAX_WASM {
+            Err("the page has too many modules".to_owned())
+        } else {
+            crate::wasm::Module::read(from_latin1(&bytes))
+        };
+        let (id, text) = match read {
+            Ok((module, about)) => {
+                let id = st.wasm.keys().max().map_or(1, |last| last + 1);
+                st.wasm.insert(id, module);
+                (id, about.to_string())
+            }
+            Err(problem) => (0, problem),
+        };
+        let made = rquickjs::Array::new(ctx)?;
+        made.set(0, id)?;
+        made.set(1, text)?;
+        Ok::<_, rquickjs::Error>(made)
+    });
+    native!("wasmDiscard", s, move |id: u32| {
+        if let Ok(mut st) = s.try_borrow_mut() {
+            st.wasm.remove(&id);
+        }
+    });
+    native!("wasmCode", s, move |ctx: Ctx<'js>,
+                                 id: u32,
+                                 index: usize|
+          -> Result<String> {
+        let st = s.borrow();
+        let code = match st.wasm.get(&id) {
+            Some(module) => module.code(index),
+            None => Err("the module is gone".to_owned()),
+        };
+        code.map_err(|problem| Exception::throw_range(&ctx, &problem))
+    });
+    native!(
+        "wasmData",
+        s,
+        move |ctx: Ctx<'js>, id: u32, index: usize| {
+            let st = s.borrow();
+            let data = st.wasm.get(&id).map(|module| module.data(index).to_vec());
+            TypedArray::<u8>::new(ctx, data.unwrap_or_default())
+        }
+    );
+    native!(
+        "wasmCustom",
+        s,
+        move |ctx: Ctx<'js>, id: u32, name: String| {
+            let st = s.borrow();
+            let parts = st.wasm.get(&id).map(|module| module.custom(&name));
+            parts
+                .unwrap_or_default()
+                .into_iter()
+                .map(|part| TypedArray::<u8>::new(ctx.clone(), part.to_vec()))
+                .collect::<Result<Vec<_>>>()
+        }
+    );
+    // Opens a WebSocket or an event stream; what happens to it arrives
+    // through `__headless_chicken_heard`.
+    native!("connect", s, move |url: String,
+                                protocols: Vec<String>|
+          -> u32 {
+        let mut st = s.borrow_mut();
+        let resolved = st.resolve(&url);
+        st.connect(resolved, protocols)
+    });
+    // 1: text, 2: bytes, 3: close with a code.
+    native!("say", s, move |id: u32,
+                            kind: u32,
+                            data: String,
+                            code: u16| {
+        let said = match kind {
+            1 => PageEvent::Text(data),
+            2 => PageEvent::Bytes(from_latin1(&data)),
+            _ => PageEvent::Closed { code, reason: data },
+        };
+        s.borrow_mut().say(id, said);
+    });
+    // Bounds (4 numbers), offsets (4), borders and inner size (4), scroll
+    // position and content size (4), the offset parent, then the bounds of
+    // each line. Nothing for elements without a box.
+    native!("geometry", s, move |h: u32| -> Option<Vec<f64>> {
+        let mut st = s.borrow_mut();
+        let id = st.node(h)?;
+        let g = st.layout(|layout, patience| layout.geometry(id, patience))??;
+        let parent = g.offset_parent.map_or(0, |id| st.handle(id));
+        let mut all = Vec::with_capacity(17 + 4 * g.lines.len());
+        for part in [g.bounds, g.offset, g.client, g.scroll] {
+            all.extend(part);
+        }
+        all.push(parent.into());
+        all.extend(g.lines.iter().flatten());
+        Some(all)
+    });
+    native!("computed", s, move |h: u32,
+                                 name: String|
+          -> Option<String> {
+        let mut st = s.borrow_mut();
+        let id = st.node(h)?;
+        st.layout(|layout, patience| layout.style(id, name, patience))?
+    });
+    native!("elementAt", s, move |x: f64, y: f64| -> u32 {
+        let mut st = s.borrow_mut();
+        let found = st.layout(|layout, patience| layout.element_at(x, y, patience));
+        found.flatten().map_or(0, |id| st.handle(id))
+    });
+    native!("scrollTo", s, move |h: u32, x: f64, y: f64| {
+        let mut st = s.borrow_mut();
+        if let Some(id) = st.node(h) {
+            st.layout(|layout, patience| layout.scroll(id, x, y, patience));
+        }
+    });
+    native!("supports", s, move |condition: String| -> bool {
+        let mut st = s.borrow_mut();
+        st.supports(condition)
+    });
+    native!("cookies", s, move || -> Option<String> {
+        s.borrow_mut().loader.cookies()
+    });
+    native!("setCookie", s, move |cookie: String| -> bool {
+        s.borrow_mut().loader.set_cookie(&cookie)
     });
     native!("error", s, move |message: String| {
         s.borrow_mut().error(message);
@@ -343,10 +730,10 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, state: Shared) -> Result<()> {
             TypedArray::<u8>::new(ctx, text.into_bytes())
         })?,
     )?;
-    // Takes a plain array: reading a typed array's memory needs `unsafe`.
     api.set(
         "decode",
-        Function::new(ctx.clone(), |bytes: Vec<u8>| -> String {
+        Function::new(ctx.clone(), |bytes: String| -> String {
+            let bytes = from_latin1(&bytes);
             let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
             String::from_utf8_lossy(bytes).into_owned()
         })?,
@@ -363,6 +750,11 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, state: Shared) -> Result<()> {
         })?,
     )?;
 
+    crate::inspect::install(ctx, &api, &state)?;
     ctx.globals().set("__headless_chicken", api)?;
     Ok(())
+}
+
+fn is_fragment(st: &State, id: NodeId) -> bool {
+    st.doc.node_kind(id) == Some(NodeKind::Fragment)
 }

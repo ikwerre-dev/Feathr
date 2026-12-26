@@ -2,10 +2,12 @@
 //! security headers to responses.
 
 use std::net::IpAddr;
+use std::sync::Arc;
 
-use axum::extract::Request;
+use axum::extract::{Request, State};
 use axum::http::header::{
-    CACHE_CONTROL, HOST, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+    AUTHORIZATION, CACHE_CONTROL, HOST, REFERRER_POLICY, WWW_AUTHENTICATE, X_CONTENT_TYPE_OPTIONS,
+    X_FRAME_OPTIONS,
 };
 use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::Next;
@@ -52,6 +54,45 @@ pub(crate) async fn local_host(request: Request, next: Next) -> Response {
         );
     }
     next.run(request).await
+}
+
+/// Middleware: refuses requests without the server's token, if it has one.
+pub(crate) async fn token(
+    State(expected): State<Option<Arc<str>>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Some(expected) = expected else {
+        return next.run(request).await;
+    };
+    let given = request
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split_once(' '))
+        .filter(|(kind, _)| kind.eq_ignore_ascii_case("bearer"))
+        .map(|(_, token)| token.trim());
+    if given.is_some_and(|given| same(given.as_bytes(), expected.as_bytes())) {
+        return next.run(request).await;
+    }
+    let mut response = ApiError {
+        retry_after: None,
+        status: StatusCode::UNAUTHORIZED,
+        body: ApiErrorBody {
+            code: "unauthorized",
+            message: "send the server's token as `Authorization: Bearer <token>`".into(),
+        },
+    }
+    .into_response();
+    response
+        .headers_mut()
+        .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    response
+}
+
+/// Compares in a time that does not tell how much of a guess is right.
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0, |all, (a, b)| all | (a ^ b)) == 0
 }
 
 fn is_local(host: &str) -> bool {

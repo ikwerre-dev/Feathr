@@ -10,6 +10,9 @@
 
 use html5ever::{LocalName, QualName, local_name, ns};
 
+use crate::changes::Watch;
+use crate::shadow::Shadows;
+
 /// Identifies a node within its [`crate::Document`].
 ///
 /// Ids stay valid for the document's lifetime; detached nodes keep theirs.
@@ -17,9 +20,14 @@ use html5ever::{LocalName, QualName, local_name, ns};
 pub struct NodeId(u32);
 
 impl NodeId {
+    /// The document itself, in every document.
+    pub const DOCUMENT: NodeId = NodeId(0);
+
     pub(crate) const ROOT: NodeId = NodeId(0);
 
-    fn index(self) -> usize {
+    /// A small number that no other node of the document has, for tables
+    /// with an entry per node.
+    pub fn index(self) -> usize {
         self.0 as usize
     }
 }
@@ -122,6 +130,10 @@ pub(crate) struct Tree {
     /// Bytes held outside `nodes` and `text`: attribute lists and owned
     /// strings.
     heap: usize,
+    /// Set while something keeps a copy of the document.
+    pub(crate) watch: Option<Box<Watch>>,
+    /// Set once an element has a shadow root.
+    pub(crate) shadows: Option<Box<Shadows>>,
 }
 
 fn link(raw: u32) -> Option<NodeId> {
@@ -136,6 +148,8 @@ impl Tree {
             nodes: Vec::with_capacity(input_len / 32 + 16),
             text: String::with_capacity(input_len / 2),
             heap: 0,
+            watch: None,
+            shadows: None,
         };
         tree.orphan(Data::Document);
         tree
@@ -285,6 +299,7 @@ impl Tree {
         if parent == NIL {
             return;
         }
+        self.leaving(id);
         match link(prev) {
             Some(p) => {
                 if let Some(p) = self.node_mut(p) {
@@ -322,6 +337,7 @@ impl Tree {
             return;
         }
         self.detach(child);
+        self.children_changed(parent);
         let last = self.node(parent).map_or(NIL, |p| p.last);
         if let Some(c) = self.node_mut(child) {
             c.parent = parent.0;
@@ -353,6 +369,7 @@ impl Tree {
         let Some(parent) = self.parent(sibling) else {
             return;
         };
+        self.children_changed(parent);
         let prev = self.node(sibling).map_or(NIL, |s| s.prev);
         if let Some(c) = self.node_mut(child) {
             c.parent = parent.0;
@@ -411,6 +428,24 @@ impl Tree {
     ) -> impl Iterator<Item = (NodeId, &Element)> + '_ {
         self.descendants(root)
             .filter_map(move |id| self.element(id).map(|el| (id, el)))
+    }
+
+    /// Every element below `root` in document order, without those that wait
+    /// in a `<template>`.
+    pub(crate) fn live_descendants(&self, root: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        let mut walk = self.traverse(root);
+        std::iter::from_fn(move || {
+            loop {
+                let Edge::Open(id) = walk.next()? else {
+                    continue;
+                };
+                match self.data(id) {
+                    Some(Data::Fragment) if id != root => walk.leave_out(id),
+                    Some(Data::Element(_)) if id != root => return Some(id),
+                    _ => {}
+                }
+            }
+        })
     }
 
     /// The text of every text node in the subtree, in order.
@@ -543,6 +578,13 @@ pub(crate) struct Traverse<'a> {
     tree: &'a Tree,
     root: NodeId,
     next: Option<Edge>,
+}
+
+impl Traverse<'_> {
+    /// Leaves out what is in `id`, which was just opened.
+    fn leave_out(&mut self, id: NodeId) {
+        self.next = Some(Edge::Close(id));
+    }
 }
 
 impl Iterator for Traverse<'_> {

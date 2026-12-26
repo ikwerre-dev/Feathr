@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use headless_chicken_dom::Document;
 use headless_chicken_js::{JsConfig, JsReport, Viewport, Wait};
-use headless_chicken_net::{FetchConfig, Fetcher};
+use headless_chicken_net::{CookieJar, FetchConfig, Fetcher};
 use headless_chicken_signature::{PlanCache, Signature};
 use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
@@ -16,8 +16,10 @@ use crate::Error;
 use crate::loader::{BatchFetcher, NetLoader, Preloads};
 use crate::page_cache::PageContent;
 use crate::report::{
-    Extract, PageReport, PlanMatch, ScreenshotOptions, ScreenshotResult, ScreenshotTimings, Timings,
+    Extract, PageReport, PdfRequest, PdfResult, PlanMatch, ScreenshotOptions, ScreenshotResult,
+    ScreenshotTimings, Timings,
 };
+use crate::stop::Leash;
 
 /// Browser-wide settings.
 #[derive(Debug, Clone)]
@@ -28,6 +30,10 @@ pub struct BrowserConfig {
     pub javascript: bool,
     /// JavaScript limits.
     pub js: JsConfig,
+    /// Skip files from well-known ad and tracking hosts by default (requests
+    /// can override it). Pages load faster, but one that insists on them may
+    /// look different.
+    pub block_trackers: bool,
     /// Maximum pages loading at the same time.
     pub max_concurrency: usize,
     /// Maximum plans kept in the plan cache.
@@ -52,6 +58,7 @@ impl Default for BrowserConfig {
             fetch: FetchConfig::default(),
             javascript: true,
             js: JsConfig::default(),
+            block_trackers: false,
             max_concurrency: 64,
             plan_cache_capacity: 1024,
             plan_similarity: 0.9,
@@ -67,9 +74,9 @@ pub(crate) struct Inner {
     pub(crate) limiter: Semaphore,
     /// JavaScript is CPU-bound: more engines than cores only adds memory
     /// and contention, so engines are limited to the core count.
-    pub(crate) js_limiter: Semaphore,
+    pub(crate) js_limiter: Arc<Semaphore>,
     /// Same reasoning for layout and painting.
-    pub(crate) render_limiter: Semaphore,
+    pub(crate) render_limiter: Arc<Semaphore>,
     pub(crate) plans: PlanCache<serde_json::Value>,
     pub(crate) plan_similarity: f32,
     pub(crate) javascript: bool,
@@ -78,6 +85,21 @@ pub(crate) struct Inner {
     pub(crate) pages: crate::page_cache::PageCache,
 }
 
+/// What a browser is doing with a page, for progress displays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Stage {
+    /// Waiting for a free slot, then for the site to send the page.
+    Loading,
+    /// Running the page's scripts, and loading what they ask for.
+    Running,
+    /// Loading images and styles, and drawing.
+    Drawing,
+}
+
+type Watcher = Arc<dyn Fn(Stage) + Send + Sync>;
+
 /// A headless browser. Cheap to clone; clones share connections, the
 /// concurrency limit and the plan cache.
 #[derive(Clone)]
@@ -85,6 +107,9 @@ pub struct Browser {
     pub(crate) inner: Arc<Inner>,
     /// The screen pages see.
     view: Viewport,
+    block_trackers: bool,
+    /// Told about every new stage.
+    watcher: Option<Watcher>,
 }
 
 impl std::fmt::Debug for Browser {
@@ -150,11 +175,13 @@ impl Browser {
         let js = config.js;
         Ok(Self {
             view: js.viewport,
+            block_trackers: config.block_trackers,
+            watcher: None,
             inner: Arc::new(Inner {
                 fetcher: Fetcher::new(&config.fetch)?,
                 limiter: Semaphore::new(config.max_concurrency.max(1)),
-                js_limiter: Semaphore::new(cores()),
-                render_limiter: Semaphore::new(cores()),
+                js_limiter: Arc::new(Semaphore::new(cores())),
+                render_limiter: Arc::new(Semaphore::new(cores())),
                 plans: PlanCache::new(config.plan_cache_capacity),
                 plan_similarity: config.plan_similarity,
                 javascript: config.javascript,
@@ -210,6 +237,8 @@ impl Browser {
         let (width, height) = render.layout_size();
         Self {
             inner: Arc::clone(&self.inner),
+            block_trackers: self.block_trackers,
+            watcher: self.watcher.clone(),
             view: Viewport {
                 width,
                 height,
@@ -219,11 +248,45 @@ impl Browser {
         }
     }
 
+    /// The same browser, calling `watcher` whenever a page gets to a new
+    /// [`Stage`]. Not every page goes through all of them.
+    #[must_use]
+    pub fn with_progress(&self, watcher: impl Fn(Stage) + Send + Sync + 'static) -> Self {
+        let mut browser = self.clone();
+        browser.watcher = Some(Arc::new(watcher));
+        browser
+    }
+
+    fn enter(&self, stage: Stage) {
+        if let Some(watcher) = &self.watcher {
+            watcher(stage);
+        }
+    }
+
     pub(crate) fn fetcher(&self) -> Fetcher {
         if self.view.mobile {
             self.inner.fetcher.mobile()
         } else {
             self.inner.fetcher.clone()
+        }
+    }
+
+    /// The same browser, skipping files from ad and tracking hosts or not.
+    /// `None` keeps the setting.
+    #[must_use]
+    pub fn with_trackers_blocked(&self, block: Option<bool>) -> Self {
+        let mut browser = self.clone();
+        browser.block_trackers = block.unwrap_or(self.block_trackers);
+        browser
+    }
+
+    /// The fetcher for the files of a page, but not the page itself.
+    pub(crate) fn file_fetcher(&self) -> Fetcher {
+        let fetcher = self.fetcher();
+        if self.block_trackers {
+            fetcher.without_trackers()
+        } else {
+            fetcher
         }
     }
 
@@ -265,17 +328,22 @@ impl Browser {
             reason: err.to_string(),
         })?;
 
+        self.enter(Stage::Loading);
         // Held for the whole page (fetch + JS) so concurrency also bounds
         // memory. Closed only if the semaphore is dropped, which cannot
         // happen while `self` is alive.
         let _permit = self.inner.limiter.acquire().await.ok();
-        let fetcher = self.fetcher();
-        let response = fetcher.get(&parsed).await?;
+        let response = self.fetcher().get(&parsed).await?;
+        let fetcher = self.file_fetcher();
 
         let cache_key = self.inner.pages.enabled().then(|| {
             // Without scripts, a page is the same on every screen.
             let view = javascript.then_some(&self.view);
-            crate::page_cache::key(response.url.as_str(), &response.body, view, wait)
+            let mut address = response.url.to_string();
+            if self.block_trackers {
+                address.push_str(" without trackers");
+            }
+            crate::page_cache::key(&address, &response.body, view, wait)
         });
         if let Some(content) = cache_key.as_ref().and_then(|k| self.inner.pages.get(k)) {
             return Ok(Page {
@@ -297,28 +365,55 @@ impl Browser {
         let mut parse_time = parse_started.elapsed();
 
         if let Some(preloads) = render {
-            preloads.start(crate::loader::render_urls(&document));
+            preloads.start(crate::loader::render_urls(&document), None);
         }
 
         let mut js_report = None;
         let mut js_time = Duration::ZERO;
         if javascript && headless_chicken_js::has_scripts(&document) {
-            let config = self.js_config();
+            self.enter(Stage::Running);
+            let mut config = self.js_config();
+            // Dropped with this future when nobody waits for the page.
+            let leash = Leash::new();
+            config.stop = Some(leash.stop().flag());
             // Before waiting for an engine slot: scripts download meanwhile.
-            let loader = NetLoader::new(fetcher, Handle::current(), &document, config.max_loads);
-            let _js_permit = self.inner.js_limiter.acquire().await.ok();
+            let loader = NetLoader::new(
+                fetcher,
+                Handle::current(),
+                &document,
+                &config,
+                leash.stop(),
+                CookieJar::new(),
+            );
+            let slot = Arc::clone(&self.inner.js_limiter).acquire_owned().await;
             let js_started = Instant::now();
             let wait = wait.clone();
-            let (doc, report) = tokio::task::spawn_blocking(move || {
-                headless_chicken_js::run_page(document, Box::new(loader), &config, &wait)
-            })
-            .await
-            .unwrap_or_else(|err| std::panic::resume_unwind(err.into_panic()));
+            let (tell, told) = tokio::sync::oneshot::channel();
+            let work = tokio::task::spawn_blocking(move || {
+                // Kept until the engine is gone, even if the caller left.
+                let _slot = slot;
+                let done = |doc, report| drop(tell.send((doc, report)));
+                headless_chicken_js::run_page_then(
+                    document,
+                    Box::new(loader),
+                    &config,
+                    &wait,
+                    done,
+                );
+            });
+            let (doc, report) = match told.await {
+                Ok(result) => result,
+                Err(_) => match work.await {
+                    Err(err) => std::panic::resume_unwind(err.into_panic()),
+                    Ok(()) => unreachable!("a page always gives a result"),
+                },
+            };
             document = doc;
             js_report = Some(report);
             js_time = js_started.elapsed();
         }
 
+        let document = document.into_flattened();
         let sign_started = Instant::now();
         let signature = Signature::of(&document);
         parse_time += sign_started.elapsed();
@@ -358,6 +453,7 @@ impl Browser {
     pub async fn report(&self, url: &str, extract: &Extract) -> Result<PageReport, Error> {
         let started = Instant::now();
         let page = self
+            .with_trackers_blocked(extract.block_trackers)
             .open_waiting(
                 url,
                 extract.js.unwrap_or(self.inner.javascript),
@@ -367,6 +463,50 @@ impl Browser {
         let mut report = self.build_report(&page, extract)?;
         report.timings.total_ms = ms(started.elapsed());
         Ok(report)
+    }
+
+    /// Opens `url` and writes it as a PDF document.
+    pub async fn pdf(&self, url: &str, request: &PdfRequest) -> Result<PdfResult, Error> {
+        let started = Instant::now();
+        let browser = self.with_trackers_blocked(request.block_trackers);
+        let mut preloads = Preloads::new(browser.file_fetcher(), Handle::current());
+        let page = browser
+            .open_inner(
+                url,
+                request.js.unwrap_or(self.inner.javascript),
+                &request.wait,
+                Some(&mut preloads),
+            )
+            .await?;
+        self.enter(Stage::Drawing);
+        let html = crate::loader::render_html(&page.content.document);
+        let base = page.final_url.clone();
+        let options = request.render.clone();
+        let leash = Leash::new();
+        let fetcher = BatchFetcher {
+            preloads: std::sync::Mutex::new(preloads),
+            patience: self.inner.js.request_patience,
+            stop: leash.stop(),
+        };
+        let slot = Arc::clone(&self.inner.render_limiter).acquire_owned().await;
+        let made = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            headless_chicken_render::pdf(&html, Some(&base), &fetcher, &options)
+        })
+        .await
+        .unwrap_or_else(|err| std::panic::resume_unwind(err.into_panic()))?;
+        Ok(PdfResult {
+            url: page.url.clone(),
+            final_url: page.final_url.to_string(),
+            status: page.status,
+            title: page.content.document.title(),
+            pages: made.pages,
+            resources_loaded: made.resources_loaded,
+            resources_failed: made.resources_failed,
+            bytes: made.bytes.len(),
+            total_ms: ms(started.elapsed()),
+            pdf: made.bytes,
+        })
     }
 
     /// Reports on many pages concurrently (bounded by `max_concurrency`).
@@ -411,8 +551,10 @@ impl Browser {
         options: &ScreenshotOptions,
     ) -> Result<ScreenshotResult, Error> {
         let started = Instant::now();
-        let browser = self.with_view(&options.render);
-        let mut preloads = Preloads::new(browser.fetcher(), Handle::current());
+        let browser = self
+            .with_view(&options.render)
+            .with_trackers_blocked(options.block_trackers);
+        let mut preloads = Preloads::new(browser.file_fetcher(), Handle::current());
         let page = browser
             .open_inner(
                 url,
@@ -432,6 +574,7 @@ impl Browser {
         let cache_key = if self.inner.screenshots.enabled() {
             let mut digest = blake3::Hasher::new();
             digest.update(page.final_url.as_str().as_bytes());
+            digest.update(&[u8::from(browser.block_trackers)]);
             digest.update(&[0]);
             digest.update(html.as_bytes());
             Some(crate::screenshot_cache::key_for(
@@ -463,14 +606,19 @@ impl Browser {
             }
         }
 
+        self.enter(Stage::Drawing);
         let base = page.final_url.clone();
         let render = options.render.clone();
+        let leash = Leash::new();
         let fetcher = BatchFetcher {
             preloads: std::sync::Mutex::new(preloads),
+            patience: self.inner.js.request_patience,
+            stop: leash.stop(),
         };
 
-        let _permit = self.inner.render_limiter.acquire().await.ok();
+        let slot = Arc::clone(&self.inner.render_limiter).acquire_owned().await;
         let shot = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
             headless_chicken_render::screenshot(&html, Some(&base), &fetcher, &render)
         })
         .await
@@ -535,6 +683,10 @@ impl Browser {
             matches,
             links: extract.links.then(|| doc.links()),
             text: extract.text.then(|| doc.text()),
+            html: extract.html.then(|| doc.to_html()),
+            markdown: extract.markdown.then(|| doc.to_markdown()),
+            tables: extract.tables.then(|| doc.tables()),
+            metadata: extract.metadata.then(|| doc.metadata()),
             plan,
             js: page.content.js.clone(),
             cached: page.cached,
@@ -582,13 +734,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn work_ends_when_nobody_waits_for_it() {
+        let server = FixtureServer::start().await;
+        let browser = browser();
+        let slots = browser.inner.js_limiter.available_permits();
+        for path in ["/slow-files", "/busy"] {
+            let url = server.url(path);
+            let page = browser.open(url.as_str());
+            let left = tokio::time::timeout(Duration::from_millis(500), page).await;
+            assert!(left.is_err(), "{path} was too quick");
+            assert!(browser.inner.js_limiter.available_permits() < slots);
+            let started = Instant::now();
+            while browser.inner.js_limiter.available_permits() < slots {
+                assert!(started.elapsed() < Duration::from_secs(1), "{path} goes on");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_files_do_not_hold_up_the_page() {
+        let server = FixtureServer::start().await;
+        let mut config = BrowserConfig::default();
+        config.js.request_patience = Duration::from_millis(200);
+        let browser = Browser::new(config).unwrap();
+        let started = Instant::now();
+        let shot = browser
+            .screenshot(server.url("/slow-files").as_str(), &Default::default())
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert_eq!(shot.title.as_deref(), Some("Slow files shown"));
+        assert_eq!(shot.resources_failed, 1);
+    }
+
+    #[tokio::test]
+    async fn watchers_hear_about_every_stage() {
+        let server = FixtureServer::start().await;
+        let (sender, stages) = std::sync::mpsc::channel();
+        let browser = browser().with_progress(move |stage| sender.send(stage).unwrap());
+        let url = server.url("/app");
+        browser
+            .screenshot(url.as_str(), &Default::default())
+            .await
+            .unwrap();
+        browser
+            .open(server.url("/cache/etag").as_str())
+            .await
+            .unwrap();
+        let stages: Vec<_> = stages.try_iter().collect();
+        assert_eq!(
+            stages,
+            [
+                Stage::Loading,
+                Stage::Running,
+                Stage::Drawing,
+                Stage::Loading
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn report_extracts_requested_data() {
         let server = FixtureServer::start().await;
         let extract = Extract {
             selectors: vec!["h1".into(), "p.lead".into()],
             links: true,
             text: true,
+            html: true,
+            markdown: true,
+            tables: true,
+            metadata: true,
             js: None,
+            block_trackers: None,
             wait: Wait::default(),
         };
         let report = browser()
@@ -596,6 +814,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(report.matches["h1"][0].text, "Headless Chicken fixture");
+        let markdown = report.markdown.unwrap();
+        assert!(
+            markdown.contains("# Headless Chicken fixture"),
+            "{markdown}"
+        );
+        assert!(report.html.unwrap().contains("<h1"));
+        assert!(report.metadata.is_some() && report.tables.is_some());
         assert_eq!(report.matches["p.lead"][0].text, "Light as a feather.");
         let links = report.links.unwrap();
         assert_eq!(links.len(), 2);
@@ -762,6 +987,7 @@ mod tests {
                 ..Default::default()
             },
             js: None,
+            block_trackers: None,
             wait: Wait::default(),
         };
         let shot = browser()
@@ -786,6 +1012,7 @@ mod tests {
                 ..Default::default()
             },
             js: None,
+            block_trackers: None,
             wait: Wait::default(),
         };
         let browser = browser();
@@ -838,6 +1065,7 @@ mod tests {
                 ..Default::default()
             },
             js: None,
+            block_trackers: None,
             wait: Wait::default(),
         };
         let first = browser
@@ -947,6 +1175,26 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), "invalid_selector");
+    }
+
+    #[tokio::test]
+    async fn trackers_can_be_skipped() {
+        let server = FixtureServer::start().await;
+        let extract = Extract {
+            text: true,
+            block_trackers: Some(true),
+            ..Default::default()
+        };
+        let url = server.url("/tracked");
+        let report = browser().report(url.as_str(), &extract).await.unwrap();
+        assert_eq!(report.text.as_deref(), Some("undefined"));
+        let errors = report.js.unwrap().errors;
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("skipped"), "{errors:?}");
+        // The choice of one request does not stick.
+        let plain = browser();
+        assert!(plain.with_trackers_blocked(Some(true)).block_trackers);
+        assert!(!plain.with_trackers_blocked(None).block_trackers);
     }
 
     #[tokio::test]

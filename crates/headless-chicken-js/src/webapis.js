@@ -3,7 +3,7 @@
 // page uses one.
 __headless_chicken_withInternals((I) => {
   "use strict";
-  const { EventTarget, Event, F } = I;
+  const { EventTarget, Event, F, UIEvent, MouseEvent, Node, HTMLElement, document } = I;
 
   class AbortSignal extends EventTarget {
     constructor() {
@@ -56,12 +56,17 @@ __headless_chicken_withInternals((I) => {
         }
       }
     }
-    append(k, v) {
-      this._e.push([String(k), String(v)]);
+    append(k, v, filename) {
+      if (v instanceof Blob && (filename !== undefined || !(v instanceof File))) v = new File([v], filename ?? "blob", { type: v.type });
+      this._e.push([String(k), v instanceof Blob ? v : String(v)]);
     }
-    set(k, v) {
-      this.delete(k);
-      this.append(k, v);
+    set(k, v, filename) {
+      const at = this._e.findIndex(([n]) => n === String(k));
+      this.append(k, v, filename);
+      if (at < 0) return;
+      const entry = this._e.pop();
+      this._e = this._e.filter(([n], i) => n !== String(k) || i === at);
+      this._e[at] = entry;
     }
     delete(k) {
       this._e = this._e.filter(([n]) => n !== String(k));
@@ -137,7 +142,7 @@ __headless_chicken_withInternals((I) => {
           bytes = bytes.subarray(0, start);
         }
       }
-      return F.decode(Array.from(bytes));
+      return F.decode(I.latin1(bytes));
     }
   }
 
@@ -145,7 +150,9 @@ __headless_chicken_withInternals((I) => {
     constructor(message = "", name = "Error") {
       super(message);
       Object.defineProperty(this, "name", { value: name, configurable: true });
-      this.code = { NotFoundError: 8, NotSupportedError: 9, InvalidStateError: 11, SyntaxError: 12, NetworkError: 19, AbortError: 20, TimeoutError: 23 }[name] ?? 0;
+      const code = { NotFoundError: 8, NotSupportedError: 9, InvalidStateError: 11, SyntaxError: 12, NetworkError: 19, AbortError: 20, TimeoutError: 23 }[name] ?? 0;
+      // Not assigned: a polyfill may have put a getter on the prototype.
+      Object.defineProperty(this, "code", { value: code, configurable: true });
     }
   }
 
@@ -434,16 +441,40 @@ __headless_chicken_withInternals((I) => {
 
   // --------------------------------------------------- messages and blobs
   class MessagePort extends EventTarget {
-    postMessage(data) {
-      const to = this._other;
-      setTimeout(() => {
-        if (to._closed) return;
-        const e = new Event("message");
-        e.data = data;
-        to.dispatchEvent(e);
-      }, 0);
+    constructor() {
+      super();
+      for (const [name, value] of [["_queue", []], ["_heard", null], ["_other", null]]) Object.defineProperty(this, name, { value, writable: true });
     }
-    start() {}
+    get [Symbol.toStringTag]() {
+      return "MessagePort";
+    }
+    postMessage(data, transfer) {
+      this._other?._take(data, Array.isArray(transfer) ? transfer : (transfer?.transfer ?? []));
+    }
+    // Copies here, so that a worker gets values of its own kind.
+    _take(data, transfer) {
+      if (typeof data === "object" && data) data = structuredClone(data, { transfer });
+      const ports = transfer.filter((v) => Object.prototype.toString.call(v) === "[object MessagePort]");
+      const e = new MessageEvent("message", { data, ports });
+      if (this._queue) this._queue.push(e);
+      else this._send(e);
+    }
+    _send(e) {
+      I.addTimer(() => this._closed || this.dispatchEvent(e), 0, [], false);
+    }
+    // Messages wait until somebody listens.
+    start() {
+      const queue = this._queue ?? [];
+      this._queue = null;
+      for (const e of queue) this._send(e);
+    }
+    get onmessage() {
+      return this._heard;
+    }
+    set onmessage(fn) {
+      this._heard = fn;
+      this.start();
+    }
     close() {
       this._closed = true;
     }
@@ -468,7 +499,7 @@ __headless_chicken_withInternals((I) => {
       return new Blob([this._b.slice(a, b)], { type });
     }
     async text() {
-      return F.decode(Array.from(this._b));
+      return F.decode(I.latin1(this._b));
     }
     async arrayBuffer() {
       return this._b.slice().buffer;
@@ -564,9 +595,532 @@ __headless_chicken_withInternals((I) => {
     }
   }
 
+  // -------------------------------------------------------------- events
+  // Events that only carry a few more fields.
+  function eventClass(Base, fields) {
+    return class extends Base {
+      constructor(type, init = {}) {
+        super(type, init);
+        for (const [k, fallback] of Object.entries(fields)) this[k] = init?.[k] ?? fallback;
+      }
+    };
+  }
+  const ErrorEvent = eventClass(Event, { message: "", filename: "", lineno: 0, colno: 0, error: null });
+  const PromiseRejectionEvent = eventClass(Event, { promise: null, reason: undefined });
+  const MessageEvent = eventClass(Event, { data: null, origin: "", lastEventId: "", source: null, ports: [] });
+  const ProgressEvent = eventClass(Event, { lengthComputable: false, loaded: 0, total: 0 });
+  const PopStateEvent = eventClass(Event, { state: null });
+  const HashChangeEvent = eventClass(Event, { oldURL: "", newURL: "" });
+  const PageTransitionEvent = eventClass(Event, { persisted: false });
+  const StorageEvent = eventClass(Event, { key: null, oldValue: null, newValue: null, url: "", storageArea: null });
+  const TransitionEvent = eventClass(Event, { propertyName: "", elapsedTime: 0, pseudoElement: "" });
+  const AnimationEvent = eventClass(Event, { animationName: "", elapsedTime: 0, pseudoElement: "" });
+  const SubmitEvent = eventClass(Event, { submitter: null });
+  const WheelEvent = eventClass(MouseEvent, { deltaX: 0, deltaY: 0, deltaZ: 0, deltaMode: 0 });
+  const DragEvent = eventClass(MouseEvent, { dataTransfer: null });
+  const ClipboardEvent = eventClass(Event, { clipboardData: null });
+  const CloseEvent = eventClass(Event, { wasClean: false, code: 0, reason: "" });
+  const CompositionEvent = eventClass(UIEvent, { data: "" });
+
+  // --------------------------------------------------------- DOM classes
+  // Only their names and `instanceof` matter here: lists are arrays, and
+  // class lists, styles and attributes are plain objects.
+  const nameOnly = (is) =>
+    class {
+      static [Symbol.hasInstance](value) {
+        return !!is?.(value);
+      }
+    };
+  const isList = (value) => Array.isArray(value) && typeof value.item === "function";
+  const NodeList = nameOnly(isList);
+  const HTMLCollection = nameOnly(isList);
+  for (const C of [NodeList, HTMLCollection]) {
+    C.prototype[Symbol.iterator] = Array.prototype[Symbol.iterator];
+    C.prototype.item = function (i) {
+      return this[i] ?? null;
+    };
+  }
+  for (const k of ["forEach", "keys", "values", "entries"]) NodeList.prototype[k] = Array.prototype[k];
+  const NamedNodeMap = nameOnly();
+  const DOMTokenList = nameOnly();
+  const DOMStringMap = nameOnly();
+  const CSSStyleDeclaration = nameOnly();
+  const Selection = nameOnly();
+  const SVGAnimatedString = nameOnly();
+  const Attr = nameOnly((value) => value?.nodeType === 2);
+  const HTMLUnknownElement = nameOnly();
+  const HEADINGS = /^h[1-6]$/;
+  const TAGS = {
+    HTMLAreaElement: "area", HTMLBRElement: "br", HTMLEmbedElement: "embed",
+    HTMLFieldSetElement: "fieldset", HTMLHeadingElement: HEADINGS, HTMLHRElement: "hr", HTMLLabelElement: "label", HTMLLIElement: "li",
+    HTMLObjectElement: "object", HTMLOListElement: "ol", HTMLOptGroupElement: "optgroup", HTMLParagraphElement: "p", HTMLPictureElement: "picture",
+    HTMLPreElement: "pre", HTMLProgressElement: "progress", HTMLQuoteElement: /^(blockquote|q)$/, HTMLSourceElement: "source",
+    HTMLTableElement: "table", HTMLTableCellElement: /^t[dh]$/, HTMLTableRowElement: "tr", HTMLTableSectionElement: /^t(head|body|foot)$/,
+    HTMLTitleElement: "title", HTMLTrackElement: "track", HTMLUListElement: "ul",
+  };
+  const byTag = Object.fromEntries(
+    Object.entries(TAGS).map(([name, tag]) => {
+      const is = (el) => el instanceof HTMLElement && (typeof tag === "string" ? el.localName === tag : tag.test(el.localName));
+      return [name, class extends HTMLElement { static [Symbol.hasInstance](value) { return is(value); } }];
+    }),
+  );
+  const Navigator = nameOnly((value) => value === navigator);
+  const Location = nameOnly((value) => value === I.location);
+  const Screen = nameOnly((value) => value === screen);
+  const Performance = nameOnly((value) => value === performance);
+  const IntersectionObserverEntry = nameOnly();
+  Object.assign(IntersectionObserverEntry.prototype, { isIntersecting: false, intersectionRatio: 0 });
+  // Remembers its ends. Text has no position while scripts run.
+  class Range {
+    constructor() {
+      this.startContainer = this.endContainer = document;
+      this.startOffset = this.endOffset = 0;
+    }
+    get collapsed() {
+      return this.startContainer === this.endContainer && this.startOffset === this.endOffset;
+    }
+    get commonAncestorContainer() {
+      let node = this.startContainer;
+      while (node && !node.contains(this.endContainer)) node = node.parentNode;
+      return node ?? document;
+    }
+    setStart(node, offset) {
+      this.startContainer = node;
+      this.startOffset = offset;
+    }
+    setEnd(node, offset) {
+      this.endContainer = node;
+      this.endOffset = offset;
+    }
+    selectNodeContents(node) {
+      this.setStart(node, 0);
+      this.setEnd(node, node.childNodes.length);
+    }
+    selectNode(node) {
+      this.selectNodeContents(node);
+    }
+    collapse(toStart = false) {
+      if (toStart) this.setEnd(this.startContainer, this.startOffset);
+      else this.setStart(this.endContainer, this.endOffset);
+    }
+    cloneRange() {
+      return Object.assign(new Range(), this);
+    }
+    detach() {}
+    createContextualFragment(html) {
+      const holder = document.createElement("div");
+      holder.innerHTML = html;
+      const fragment = document.createDocumentFragment();
+      for (const child of holder.childNodes) fragment.appendChild(child);
+      return fragment;
+    }
+    getBoundingClientRect() {
+      return new DOMRect();
+    }
+    getClientRects() {
+      return [];
+    }
+    toString() {
+      return this.startContainer === this.endContainer ? this.startContainer.textContent : "";
+    }
+  }
+  class DocumentType extends Node {
+    get nodeType() {
+      return 10;
+    }
+    get nodeName() {
+      return "html";
+    }
+    get parentNode() {
+      return document;
+    }
+  }
+  const doctype = Object.assign(Object.create(DocumentType.prototype), { name: "html", publicId: "", systemId: "" });
+
+  // ------------------------------------------------------------- walking
+  const NodeFilter = {
+    FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3, SHOW_ALL: 0xffffffff, SHOW_ELEMENT: 1, SHOW_ATTRIBUTE: 2, SHOW_TEXT: 4,
+    SHOW_CDATA_SECTION: 8, SHOW_PROCESSING_INSTRUCTION: 64, SHOW_COMMENT: 128, SHOW_DOCUMENT: 256, SHOW_DOCUMENT_TYPE: 512, SHOW_DOCUMENT_FRAGMENT: 1024,
+  };
+  class TreeWalker {
+    constructor(root, whatToShow = 0xffffffff, filter = null) {
+      if (!(root instanceof Node)) throw new TypeError("The root is not a Node");
+      this.root = this.currentNode = root;
+      this.whatToShow = whatToShow >>> 0;
+      this.filter = filter;
+    }
+    _test(node) {
+      if (!((this.whatToShow >>> (node.nodeType - 1)) & 1)) return 3;
+      if (!this.filter) return 1;
+      return typeof this.filter === "function" ? this.filter(node) : this.filter.acceptNode(node);
+    }
+    nextNode() {
+      let node = this.currentNode;
+      let result = 1;
+      for (;;) {
+        let next = result === 2 ? null : node.firstChild;
+        for (let up = node; !next && up && up !== this.root; up = up.parentNode) next = up.nextSibling;
+        if (!next) return null;
+        node = next;
+        result = this._test(node);
+        if (result === 1) return (this.currentNode = node);
+      }
+    }
+    previousNode() {
+      let node = this.currentNode;
+      while (node && node !== this.root) {
+        let before = node.previousSibling;
+        while (before) {
+          node = before;
+          let result = this._test(node);
+          while (result !== 2 && node.lastChild) {
+            node = node.lastChild;
+            result = this._test(node);
+          }
+          if (result === 1) return (this.currentNode = node);
+          before = node.previousSibling;
+        }
+        node = node.parentNode;
+        if (node && this._test(node) === 1) return (this.currentNode = node);
+      }
+      return null;
+    }
+    parentNode() {
+      let node = this.currentNode;
+      while (node && node !== this.root) {
+        node = node.parentNode;
+        if (node && this._test(node) === 1) return (this.currentNode = node);
+      }
+      return null;
+    }
+    // The first accepted node from `node` on, in direction `along`, looking
+    // inside skipped ones, without leaving `top`.
+    _find(node, top, along, into) {
+      while (node) {
+        const result = this._test(node);
+        if (result === 1) return (this.currentNode = node);
+        let next = result === 3 ? node[into] : null;
+        for (let up = node; !next && up && up !== top; up = up.parentNode) next = up[along];
+        if (next === top) return null;
+        node = next;
+      }
+      return null;
+    }
+    firstChild() {
+      return this._find(this.currentNode.firstChild, this.currentNode, "nextSibling", "firstChild");
+    }
+    lastChild() {
+      return this._find(this.currentNode.lastChild, this.currentNode, "previousSibling", "lastChild");
+    }
+    nextSibling() {
+      const at = this.currentNode;
+      return at === this.root ? null : this._find(at.nextSibling, at.parentNode, "nextSibling", "firstChild");
+    }
+    previousSibling() {
+      const at = this.currentNode;
+      return at === this.root ? null : this._find(at.previousSibling, at.parentNode, "previousSibling", "lastChild");
+    }
+  }
+  class NodeIterator {
+    constructor(root, whatToShow, filter) {
+      this._walker = new TreeWalker(root, whatToShow, filter);
+      this.root = this.referenceNode = root;
+      this.pointerBeforeReferenceNode = true;
+    }
+    _go(forward) {
+      const walker = this._walker;
+      // Turning around returns the same node again.
+      if (this.pointerBeforeReferenceNode === forward) {
+        this.pointerBeforeReferenceNode = !forward;
+        walker.currentNode = this.referenceNode;
+        if (walker._test(this.referenceNode) === 1) return this.referenceNode;
+      }
+      const node = forward ? walker.nextNode() : walker.previousNode();
+      if (node) this.referenceNode = node;
+      return node;
+    }
+    nextNode() {
+      return this._go(true);
+    }
+    previousNode() {
+      return this._go(false);
+    }
+    detach() {}
+  }
+
+  class DOMParser {
+    parseFromString(text, type = "text/html") {
+      const source = String(text);
+      if (/html/.test(type)) {
+        return I.detachedDocument(source);
+      }
+      const doc = I.detachedDocument("");
+      const holder = document.createElement("div");
+      holder.innerHTML = source.replace(/^\s*<\?xml[^>]*\?>/, "");
+      doc.replaceChildren(...holder.childNodes);
+      return doc;
+    }
+  }
+  class XMLSerializer {
+    serializeToString(node) {
+      if (node instanceof DocumentType) return `<!DOCTYPE ${node.name}>`;
+      return node.outerHTML ?? node.documentElement?.outerHTML ?? node.textContent ?? "";
+    }
+  }
+
+  // -------------------------------------------------------- style sheets
+  class CSSRule {
+    constructor(cssText, sheet) {
+      this.cssText = cssText;
+      this.parentStyleSheet = sheet;
+      this.type = cssText.startsWith("@") ? 0 : 1;
+      this.selectorText = cssText.startsWith("@") ? undefined : cssText.slice(0, cssText.indexOf("{")).trim();
+    }
+  }
+  // The rules at the top level of a style sheet.
+  function splitRules(css) {
+    const rules = [];
+    let depth = 0;
+    let start = 0;
+    for (const { 0: c, index } of css.matchAll(/\/\*[^]*?\*\/|"[^"]*"|'[^']*'|[{};]/g)) {
+      if (c === "{") depth++;
+      else if (c === "}") depth = Math.max(0, depth - 1);
+      else if (c !== ";") continue;
+      if (depth || (c === "{")) continue;
+      const rule = css.slice(start, index + 1).trim();
+      if (rule.length > 1) rules.push(rule);
+      start = index + 1;
+    }
+    return rules;
+  }
+  class StyleSheet {}
+  // The sheet of a `<style>` writes its rules into the element, where the
+  // renderer finds them; libraries add thousands this way.
+  class CSSStyleSheet extends StyleSheet {
+    constructor(options, owner = null) {
+      super();
+      this.ownerNode = owner;
+      this.media = options?.media ?? "";
+      this.disabled = false;
+      this.href = null;
+      this.type = "text/css";
+      this._read(owner?.textContent ?? "");
+    }
+    _read(css) {
+      this.cssRules = I.nodeList(splitRules(css).map((rule) => new CSSRule(rule, this)));
+      this._nodes = null;
+      this._tell();
+    }
+    _tell() {
+      if (!this.ownerNode && I.needsElements()) I.chunk("elements").sheetChanged(this);
+    }
+    // One text node per rule, so that adding a rule does not copy the rest.
+    _split() {
+      if (this._nodes || !this.ownerNode) return;
+      this._nodes = this.cssRules.map((rule) => document.createTextNode(rule.cssText + "\n"));
+      this.ownerNode.replaceChildren(...this._nodes);
+    }
+    get rules() {
+      return this.cssRules;
+    }
+    insertRule(rule, index = 0) {
+      const at = Number(index);
+      if (!(at >= 0 && at <= this.cssRules.length)) throw new DOMException("The index is too large", "IndexSizeError");
+      this._split();
+      const text = String(rule);
+      this.cssRules.splice(at, 0, new CSSRule(text, this));
+      if (this._nodes) {
+        const node = document.createTextNode(text + "\n");
+        this.ownerNode.insertBefore(node, this._nodes[at] ?? null);
+        this._nodes.splice(at, 0, node);
+      }
+      this._tell();
+      return at;
+    }
+    deleteRule(index) {
+      if (!(index >= 0 && index < this.cssRules.length)) throw new DOMException("The index is too large", "IndexSizeError");
+      this._split();
+      this.cssRules.splice(index, 1);
+      this._nodes?.splice(index, 1)[0].remove();
+      this._tell();
+    }
+    addRule(selector, style, index = this.cssRules.length) {
+      this.insertRule(`${selector}{${style}}`, index);
+      return -1;
+    }
+    replaceSync(css) {
+      if (this.ownerNode) throw new DOMException("Only constructed style sheets can be replaced", "NotAllowedError");
+      this._read(String(css));
+    }
+    replace(css) {
+      this.replaceSync(css);
+      return Promise.resolve(this);
+    }
+  }
+  const StyleSheetList = nameOnly(isList);
+
+  // Fonts are loaded when the page is drawn, after its scripts.
+  const fonts = Object.assign(new EventTarget(), {
+    status: "loaded",
+    size: 0,
+    check: () => true,
+    load: () => Promise.resolve([]),
+    add: () => fonts,
+    delete: () => false,
+    has: () => false,
+    clear() {},
+    forEach() {},
+    [Symbol.iterator]: () => [][Symbol.iterator](),
+  });
+  fonts.ready = Promise.resolve(fonts);
+
+  // ----------------------------------------------------- custom elements
+  // Until a page defines one, none of this costs anything: `watch` then
+  // replaces the native functions that move nodes around.
+  const definitions = new Map(); // by tag name
+  const classes = new Map(); // the same, by class
+  const waiting = new Map(); // `whenDefined` promises
+  const upgraded = new Map(); // definition by element handle
+  let upgrading = null;
+
+  function makeCustom(made, C) {
+    const definition = classes.get(C);
+    if (!definition) throw new TypeError("Illegal constructor");
+    if (upgrading) {
+      const el = upgrading;
+      upgrading = null;
+      return el;
+    }
+    const h = F.create(definition.name);
+    Object.defineProperty(made, "__h", { value: h });
+    I.wrappers.set(h, made);
+    upgraded.set(h, definition);
+    return made;
+  }
+  function react(el, hook, ...args) {
+    try {
+      el[hook]?.(...args);
+    } catch (e) {
+      I.reportError(e);
+    }
+  }
+  function upgrade(h) {
+    const definition = definitions.get(F.tag(h));
+    if (!definition || upgraded.has(h)) return;
+    upgraded.set(h, definition);
+    const el = I.wrap(h);
+    Object.setPrototypeOf(el, definition.C.prototype);
+    upgrading = el;
+    try {
+      new definition.C();
+    } catch (e) {
+      I.reportError(e);
+    } finally {
+      upgrading = null;
+    }
+    for (const name of definition.observed) {
+      const value = F.attr(h, name) ?? null;
+      if (value !== null) react(el, "attributeChangedCallback", name, null, value, null);
+    }
+  }
+  const isLive = F.connected;
+  // Custom elements at and below `h`, in document order.
+  const customIn = (h) => F.customIn(h).filter((el) => definitions.has(F.tag(el)));
+  function arrived(handles) {
+    for (const h of handles) {
+      upgrade(h);
+      if (isLive(h)) react(I.wrap(h), "connectedCallback");
+    }
+  }
+  function left(handles) {
+    for (const h of handles) if (upgraded.has(h)) react(I.wrap(h), "disconnectedCallback");
+  }
+  function watch() {
+    const { insert, detach, setInnerHTML, setText, setAttr, removeAttr } = F;
+    const below = (h) => (F.near(h, 0) && isLive(h) ? customIn(h).filter((el) => el !== h) : []);
+    F.insert = (parent, child, before) => {
+      const custom = customIn(child);
+      const moved = custom.length && isLive(child) ? custom : [];
+      const done = insert(parent, child, before);
+      if (done && custom.length) {
+        left(moved);
+        if (isLive(parent)) arrived(custom);
+      }
+      return done;
+    };
+    F.detach = (h) => {
+      const custom = customIn(h);
+      const gone = custom.length && isLive(h) ? custom : [];
+      detach(h);
+      left(gone);
+    };
+    F.setInnerHTML = (h, html) => {
+      const gone = below(h);
+      setInnerHTML(h, html);
+      left(gone);
+      arrived(below(h));
+    };
+    F.setText = (h, text) => {
+      const gone = below(h);
+      setText(h, text);
+      left(gone);
+    };
+    const observed = (h, name) => upgraded.get(h)?.observed.includes(name);
+    F.setAttr = (h, name, value) => {
+      if (!observed(h, name)) return setAttr(h, name, value);
+      const old = F.attr(h, name) ?? null;
+      setAttr(h, name, value);
+      react(I.wrap(h), "attributeChangedCallback", name, old, value, null);
+    };
+    F.removeAttr = (h, name) => {
+      const old = observed(h, name) ? (F.attr(h, name) ?? null) : null;
+      removeAttr(h, name);
+      if (old !== null) react(I.wrap(h), "attributeChangedCallback", name, old, null, null);
+    };
+    const { createElement } = I.Document.prototype;
+    I.Document.prototype.createElement = function (tag) {
+      const el = createElement.call(this, tag);
+      upgrade(el.__h);
+      return el;
+    };
+  }
+  const elements = {
+    define(name, C) {
+      if (!/^[a-z][a-z0-9_]*-[a-z0-9_-]*$/.test(name)) throw new DOMException(`"${name}" is not a valid custom element name`, "SyntaxError");
+      if (definitions.has(name) || classes.has(C)) throw new DOMException(`"${name}" or its class was defined before`, "NotSupportedError");
+      if (typeof C !== "function") throw new TypeError("The second argument is not a class");
+      const definition = { name, C, observed: [...(C.observedAttributes ?? [])].map(String) };
+      if (!definitions.size) watch();
+      definitions.set(name, definition);
+      classes.set(C, definition);
+      arrived(customIn(F.document()).filter((h) => F.tag(h) === name));
+      waiting.get(name)?.resolve(C);
+      waiting.delete(name);
+    },
+    get: (name) => definitions.get(name)?.C,
+    getName: (C) => classes.get(C)?.name ?? null,
+    whenDefined(name) {
+      const C = elements.get(name);
+      if (C) return Promise.resolve(C);
+      if (!waiting.has(name)) waiting.set(name, defer());
+      return waiting.get(name).promise;
+    },
+    upgrade(root) {
+      if (definitions.size) for (const h of customIn(root.__h)) upgrade(h);
+    },
+  };
+
   I.provide("webapis", {
+    makeCustom, elements, fonts,
+    ErrorEvent, PromiseRejectionEvent, MessageEvent, ProgressEvent, PopStateEvent, HashChangeEvent, PageTransitionEvent, StorageEvent,
+    TransitionEvent, AnimationEvent, SubmitEvent, WheelEvent, DragEvent, ClipboardEvent, CloseEvent, CompositionEvent,
+    NodeList, HTMLCollection, NamedNodeMap, DOMTokenList, DOMStringMap, Attr, DocumentType, Range, Selection, HTMLUnknownElement,
+    NodeFilter, TreeWalker, NodeIterator, DOMParser, XMLSerializer, doctype,
+    CSSStyleDeclaration, StyleSheet, CSSStyleSheet, StyleSheetList, CSSRule, SVGAnimatedString, 
+    ...byTag, Navigator, Location, Screen, Performance, IntersectionObserverEntry,
     AbortController, AbortSignal, FormData, TextEncoder, TextDecoder, DOMException,
     ReadableStream, WritableStream, TransformStream, TextDecoderStream, TextEncoderStream,
     MessageChannel, MessagePort, Blob, File, Animation,
+    bytesOf, concat, toBytes: (blob) => blob._b, blobAt: (url) => I.chunk("data").blobAt(url),
   });
 });

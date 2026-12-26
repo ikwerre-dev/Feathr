@@ -95,7 +95,7 @@ pub(crate) fn simplify(doc: &mut BaseDocument) -> Result<(), RenderError> {
         mutator.set_style_property(id, property, value);
     }
     drop(mutator);
-    doc.resolve_at_time_origin();
+    doc.resolve_at_frame_time();
     // Only a page that insists (`!important`) is still over the limit.
     if excess_marks(doc).is_empty() {
         Ok(())
@@ -259,6 +259,12 @@ fn heavy_svgs(doc: &BaseDocument) -> Vec<NodeId> {
         }
     }
     heavy
+}
+
+/// Whether drawing an SVG by itself is too much work.
+pub(crate) fn too_heavy(tree: &usvg::Tree) -> bool {
+    let work = dashes(tree);
+    work.is_nan() || work > MAX_MARKS
 }
 
 /// The work of drawing an SVG, in dashes.

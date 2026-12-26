@@ -1,0 +1,19 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "headless-chicken"
+version = "0.1.0"
+description = "Python client for the Headless Chicken headless browser."
+readme = "README.md"
+license = "MIT OR Apache-2.0"
+requires-python = ">=3.10"
+keywords = ["headless", "browser", "scraping", "screenshot", "pdf", "automation"]
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/ikwerre-dev/headless-chicken"
+
+[tool.hatch.build.targets.wheel]
+packages = ["headless_chicken"]

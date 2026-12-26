@@ -9,13 +9,21 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+aws-lc-rs.workspace = true
+cpu-time.workspace = true
+data-url.workspace = true
 headless-chicken-dom.workspace = true
+headless-chicken-gl.workspace = true
 jiff.workspace = true
 rquickjs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 url.workspace = true
+wasmparser.workspace = true
+
+[build-dependencies]
+rquickjs.workspace = true
 
 [lints]
 workspace = true

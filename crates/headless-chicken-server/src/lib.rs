@@ -26,6 +26,8 @@
 mod guard;
 mod limit;
 mod plans;
+mod progress;
+mod slow;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -34,16 +36,16 @@ use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::{FromRef, Path, State};
-use axum::http::StatusCode;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
+use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::from_fn;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use base64::Engine;
 use headless_chicken::{
-    Browser, Error, Extract, FetchError, PageReport, ScreenshotOptions, Session, Signature, Step,
-    StepResult, StreamOptions, Wait,
+    Browser, Error, Extract, FetchError, PageReport, PdfRequest, ScreenshotOptions, Session,
+    Signature, Step, StepResult, StreamOptions, Wait,
 };
 use http_body_util::channel::Channel;
 use serde::{Deserialize, Serialize};
@@ -175,6 +177,7 @@ pub fn router(browser: Browser) -> Router {
 /// apart by address, so serve it with connection info, as [`serve`] does.
 pub fn router_with(browser: Browser, options: ServerOptions) -> Router {
     let web_dir = options.web_dir.clone();
+    let token: Option<Arc<str>> = options.token.as_deref().map(Arc::from);
     let limiter = Arc::new(Limiter::new(options));
     let state = AppState {
         browser,
@@ -190,12 +193,15 @@ pub fn router_with(browser: Browser, options: ServerOptions) -> Router {
         .route("/v1/plans", post(store_plan))
         .route("/v1/plans/{structure}", get(load_plan))
         .route("/v1/screenshot", post(screenshot))
+        .route("/v1/pdf", post(pdf))
         .route("/v1/stream", post(stream))
         .route("/v1/run", post(run))
         .route("/v1/sessions", post(start_session))
         .route("/v1/sessions/{id}/steps", post(session_step))
         .route("/v1/sessions/{id}", delete(end_session))
+        .layer(from_fn(slow::whole_body))
         .layer(axum::middleware::from_fn_with_state(limiter, limit::count))
+        .layer(axum::middleware::from_fn_with_state(token, guard::token))
         .layer(from_fn(guard::same_site))
         .route("/health", get(health))
         .with_state(state);
@@ -225,9 +231,10 @@ pub async fn serve(
     if listener.local_addr()?.ip().is_loopback() && !proxied {
         app = app.layer(from_fn(guard::local_host));
     }
+    let app = app.layer(from_fn(slow::peer));
     axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
+        slow::Listener(listener),
+        app.into_make_service_with_connect_info::<slow::Peer>(),
     )
     .await
 }
@@ -308,7 +315,9 @@ impl From<Error> for ApiError {
         let status = match &err {
             Error::InvalidUrl { .. }
             | Error::Dom(_)
-            | Error::Fetch(FetchError::UnsupportedScheme(_)) => StatusCode::BAD_REQUEST,
+            | Error::Fetch(FetchError::UnsupportedScheme(_) | FetchError::BlockedPort(_)) => {
+                StatusCode::BAD_REQUEST
+            }
             Error::Fetch(FetchError::PrivateAddress) => StatusCode::FORBIDDEN,
             Error::Fetch(FetchError::Timeout) => StatusCode::GATEWAY_TIMEOUT,
             Error::Render(headless_chicken::RenderError::InvalidSize { .. }) => {
@@ -357,10 +366,18 @@ impl AppState {
 async fn open(
     State(state): State<AppState>,
     Extension(client): Extension<ClientAddr>,
+    headers: HeaderMap,
     Json(req): Json<OpenRequest>,
-) -> Result<Json<PageReport>, ApiError> {
-    let report = state.browser.report(&req.url, &req.extract).await?;
-    Ok(Json(state.own_plan(client, report)))
+) -> Result<Response, ApiError> {
+    let browser = state.browser.clone();
+    let work = async move |browser: Browser| {
+        let report = browser.report(&req.url, &req.extract).await?;
+        Ok(state.own_plan(client, report))
+    };
+    if progress::wanted(&headers) {
+        return Ok(progress::respond(&browser, work));
+    }
+    Ok(Json(work(browser).await?).into_response())
 }
 
 async fn batch(
@@ -420,26 +437,70 @@ pub struct ScreenshotRequest {
     pub options: ScreenshotOptions,
 }
 
-/// Responds with `image/png`; metadata and timings are in an
+/// Responds with the picture; metadata and timings are in an
 /// `x-headless-chicken-screenshot` header as JSON.
 async fn screenshot(
     State(browser): State<Browser>,
+    headers: HeaderMap,
     Json(req): Json<ScreenshotRequest>,
 ) -> Result<Response, ApiError> {
+    if progress::wanted(&headers) {
+        return Ok(progress::respond(&browser, async move |browser| {
+            let shot = browser.screenshot(&req.url, &req.options).await?;
+            let png = base64::engine::general_purpose::STANDARD.encode(&shot.png);
+            Ok(json!({ "screenshot": shot, "png_base64": png }))
+        }));
+    }
     let shot = browser.screenshot(&req.url, &req.options).await?;
-    let meta = serde_json::to_string(&shot).unwrap_or_default();
+    let about = serde_json::to_string(&shot).unwrap_or_default();
+    let kind = req.options.render.format.media_type();
+    Ok(file(
+        kind,
+        shot.png,
+        "x-headless-chicken-screenshot",
+        &about,
+    ))
+}
+
+/// A response with a file in it, and what there is to say about it in a
+/// header.
+fn file(kind: &'static str, body: Vec<u8>, header: &'static str, about: &str) -> Response {
     let mut response = (
         StatusCode::OK,
-        [(axum::http::header::CONTENT_TYPE, "image/png")],
-        shot.png,
+        [(axum::http::header::CONTENT_TYPE, kind)],
+        body,
     )
         .into_response();
-    if let Ok(value) = axum::http::HeaderValue::from_str(&meta) {
-        response
-            .headers_mut()
-            .insert("x-headless-chicken-screenshot", value);
+    if let Ok(value) = axum::http::HeaderValue::from_str(about) {
+        response.headers_mut().insert(header, value);
     }
-    Ok(response)
+    response
+}
+
+/// Request body for `/v1/pdf`.
+#[derive(Debug, Deserialize)]
+pub struct PdfBody {
+    /// URL to save.
+    pub url: String,
+    /// Paper, margins, layout width and JavaScript settings.
+    #[serde(flatten)]
+    pub options: PdfRequest,
+}
+
+/// Responds with `application/pdf`; metadata is in an `x-headless-chicken-pdf`
+/// header as JSON.
+async fn pdf(
+    State(browser): State<Browser>,
+    Json(req): Json<PdfBody>,
+) -> Result<Response, ApiError> {
+    let made = browser.pdf(&req.url, &req.options).await?;
+    let about = serde_json::to_string(&made).unwrap_or_default();
+    Ok(file(
+        "application/pdf",
+        made.pdf,
+        "x-headless-chicken-pdf",
+        &about,
+    ))
 }
 
 /// Request body for `/v1/stream`.
@@ -915,6 +976,87 @@ mod tests {
         let bad = json!({ "url": server.url("/ticker").as_str(), "interval_ms": 1 });
         let response = app.oneshot(request(bad)).await.unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn progress_is_reported_line_by_line() {
+        let server = FixtureServer::start().await;
+        let app = app();
+        let lines = async |uri: &str, url: &str| {
+            let request = Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .header("accept", "application/x-ndjson")
+                .body(Body::from(json!({ "url": url }).to_string()))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.headers()["content-type"], "application/x-ndjson");
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let text = String::from_utf8(bytes.to_vec()).unwrap();
+            assert!(text.ends_with('\n'));
+            text.lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect::<Vec<serde_json::Value>>()
+        };
+        let page = server.url("/app");
+        let open = lines("/v1/open", page.as_str()).await;
+        assert_eq!(
+            open[..2],
+            [json!({"stage": "loading"}), json!({"stage": "running"})]
+        );
+        assert_eq!(open[2]["result"]["title"], "App ready");
+        assert_eq!(open.len(), 3);
+
+        let shot = lines("/v1/screenshot", page.as_str()).await;
+        assert_eq!(shot[2], json!({"stage": "drawing"}));
+        let result = &shot[3]["result"];
+        assert_eq!(result["screenshot"]["width"], 1280);
+        assert!(
+            result["png_base64"]
+                .as_str()
+                .unwrap()
+                .starts_with("iVBORw0KGgo")
+        );
+
+        let failed = lines("/v1/open", "nope").await;
+        assert_eq!(failed[0]["error"]["code"], "invalid_url");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn answers_only_with_the_token() {
+        let server = FixtureServer::start().await;
+        let options = ServerOptions {
+            token: Some("open sesame".to_owned()),
+            ..Default::default()
+        };
+        let app = router_with(Browser::new(BrowserConfig::default()).unwrap(), options);
+        let ask = async |uri: &str, authorization: &str| {
+            let body = json!({ "url": server.url("/article").as_str(), "paper": "a5" });
+            let request = Request::builder()
+                .method(if uri == "/health" { "GET" } else { "POST" })
+                .uri(uri)
+                .header("content-type", "application/json")
+                .header("authorization", authorization)
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            app.clone().oneshot(request).await.unwrap()
+        };
+        assert_eq!(ask("/health", "").await.status(), StatusCode::OK);
+        for wrong in ["", "open sesame", "Basic open sesame", "Bearer open"] {
+            let refused = ask("/v1/pdf", wrong).await;
+            assert_eq!(refused.status(), StatusCode::UNAUTHORIZED, "{wrong}");
+            assert_eq!(refused.headers()["www-authenticate"], "Bearer");
+        }
+        let response = ask("/v1/pdf", "bearer open sesame").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["content-type"], "application/pdf");
+        let about = response.headers()["x-headless-chicken-pdf"]
+            .to_str()
+            .unwrap();
+        assert!(about.contains("\"pages\":1"), "{about}");
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert!(bytes.starts_with(b"%PDF-"));
     }
 
     #[tokio::test]

@@ -6,12 +6,16 @@
 //!
 //! [`FetchConfig::block_private`]: crate::FetchConfig::block_private
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use hyper_util::client::legacy::connect::dns::{GaiResolver, Name};
+use tokio::sync::OnceCell;
 use tower_service::Service;
 use url::{Host, Url};
 
@@ -20,11 +24,54 @@ use url::{Host, Url};
 #[error("private address")]
 pub(crate) struct Blocked;
 
-/// The system resolver, optionally without private addresses.
+/// How long the addresses of a host are used again. The system does not say
+/// how long they are valid.
+const REMEMBERED: Duration = Duration::from_secs(30);
+/// Hosts remembered; past this many, all are forgotten.
+const MAX_HOSTS: usize = 1024;
+
+/// Addresses of a host, filled in by the first request that needs them.
+struct Lookup {
+    started: Instant,
+    found: Arc<OnceCell<Vec<SocketAddr>>>,
+}
+
+/// The system resolver, optionally without private addresses. A page can
+/// open dozens of connections to a host at once; they share one lookup.
 #[derive(Clone)]
 pub(crate) struct Resolver {
-    pub(crate) system: GaiResolver,
-    pub(crate) block_private: bool,
+    system: GaiResolver,
+    block_private: bool,
+    known: Arc<Mutex<HashMap<String, Lookup>>>,
+}
+
+impl Resolver {
+    pub(crate) fn new(block_private: bool) -> Self {
+        Self {
+            system: GaiResolver::new(),
+            block_private,
+            known: Arc::default(),
+        }
+    }
+
+    fn lookup(&self, name: &Name) -> Arc<OnceCell<Vec<SocketAddr>>> {
+        let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(lookup) = known.get(name.as_str())
+            && lookup.started.elapsed() < REMEMBERED
+        {
+            return Arc::clone(&lookup.found);
+        }
+        if known.len() >= MAX_HOSTS {
+            known.clear();
+        }
+        let found = Arc::default();
+        let lookup = Lookup {
+            started: Instant::now(),
+            found: Arc::clone(&found),
+        };
+        known.insert(name.as_str().to_owned(), lookup);
+        found
+    }
 }
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -39,10 +86,15 @@ impl Service<Name> for Resolver {
     }
 
     fn call(&mut self, name: Name) -> Self::Future {
-        let lookup = self.system.call(name);
+        let lookup = self.lookup(&name);
+        let mut system = self.system.clone();
         let block = self.block_private;
         Box::pin(async move {
-            let mut found: Vec<SocketAddr> = lookup.await?.collect();
+            // A failure is not kept: the next request asks again.
+            let found = lookup
+                .get_or_try_init(async || Ok::<_, BoxError>(system.call(name).await?.collect()))
+                .await?;
+            let mut found = found.clone();
             let any = !found.is_empty();
             found.retain(|addr| !block || is_public(addr.ip()));
             if any && found.is_empty() {
@@ -51,6 +103,21 @@ impl Service<Name> for Resolver {
             Ok(found.into_iter())
         })
     }
+}
+
+/// Ports of services that are not websites, from the Fetch standard. Browsers
+/// refuse them, as a request can look like a command to a mail server.
+const BAD_PORTS: &[u16] = &[
+    0, 1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101,
+    102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179, 389, 427,
+    465, 512, 513, 514, 515, 526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990,
+    993, 995, 1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667,
+    6668, 6669, 6679, 6697, 10080,
+];
+
+/// The port of `url`, when browsers do not connect to it.
+pub(crate) fn bad_port(url: &Url) -> Option<u16> {
+    url.port().filter(|port| BAD_PORTS.contains(port))
 }
 
 /// True when the URL names a private address directly. The connector never
@@ -113,6 +180,26 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[tokio::test]
+    async fn requests_at_once_share_one_lookup() {
+        let mut resolver = Resolver::new(false);
+        let name = || "localhost".parse::<Name>().unwrap();
+        let (a, b) = tokio::join!(resolver.clone().call(name()), resolver.call(name()));
+        assert!(a.unwrap().eq(b.unwrap()));
+        assert_eq!(resolver.known.lock().unwrap().len(), 1);
+        assert!(resolver.lookup(&name()).initialized());
+
+        let missing = || "missing.invalid".parse::<Name>().unwrap();
+        assert!(resolver.call(missing()).await.is_err());
+        assert!(!resolver.lookup(&missing()).initialized());
+
+        let mut guarded = Resolver::new(true);
+        for _ in 0..2 {
+            let err = guarded.call(name()).await.unwrap_err();
+            assert!(err.is::<Blocked>());
+        }
+    }
 
     #[test]
     fn private_and_special_addresses_are_not_public() {

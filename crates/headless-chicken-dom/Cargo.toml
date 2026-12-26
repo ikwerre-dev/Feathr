@@ -9,6 +9,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+base64.workspace = true
 cssparser.workspace = true
 html5ever.workspace = true
 memchr.workspace = true

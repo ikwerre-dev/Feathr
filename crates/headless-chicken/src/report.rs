@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use headless_chicken_dom::{Document, DomError, ElementData, Link, MAX_SELECTED_BYTES};
+use headless_chicken_dom::{
+    Document, DomError, ElementData, Link, MAX_SELECTED_BYTES, Metadata, Table,
+};
 use headless_chicken_js::{JsReport, Wait};
 use headless_chicken_signature::Signature;
 use serde::{Deserialize, Serialize};
@@ -19,9 +21,22 @@ pub struct Extract {
     pub links: bool,
     /// Include the page's visible text.
     pub text: bool,
+    /// Include the page's HTML as it is after its scripts ran.
+    pub html: bool,
+    /// Include the page as Markdown.
+    pub markdown: bool,
+    /// Include every table as rows of text.
+    pub tables: bool,
+    /// Include what the page says about itself: description, social media
+    /// cards, icons, structured data.
+    pub metadata: bool,
     /// Run JavaScript for this page; `None` uses the browser default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub js: Option<bool>,
+    /// Skip files from well-known ad and tracking hosts; `None` uses the
+    /// browser default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block_trackers: Option<bool>,
     /// How long to let the page run: `wait_until`, `wait_for`, `wait_ms`.
     #[serde(flatten)]
     pub wait: Wait,
@@ -80,6 +95,18 @@ pub struct PageReport {
     /// Visible text, when requested.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// The HTML, when requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html: Option<String>,
+    /// The page as Markdown, when requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub markdown: Option<String>,
+    /// The tables, when requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tables: Option<Vec<Table>>,
+    /// What the page says about itself, when requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Metadata>,
     /// A known plan for this kind of page, if the plan cache had one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan: Option<PlanMatch>,
@@ -97,6 +124,51 @@ pub struct PageReport {
     pub timings: Timings,
 }
 
+/// How to turn a page into a PDF document.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PdfRequest {
+    /// Paper, margins and layout width.
+    #[serde(flatten)]
+    pub render: headless_chicken_render::PdfOptions,
+    /// Run JavaScript first; `None` uses the browser default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub js: Option<bool>,
+    /// Skip files from well-known ad and tracking hosts; `None` uses the
+    /// browser default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block_trackers: Option<bool>,
+    /// How long to let the page run first.
+    #[serde(flatten)]
+    pub wait: Wait,
+}
+
+/// A page as a PDF document.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PdfResult {
+    /// URL that was requested.
+    pub url: String,
+    /// URL after redirects.
+    pub final_url: String,
+    /// HTTP status.
+    pub status: u16,
+    /// Document title.
+    pub title: Option<String>,
+    /// Number of pages.
+    pub pages: usize,
+    /// Subresources loaded for the render.
+    pub resources_loaded: usize,
+    /// Subresources that failed or were skipped.
+    pub resources_failed: usize,
+    /// Size of the document in bytes.
+    pub bytes: usize,
+    /// Wall-clock time, in milliseconds.
+    pub total_ms: f64,
+    /// The document. Not part of the JSON form.
+    #[serde(skip)]
+    pub pdf: Vec<u8>,
+}
+
 /// What to capture in a screenshot.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -107,6 +179,10 @@ pub struct ScreenshotOptions {
     /// Run JavaScript before rendering; `None` uses the browser default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub js: Option<bool>,
+    /// Skip files from well-known ad and tracking hosts; `None` uses the
+    /// browser default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block_trackers: Option<bool>,
     /// How long to let the page run before rendering.
     #[serde(flatten)]
     pub wait: Wait,

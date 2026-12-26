@@ -9,18 +9,22 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+base64.workspace = true
 brotli-decompressor.workspace = true
 bytes.workspace = true
 flate2.workspace = true
+futures-util.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 httpdate.workspace = true
 hyper.workspace = true
 hyper-rustls.workspace = true
 hyper-util.workspace = true
+psl.workspace = true
 rustls.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-tungstenite.workspace = true
 tower-service = "0.3.3"
 url.workspace = true
 webpki-roots.workspace = true

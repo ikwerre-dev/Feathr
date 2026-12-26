@@ -1,14 +1,25 @@
 //! Loads what pages ask for: scripts, `fetch` calls, stylesheets, images.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
+use headless_chicken_dom::{Change, Geometry, NodeId};
 use headless_chicken_dom::{Document, Limits};
-use headless_chicken_js::{PageRequest, PageResponse, ResourceLoader};
-use headless_chicken_net::{FetchError, Fetcher, RawResponse};
+use headless_chicken_js::{
+    JsConfig, PageEvent, PageLayout, PageRequest, PageResponse, Painter, ResourceLoader,
+    TextExtent, Viewport,
+};
+use headless_chicken_net::{Connection, CookieJar, FetchError, RawResponse, Said};
+use headless_chicken_render::{LiveLayout, RenderOptions};
 use tokio::runtime::Handle;
+use tokio::sync::{Notify, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::Instant;
 use url::Url;
+
+use crate::stop::Stop;
+use crate::traffic::{FileKind, Line};
 
 /// Most downloads started ahead of time for one page.
 const MAX_PRELOADS: usize = 96;
@@ -29,21 +40,22 @@ const DRAWN: Limits = Limits {
 /// Downloads started before anything asked for them, so files the page is
 /// known to need arrive in parallel. Dropping it cancels the rest.
 pub(crate) struct Preloads {
-    fetcher: Fetcher,
+    line: Line,
     runtime: Handle,
     tasks: HashMap<String, JoinHandle<Result<RawResponse, FetchError>>>,
 }
 
 impl Preloads {
-    pub(crate) fn new(fetcher: Fetcher, runtime: Handle) -> Self {
+    pub(crate) fn new(line: impl Into<Line>, runtime: Handle) -> Self {
         Self {
-            fetcher: fetcher.with_budget(MAX_PAGE_BYTES),
+            line: line.into().with_budget(MAX_PAGE_BYTES),
             runtime,
             tasks: HashMap::new(),
         }
     }
 
-    pub(crate) fn start(&mut self, urls: impl IntoIterator<Item = Url>) {
+    /// Starts downloads. Without a kind, addresses tell what a file is.
+    pub(crate) fn start(&mut self, urls: impl IntoIterator<Item = Url>, kind: Option<FileKind>) {
         for url in urls {
             if self.tasks.len() >= MAX_PRELOADS {
                 return;
@@ -51,21 +63,25 @@ impl Preloads {
             if !matches!(url.scheme(), "http" | "https") || self.tasks.contains_key(url.as_str()) {
                 continue;
             }
-            let fetcher = self.fetcher.clone();
+            let line = self.line.clone();
             let key = url.to_string();
             let task = self
                 .runtime
-                .spawn(async move { fetcher.get_bytes(&url).await });
+                .spawn(async move { line.get(&url, kind).await });
             self.tasks.insert(key, task);
         }
     }
 
     /// The download of `url`: the one already started, or a new one.
-    fn take(&mut self, url: &Url) -> JoinHandle<Result<RawResponse, FetchError>> {
+    fn take(
+        &mut self,
+        url: &Url,
+        kind: Option<FileKind>,
+    ) -> JoinHandle<Result<RawResponse, FetchError>> {
         self.tasks.remove(url.as_str()).unwrap_or_else(|| {
-            let (fetcher, url) = (self.fetcher.clone(), url.clone());
+            let (line, url) = (self.line.clone(), url.clone());
             self.runtime
-                .spawn(async move { fetcher.get_bytes(&url).await })
+                .spawn(async move { line.get(&url, kind).await })
         })
     }
 }
@@ -146,61 +162,107 @@ pub(crate) fn render_html(doc: &Document) -> String {
     copy.to_drawable_html(DRAWN)
 }
 
+type Hearing = mpsc::Sender<(u32, Said)>;
+
 /// Loads page subresources from the JavaScript thread by blocking on the
 /// shared async fetcher.
 pub(crate) struct NetLoader {
     preloads: Preloads,
+    page: Option<Url>,
+    jar: CookieJar,
     requests: JoinSet<(u32, Result<PageResponse, String>)>,
+    /// Open connections by id: how to talk to them, and what stops them.
+    connections: HashMap<u32, (mpsc::Sender<Said>, tokio::task::AbortHandle)>,
+    /// What they say.
+    heard: (Hearing, mpsc::Receiver<(u32, Said)>),
+    /// Longest wait for one script.
+    patience: Duration,
+    stop: Stop,
+    /// Ends [`ResourceLoader::next`] early.
+    waker: Option<Arc<Notify>>,
 }
 
 impl NetLoader {
     /// A loader for `doc` that starts downloading its scripts right away.
-    pub(crate) fn new(fetcher: Fetcher, runtime: Handle, doc: &Document, limit: usize) -> Self {
-        let mut preloads = Preloads::new(fetcher, runtime);
+    /// `jar` holds the cookies of the page's requests.
+    pub(crate) fn new(
+        line: impl Into<Line>,
+        runtime: Handle,
+        doc: &Document,
+        config: &JsConfig,
+        stop: Stop,
+        jar: CookieJar,
+    ) -> Self {
+        let mut preloads = Preloads::new(line, runtime);
         let scripts = headless_chicken_js::script_urls(doc);
-        preloads.start(scripts.into_iter().take(limit));
+        let scripts = scripts.into_iter().take(config.max_loads);
+        preloads.start(scripts, Some(FileKind::Script));
         Self {
             preloads,
+            page: doc.base_url().cloned(),
+            jar,
             requests: JoinSet::new(),
+            connections: HashMap::new(),
+            heard: mpsc::channel(64),
+            patience: config.request_patience,
+            stop,
+            waker: None,
         }
+    }
+
+    /// Lets `waker` end a wait for news.
+    pub(crate) fn woken_by(mut self, waker: Arc<Notify>) -> Self {
+        self.waker = Some(waker);
+        self
     }
 }
 
 impl ResourceLoader for NetLoader {
+    fn is_here(&self, url: &Url) -> bool {
+        let task = self.preloads.tasks.get(url.as_str());
+        task.is_none_or(|task| task.is_finished())
+    }
+
     fn load(&mut self, url: &Url) -> Result<(u16, String), String> {
-        let task = self.preloads.take(url);
-        match self.preloads.runtime.block_on(task) {
-            Ok(Ok(raw)) => {
-                let response = raw.into_text();
-                Ok((response.status, response.body))
-            }
-            Ok(Err(err)) => Err(err.to_string()),
-            Err(err) => Err(err.to_string()),
-        }
+        let task = self.preloads.take(url, Some(FileKind::Script));
+        let deadline = Instant::now() + self.patience;
+        let raw = self
+            .preloads
+            .runtime
+            .block_on(finish_by(task, deadline, &mut self.stop))?
+            .into_text();
+        Ok((raw.status, raw.body))
     }
 
     fn prefetch(&mut self, urls: &[Url]) {
-        self.preloads.start(urls.iter().cloned());
+        self.preloads
+            .start(urls.iter().cloned(), Some(FileKind::Script));
     }
 
     fn renew(&mut self) {
-        self.preloads.fetcher = self.preloads.fetcher.with_budget(MAX_PAGE_BYTES);
+        self.preloads.line = self.preloads.line.with_budget(MAX_PAGE_BYTES);
     }
 
     fn start(&mut self, id: u32, request: &PageRequest) -> bool {
-        let fetcher = self.preloads.fetcher.clone();
+        let line = self.preloads.line.clone();
         let request = request.clone();
+        let page = self.page.clone().unwrap_or_else(|| request.url.clone());
+        let jar = self.jar.clone();
         self.requests.spawn_on(
             async move {
-                let result = fetcher
-                    .get_with_headers(&request.url, &request.headers)
-                    .await
-                    .map(|r| PageResponse {
-                        status: r.status,
-                        body: r.body,
-                        content_type: r.content_type,
+                let url = request.url.clone();
+                let result = if request.image {
+                    let image = line.get(&url, Some(FileKind::Image)).await;
+                    image.map(|image| PageResponse {
+                        status: image.status,
+                        body: image.body,
+                        headers: Vec::new(),
+                        url: None,
                     })
-                    .map_err(|err| format!("{}: {err}", request.url));
+                } else {
+                    line.call(&page, request, &jar).await.map(answer)
+                };
+                let result = result.map_err(|err| format!("{url}: {err}"));
                 (id, result)
             },
             &self.preloads.runtime,
@@ -208,13 +270,107 @@ impl ResourceLoader for NetLoader {
         true
     }
 
-    fn next(&mut self, timeout: Duration) -> Option<(u32, Result<PageResponse, String>)> {
+    fn connect(&mut self, id: u32, url: &Url, protocols: Vec<String>) -> bool {
+        let connection = Connection {
+            url: url.clone(),
+            page: self.page.clone().unwrap_or_else(|| url.clone()),
+            protocols,
+            jar: Some(self.jar.clone()),
+        };
+        let fetcher = self.preloads.line.fetcher.clone();
+        let (say, said) = mpsc::channel(256);
+        let (hear, mut hearing) = mpsc::channel(1);
+        let heard = self.heard.0.clone();
+        let task = self.preloads.runtime.spawn(async move {
+            let pass_on = async {
+                while let Some(event) = hearing.recv().await {
+                    if heard.send((id, event)).await.is_err() {
+                        return;
+                    }
+                }
+            };
+            tokio::join!(fetcher.connect(connection, said, hear), pass_on);
+        });
+        self.connections.insert(id, (say, task.abort_handle()));
+        true
+    }
+
+    fn say(&mut self, id: u32, event: PageEvent) {
+        let said = match event {
+            PageEvent::Text(text) => Said::Text(text),
+            PageEvent::Bytes(bytes) => Said::Bytes(bytes),
+            PageEvent::Closed { code, reason } => Said::Closed { code, reason },
+            PageEvent::Answer(_) | PageEvent::Open(_) => return,
+        };
+        if let Some((say, task)) = self.connections.get(&id) {
+            // A server that reads nothing while the page keeps sending.
+            if matches!(say.try_send(said), Err(mpsc::error::TrySendError::Full(_))) {
+                task.abort();
+                self.connections.remove(&id);
+            }
+        }
+    }
+
+    fn layout(&mut self, viewport: Viewport) -> Option<Box<dyn PageLayout>> {
+        let options = RenderOptions {
+            width: viewport.width,
+            height: viewport.height,
+            ..RenderOptions::default()
+        };
+        Some(Box::new(NetLayout {
+            layout: LiveLayout::new(self.page.as_ref(), &options),
+            line: self.preloads.line.clone(),
+            runtime: self.preloads.runtime.clone(),
+            stop: self.stop.clone(),
+            wanted: Vec::new(),
+        }))
+    }
+
+    fn painter(&mut self) -> Option<Box<dyn Painter>> {
+        Some(Box::new(PagePainter(
+            headless_chicken_render::Painter::new(),
+        )))
+    }
+
+    fn cookies(&mut self) -> Option<String> {
+        let page = self.page.as_ref()?;
+        Some(self.jar.visible_to_scripts(page))
+    }
+
+    fn set_cookie(&mut self, cookie: &str) -> bool {
+        if let Some(page) = &self.page {
+            self.jar.store_from_script(page, cookie);
+        }
+        true
+    }
+
+    fn next(&mut self, timeout: Duration) -> Option<(u32, PageEvent)> {
         let requests = &mut self.requests;
-        self.preloads
-            .runtime
-            .block_on(async { tokio::time::timeout(timeout, requests.join_next()).await })
-            .ok()??
-            .ok()
+        let heard = &mut self.heard.1;
+        let waker = self.waker.clone();
+        let woken = async {
+            match &waker {
+                Some(waker) => waker.notified().await,
+                None => std::future::pending().await,
+            }
+        };
+        self.preloads.runtime.block_on(async {
+            tokio::select! {
+                Some(done) = requests.join_next() => {
+                    let (id, result) = done.ok()?;
+                    Some((id, PageEvent::Answer(result)))
+                }
+                Some((id, said)) = heard.recv() => Some((id, match said {
+                    Said::Open(protocol) => PageEvent::Open(protocol),
+                    Said::Text(text) => PageEvent::Text(text),
+                    Said::Bytes(bytes) => PageEvent::Bytes(bytes),
+                    Said::Closed { code, reason } => PageEvent::Closed { code, reason },
+                })),
+                () = tokio::time::sleep(timeout) => None,
+                () = woken => None,
+                () = self.stop.wait() => None,
+            }
+        })
     }
 
     fn cancel_pending(&mut self) {
@@ -224,25 +380,208 @@ impl ResourceLoader for NetLoader {
     }
 }
 
+/// Draws the pictures of a page.
+struct PagePainter(headless_chicken_render::Painter);
+
+impl Painter for PagePainter {
+    fn color(&mut self, css: &str) -> Option<[u8; 4]> {
+        headless_chicken_render::css_color(css)
+    }
+
+    fn make(&mut self, width: u32, height: u32) -> Option<u32> {
+        self.0.make(width, height)
+    }
+
+    fn decode(&mut self, file: Vec<u8>) -> Option<(u32, u32, u32)> {
+        self.0.decode(file)
+    }
+
+    fn discard(&mut self, id: u32) {
+        self.0.discard(id);
+    }
+
+    fn draw(
+        &mut self,
+        id: u32,
+        commands: &[f64],
+        texts: &[String],
+        deadline: std::time::Instant,
+    ) -> bool {
+        self.0.draw(id, commands, texts, deadline)
+    }
+
+    fn measure(&mut self, font: &str, text: &str) -> TextExtent {
+        let size = self.0.measure(font, text);
+        [
+            size.width,
+            size.letters_above,
+            size.letters_below,
+            size.ascent,
+            size.descent,
+        ]
+    }
+
+    fn read(&mut self, id: u32, x: i32, y: i32, width: u32, height: u32) -> Option<Vec<u8>> {
+        self.0.read(id, x, y, width, height)
+    }
+
+    fn write(&mut self, id: u32, x: i32, y: i32, width: u32, pixels: Vec<u8>) {
+        self.0.write(id, x, y, width, pixels);
+    }
+
+    fn encode(&mut self, id: u32, kind: &str, quality: f64) -> Option<(&'static str, Vec<u8>)> {
+        self.0.encode(id, kind, quality)
+    }
+}
+
+/// The layout scripts ask, with its stylesheets from the network.
+struct NetLayout {
+    layout: LiveLayout,
+    line: Line,
+    runtime: Handle,
+    stop: Stop,
+    wanted: Vec<Url>,
+}
+
+/// How deep stylesheets may import each other.
+const MAX_IMPORT_DEPTH: usize = 6;
+
+impl PageLayout for NetLayout {
+    fn apply(&mut self, changes: Vec<Change>, patience: Duration) -> bool {
+        self.wanted = self.layout.apply(changes, patience);
+        !self.wanted.is_empty()
+    }
+
+    fn load(&mut self, patience: Duration) {
+        let until = Instant::now() + patience;
+        for _ in 0..MAX_IMPORT_DEPTH {
+            if self.wanted.is_empty() {
+                return;
+            }
+            let tasks: Vec<_> = std::mem::take(&mut self.wanted)
+                .into_iter()
+                .map(|url| {
+                    let line = self.line.clone();
+                    let kind = Some(FileKind::Stylesheet);
+                    self.runtime
+                        .spawn(async move { line.get(&url, kind).await })
+                })
+                .collect();
+            let sheets = self.runtime.block_on(async {
+                let mut sheets = Vec::with_capacity(tasks.len());
+                for mut task in tasks {
+                    let result = tokio::select! {
+                        result = &mut task => match result {
+                            Ok(Ok(sheet)) if sheet.status < 400 => Ok(sheet.body),
+                            Ok(Ok(sheet)) => Err(format!("HTTP {}", sheet.status)),
+                            Ok(Err(err)) => Err(err.to_string()),
+                            Err(_) => Err("failed".to_owned()),
+                        },
+                        () = tokio::time::sleep_until(until) => Err("too slow".to_owned()),
+                        () = self.stop.wait() => Err("cancelled".to_owned()),
+                    };
+                    task.abort();
+                    sheets.push(result);
+                }
+                sheets
+            });
+            self.wanted = self.layout.deliver(sheets, patience);
+        }
+    }
+
+    fn geometry(&mut self, id: NodeId, patience: Duration) -> Option<Geometry> {
+        self.layout.geometry(id, patience)
+    }
+
+    fn style(&mut self, id: NodeId, property: String, patience: Duration) -> Option<String> {
+        self.layout.style(id, property, patience)
+    }
+
+    fn element_at(&mut self, x: f64, y: f64, patience: Duration) -> Option<NodeId> {
+        self.layout.element_at(x, y, patience)
+    }
+
+    fn scroll(&mut self, id: NodeId, x: f64, y: f64, patience: Duration) {
+        self.layout.scroll(id, x, y, patience);
+    }
+
+    fn supports(&mut self, condition: String, patience: Duration) -> bool {
+        self.layout.supports(condition, patience)
+    }
+}
+
+impl Drop for NetLoader {
+    fn drop(&mut self) {
+        for (_, task) in self.connections.values() {
+            task.abort();
+        }
+    }
+}
+
+/// An answer the way scripts get it.
+fn answer(raw: RawResponse) -> PageResponse {
+    let mut headers = raw.headers;
+    if headers.is_empty()
+        && let Some(kind) = raw.content_type
+    {
+        headers.push(("content-type".to_owned(), kind));
+    }
+    // They describe what was sent, not the unpacked body.
+    headers.retain(|(name, _)| name != "content-encoding" && name != "content-length");
+    PageResponse {
+        status: raw.status,
+        body: raw.body,
+        headers,
+        url: Some(raw.url),
+    }
+}
+
+/// Waits for a download, and drops it when it is not done by `deadline` or
+/// nobody needs it any more.
+async fn finish_by(
+    mut task: JoinHandle<Result<RawResponse, FetchError>>,
+    deadline: Instant,
+    stop: &mut Stop,
+) -> Result<RawResponse, String> {
+    let reason = tokio::select! {
+        done = &mut task => return match done {
+            Ok(result) => result.map_err(|err| err.to_string()),
+            Err(err) => Err(err.to_string()),
+        },
+        () = tokio::time::sleep_until(deadline) => "no answer in time",
+        () = stop.wait() => "cancelled",
+    };
+    task.abort();
+    Err(reason.to_owned())
+}
+
 /// Loads screenshot subresources concurrently from the rendering thread.
 pub(crate) struct BatchFetcher {
     pub(crate) preloads: std::sync::Mutex<Preloads>,
+    /// Longest wait for one batch; a picture is drawn without the rest.
+    pub(crate) patience: Duration,
+    pub(crate) stop: Stop,
 }
 
 impl headless_chicken_render::ResourceFetcher for BatchFetcher {
+    fn cancelled(&self) -> bool {
+        self.stop.is_set()
+    }
+
     fn fetch(&self, urls: &[Url]) -> Vec<Result<Vec<u8>, String>> {
         let Ok(mut preloads) = self.preloads.lock() else {
             return urls.iter().map(|_| Err("not loaded".to_owned())).collect();
         };
-        let tasks: Vec<_> = urls.iter().map(|url| preloads.take(url)).collect();
+        let tasks: Vec<_> = urls.iter().map(|url| preloads.take(url, None)).collect();
+        let deadline = Instant::now() + self.patience;
+        let mut stop = self.stop.clone();
         preloads.runtime.block_on(async {
             let mut results = Vec::with_capacity(tasks.len());
             for task in tasks {
-                results.push(match task.await {
-                    Ok(Ok(r)) if r.status < 400 => Ok(r.body),
-                    Ok(Ok(r)) => Err(format!("HTTP {}", r.status)),
-                    Ok(Err(err)) => Err(err.to_string()),
-                    Err(err) => Err(err.to_string()),
+                results.push(match finish_by(task, deadline, &mut stop).await {
+                    Ok(r) if r.status < 400 => Ok(r.body),
+                    Ok(r) => Err(format!("HTTP {}", r.status)),
+                    Err(err) => Err(err),
                 });
             }
             results

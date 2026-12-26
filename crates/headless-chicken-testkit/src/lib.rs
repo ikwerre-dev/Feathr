@@ -11,10 +11,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
+use axum::extract::ws::{Message, WebSocketUpgrade};
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Redirect};
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use tokio::task::JoinHandle;
 use url::Url;
 
@@ -47,9 +48,14 @@ impl FixtureServer {
         let hits = Arc::new(Hits::default());
         let server_hits = Arc::clone(&hits);
         let handle = tokio::spawn(async move {
-            axum::serve(listener, routes().merge(cache_routes(server_hits)))
-                .await
-                .expect("fixture server");
+            axum::serve(
+                listener,
+                routes()
+                    .merge(talking_routes())
+                    .merge(cache_routes(server_hits)),
+            )
+            .await
+            .expect("fixture server");
         });
         Self { addr, handle, hits }
     }
@@ -152,6 +158,17 @@ fn routes() -> Router {
             get(|| async {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 html("<p>slow</p>".into())
+            }),
+        )
+        .route(
+            "/busy",
+            get(|| async { html("<script>for (;;) {}</script>".to_owned()) }),
+        )
+        .route(
+            "/slow-files",
+            get(|| async {
+                html("<title>Slow files</title><script src=/slow></script><img src=/slow>\
+                    <script>document.title += ' shown'</script>".to_owned())
             }),
         )
         .route(
@@ -273,6 +290,7 @@ fn interactive_routes() -> Router {
             }),
         )
         .route("/app", get(|| async { html(APP_HTML.to_owned()) }))
+        .route("/tracked", get(|| async { html(TRACKED_HTML.to_owned()) }))
         .route(
             "/app/main.js",
             get(|| async { ([(header::CONTENT_TYPE, "text/javascript")], APP_MAIN_JS) }),
@@ -283,9 +301,115 @@ fn interactive_routes() -> Router {
         )
 }
 
+/// Routes that answer with what they were sent, for page scripts.
+fn talking_routes() -> Router {
+    Router::new()
+        // Any method; the answer describes the request.
+        .route("/echo", any(echo))
+        // The same, for pages of other origins that ask first.
+        .route(
+            "/shared-echo",
+            any(
+                |method: Method, headers: HeaderMap, body: String| async move {
+                    let allowed = [
+                        (
+                            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                            headers
+                                .get(header::ORIGIN)
+                                .cloned()
+                                .unwrap_or(HeaderValue::from_static("null")),
+                        ),
+                        (
+                            header::ACCESS_CONTROL_ALLOW_METHODS,
+                            HeaderValue::from_static("PUT"),
+                        ),
+                        (
+                            header::ACCESS_CONTROL_ALLOW_HEADERS,
+                            HeaderValue::from_static("x-asked"),
+                        ),
+                    ];
+                    (allowed, echo(method, headers, body).await)
+                },
+            ),
+        )
+        .route(
+            "/bytes",
+            post(|body: axum::body::Bytes| async move {
+                let turned: Vec<u8> = body.iter().rev().copied().collect();
+                ([(header::CONTENT_TYPE, "application/x-turned")], turned)
+            }),
+        )
+        // Sends back every message in upper case or reversed, and closes
+        // with 4001 when told "bye".
+        .route(
+            "/socket",
+            get(|upgrade: WebSocketUpgrade| async move {
+                upgrade
+                    .protocols(["loud"])
+                    .on_upgrade(|mut socket| async move {
+                        while let Some(Ok(message)) = socket.recv().await {
+                            let answer = match message {
+                                Message::Text(text) if text.as_str() == "bye" => {
+                                    Message::Close(Some(axum::extract::ws::CloseFrame {
+                                        code: 4001,
+                                        reason: "see you".into(),
+                                    }))
+                                }
+                                Message::Text(text) => Message::Text(text.to_uppercase().into()),
+                                Message::Binary(bytes) => {
+                                    Message::Binary(bytes.iter().rev().copied().collect())
+                                }
+                                _ => continue,
+                            };
+                            if socket.send(answer).await.is_err() {
+                                break;
+                            }
+                        }
+                    })
+            }),
+        )
+        .route(
+            "/events",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    "data: one\n\nevent: news\nid: 7\ndata: two\ndata: lines\n\n",
+                )
+            }),
+        )
+}
+
+async fn echo(method: Method, headers: HeaderMap, body: String) -> impl IntoResponse {
+    let get = |name: &str| {
+        let value = headers.get(name).and_then(|v| v.to_str().ok());
+        value.unwrap_or("-").to_owned()
+    };
+    let text = format!(
+        "{method} {} cookie={} asked={} {body}",
+        get("content-type"),
+        get("cookie"),
+        get("x-asked")
+    );
+    let cookies = [
+        (header::SET_COOKIE, "seen=1; Path=/"),
+        (header::SET_COOKIE, "hidden=1; Path=/; HttpOnly"),
+    ];
+    (
+        StatusCode::CREATED,
+        axum::response::AppendHeaders(cookies),
+        [("x-kind", "echo")],
+        text,
+    )
+}
+
 const LOGIN_HTML: &str = r#"<!doctype html><title>Sign in</title>
 <form method="post" action="/session"><label>User <input name="user"></label>
 <label>Password <input type="password" name="pass"></label><button>Sign in</button></form>"#;
+
+/// Loads a tag manager, then says whether it got one.
+const TRACKED_HTML: &str = r#"<!doctype html><p id="o">static</p>
+<script src="https://www.googletagmanager.com/gtag/js"></script>
+<script>document.getElementById("o").textContent = typeof gtag</script>"#;
 
 /// An app whose markup only exists after its ES modules run. Clicking "Load
 /// more" adds a row after a 15 s (virtual) delay, past the default horizon.

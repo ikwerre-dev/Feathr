@@ -85,6 +85,13 @@ for multi-process browsers add up every process and are upper bounds.
   `snapshot`, `screenshot`, `back`. Links and forms (GET and POST) navigate,
   with cookies kept for the session. Find elements by CSS or by visible text
   (`text=Sign in`).
+- **Puppeteer and Playwright.** `headless-chicken cdp` serves the Chrome
+  DevTools Protocol, so existing scripts can connect. What works and what does
+  not: [docs/CDP.md](docs/CDP.md).
+- **Data, not markup.** Pages as Markdown, clean HTML or text, tables as rows,
+  and metadata (description, Open Graph, JSON-LD), from one request.
+- **PDF.** Real text that can be searched and copied, links, an outline from the
+  headings, and page breaks that do not cut lines in half.
 - **Agents.** `headless-chicken mcp` serves the same steps as MCP tools, so Claude,
   Cursor and other agents can browse with Headless Chicken.
 - **Screenshots.** Native layout and painting (Stylo CSS, Taffy layout,
@@ -106,7 +113,8 @@ for multi-process browsers add up every process and are upper bounds.
 - **Safe defaults.** http/https only, timeouts, redirect and body-size limits
   (also after decompression), sandboxed scripts, and an API that only listens
   on localhost.
-- **Three ways in:** a Rust library, a CLI, and a JSON HTTP API.
+- **Five ways in:** a Rust library, a CLI, a JSON HTTP API, and clients for
+  [TypeScript](sdk/typescript) and [Python](sdk/python).
 
 ## Quick start
 
@@ -123,11 +131,18 @@ cargo build --release
 headless-chicken open <url> [-s <css>]... [--links] [--text] [--no-js]     # one page → JSON
 headless-chicken batch urls.txt -j 64 -s h1                                 # many pages → JSON lines
 headless-chicken screenshot <url> -o page.png [--full-page] [--scale 2]     # render to PNG
+headless-chicken markdown <url>                                           # also: html, text, links
+headless-chicken open <url> --tables --metadata                             # data as JSON
+headless-chicken eval <url> 'document.title'                                # run JavaScript in a page
+headless-chicken pdf <url> -o page.pdf [--paper letter] [--landscape]       # save as PDF
+headless-chicken screenshot <url> -o page.jpg --quality 80                  # JPEG instead of PNG
 headless-chicken screenshot <url> --mobile                                # as a phone sees it
+headless-chicken open <url> --text --block-trackers                         # skip ads and trackers
 headless-chicken stream <url> -i 2 -d 60 -o frames                          # watch it live
 headless-chicken run <url> '[{"action":"click","selector":"text=Next"}]'    # drive a page
 headless-chicken serve --addr 127.0.0.1:7070                                # HTTP API
 headless-chicken mcp                                                        # tools for AI agents
+headless-chicken cdp                                                        # for Puppeteer and Playwright
 ```
 
 `open`, `batch` and `screenshot` take `--wait-for <css>`,
@@ -189,6 +204,21 @@ Page scripts see the chosen size (`innerWidth`, `matchMedia`,
 `devicePixelRatio`). A `screenshot` step in a session resizes only the picture:
 the page's scripts have already run.
 
+#### Ads and trackers
+
+`--block-trackers` skips files from about 90 well-known hosts that only serve
+ads or watch visitors, so pages that use them load faster. It is off unless you
+ask, because a few pages wait for those files. API requests to `open`, `batch`,
+`screenshot` and `stream` can set `"block_trackers": true` themselves.
+
+#### Proxies
+
+`--proxy URL` sends requests through an `http://`, `https://` or `socks5://`
+proxy, with `name:password@` in the address if it needs one. `--no-proxy
+localhost,example.com` lists what to reach directly. A proxy decides itself
+which addresses it connects to, so it cannot be combined with
+`--block-private`.
+
 ### HTTP API
 
 ```bash
@@ -199,11 +229,12 @@ curl -s localhost:7070/v1/open -H 'content-type: application/json' \
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/health` | Liveness and version |
-| POST | `/v1/open` | `{url, selectors?, links?, text?, js?}` → page report |
+| POST | `/v1/open` | `{url, selectors?, links?, text?, html?, markdown?, tables?, metadata?, js?}` → page report |
 | POST | `/v1/batch` | `{urls[], selectors?, …}` → reports in order (max 1000) |
 | POST | `/v1/plans` | `{signature, plan}`: remember a page type |
 | GET | `/v1/plans/{structure}` | Read a stored plan |
-| POST | `/v1/screenshot` | `{url, width?, height?, full_page?, scale?, zoom?, mobile?, js?}` → `image/png` |
+| POST | `/v1/screenshot` | `{url, width?, height?, full_page?, scale?, zoom?, mobile?, format?, quality?, js?}` → `image/png`, or `image/jpeg` with `"format": "jpeg"` |
+| POST | `/v1/pdf` | `{url, paper?, size?, landscape?, margin?, width?, js?}` → `application/pdf` |
 | POST | `/v1/stream` | `{url, interval_ms?, duration_ms?, width?, …}` → a live view, one PNG per tick (`multipart/x-mixed-replace`; max 8 at once, 10 minutes each) |
 | POST | `/v1/run` | `{url, steps[], wait_for?, …}` → one result per step; screenshots as `png_base64` |
 | POST | `/v1/sessions` | `{url?, wait_for?, …}` → `{id}`: a live page (max 16, ended after 10 idle minutes) |
@@ -214,6 +245,8 @@ curl -s localhost:7070/v1/open -H 'content-type: application/json' \
 minute (a batch counts once per URL, a live view as five) and answers `429` with
 `Retry-After` past that. Add `--trust-proxy` behind a reverse proxy.
 `--live-per-day 30` gives each address 30 seconds of live view a day.
+`--token` (or `HEADLESS_CHICKEN_TOKEN`) asks for `Authorization: Bearer …` on
+every request except `/health` and the website.
 `--block-private` keeps callers out of localhost, your network and cloud
 metadata; a public server needs it.
 
@@ -225,8 +258,34 @@ the proxy. `RATE_LIMIT`, `LIVE_PER_DAY` and `CONCURRENCY` change the defaults.
 `/v1/open`, `/v1/batch` and `/v1/screenshot` also take `wait_for`,
 `wait_until` (`load` or `idle`) and `wait_ms`.
 
+With `Accept: application/x-ndjson`, `/v1/open` and `/v1/screenshot` answer one
+JSON object per line: `{"stage": "loading"}`, `running` and `drawing` as the page
+gets there, then `{"result": …}` or `{"error": …}`. The screenshot is in
+`png_base64`.
+
 Errors are JSON with a stable `code` (`invalid_url`, `invalid_selector`,
 `timeout`, `too_large`, `not_a_document`, …).
+
+### TypeScript and Python
+
+```ts
+import { launch } from "headless-chicken";
+
+const browser = await launch(); // or connect("http://127.0.0.1:7070")
+console.log((await browser.open("https://example.com", { markdown: true })).markdown);
+await browser.close();
+```
+
+```python
+from headless_chicken import launch
+
+with launch() as browser:
+    print(browser.open("https://example.com", markdown=True)["markdown"])
+```
+
+Both start the program for you or connect to a running server, and neither has
+dependencies. They are not on npm or PyPI yet: see
+[sdk/typescript](sdk/typescript) and [sdk/python](sdk/python).
 
 ### Rust
 
@@ -269,11 +328,13 @@ make frontend   # terminal 2: http://localhost:5173 (demo: /demo.html)
 | **0.2** ✅ | JavaScript (QuickJS), DOM bindings, virtual-time event loop |
 | **0.3** ✅ | Native rendering and full-page screenshots |
 | **0.4** ✅ | Interaction: click, type, forms, cookies, navigation, sessions, MCP |
-| 0.5 | Import maps, more Web APIs, images in more formats |
-| 0.6 | CDP compatibility so Puppeteer/Playwright scripts can connect |
-| 0.7 | Official TypeScript and Python SDKs |
+| **0.5** ✅ | Import maps, more Web APIs, JPEG and PDF |
+| **0.6** ✅ | CDP compatibility so Puppeteer/Playwright scripts can connect |
+| **0.7** ✅ | Official TypeScript and Python SDKs |
+| 0.8 | AVIF images, packages on npm and PyPI, Windows |
 
 How it is built: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Puppeteer and Playwright: [docs/CDP.md](docs/CDP.md).
 
 ## Contributing
 

@@ -949,13 +949,13 @@ fn probe_prelude_eval() {
             Document::parse("<body></body>", None),
             Box::new(NoNetwork),
             &JsConfig::default(),
-            Rc::new(Cell::new(Instant::now() + Duration::from_secs(3))),
+            Rc::new(Budget::new(Duration::from_secs(3))),
         )));
         let rt = Runtime::new().unwrap();
         let ctx = Context::full(&rt).unwrap();
         ctx.with(|ctx| {
             let t = Instant::now();
-            bindings::install(&ctx, Rc::clone(&state)).unwrap();
+            bindings::install(&ctx, Rc::clone(&state), Rc::new(|| false)).unwrap();
             install.push(t.elapsed().as_micros());
             let t = Instant::now();
             prelude_cache::evaluate(&ctx, prelude_cache::Chunk::Prelude).unwrap();
@@ -1125,16 +1125,17 @@ impl ResourceLoader for SlowLoader {
         self.waiting.push((id, request.clone()));
         true
     }
-    fn next(&mut self, _: Duration) -> Option<(u32, Result<PageResponse, String>)> {
+    fn next(&mut self, _: Duration) -> Option<(u32, PageEvent)> {
         std::thread::sleep(self.delay);
         let (id, request) = self.waiting.pop()?;
         let headers: Vec<_> = request.headers.iter().map(|(k, _)| k.as_str()).collect();
         let response = PageResponse {
             status: 200,
-            body: format!("{}{}", request.url.path(), headers.join(",")),
-            content_type: Some("text/x-test".into()),
+            body: format!("{}{}", request.url.path(), headers.join(",")).into_bytes(),
+            headers: vec![("content-type".into(), "text/x-test".into())],
+            url: None,
         };
-        Some((id, Ok(response)))
+        Some((id, PageEvent::Answer(Ok(response))))
     }
 }
 
@@ -1160,7 +1161,7 @@ fn requests_overlap_and_network_waits_are_not_script_time() {
         &config,
     );
     let lines: Vec<_> = report.console.iter().map(|l| l.text.as_str()).collect();
-    assert_eq!(lines, ["/2 text/x-test", "/1rsc text/x-test", "timeout"]);
+    assert_eq!(lines, ["/2rsc text/x-test", "/1rsc text/x-test", "timeout"]);
     assert!(!report.timed_out);
     assert_eq!(report.network_loads, 4);
 }
@@ -1199,7 +1200,7 @@ impl ResourceLoader for TimeoutThenOkLoader {
         self.queued.push((id, req.url.path().to_owned()));
         true
     }
-    fn next(&mut self, _: Duration) -> Option<(u32, Result<PageResponse, String>)> {
+    fn next(&mut self, _: Duration) -> Option<(u32, PageEvent)> {
         if !self.timed_out_once {
             self.timed_out_once = true;
             return None;
@@ -1207,11 +1208,11 @@ impl ResourceLoader for TimeoutThenOkLoader {
         let (id, path) = self.queued.remove(0);
         Some((
             id,
-            Ok(PageResponse {
+            PageEvent::Answer(Ok(PageResponse {
                 status: 200,
-                body: path,
-                content_type: None,
-            }),
+                body: path.into_bytes(),
+                ..PageResponse::default()
+            })),
         ))
     }
     fn cancel_pending(&mut self) {
@@ -1260,4 +1261,942 @@ fn removing_a_once_listener_during_dispatch_preserves_other_listeners() {
     </script>"##);
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(report.console[0].text, "l1,l3,---,l1,l3");
+}
+
+#[test]
+fn slow_builtins_respect_the_budget() {
+    let big = r#"const a = "x".repeat(8e6), b = "x".repeat(8e6);"#;
+    let huge = "const n = (1n << 200000n) - 1n;";
+    let array = "const t = new Float64Array(4e6).map((_, i) => (i * 7919) % 1000003);";
+    let straight = "a === b;".repeat(20_000);
+    let scripts = [
+        format!("{big} for (;;) a === b;"),
+        format!("{big} for (;;) a < b;"),
+        format!("{big} for (;;) a.indexOf('y');"),
+        format!("{big} for (;;) a.toUpperCase();"),
+        format!("{big} {straight}"),
+        format!("{big} for (;;) (a + b)[3];"),
+        // One call that would take hours.
+        format!("{big} const y = 'x'.repeat(4e6) + 'y'; a.indexOf(y);"),
+        format!("{big} const y = 'x'.repeat(4e6) + 'y'; a.replaceAll(y, 'z');"),
+        format!("{big} const y = 'x'.repeat(4e6) + 'y'; a.split(y);"),
+        format!("{big} const y = 'x'.repeat(4e6) + 'y'; a.lastIndexOf(y);"),
+        format!("{big} Array.from({{ length: 1e5 }}, (_, i) => i % 2 ? a : b).sort();"),
+        format!("{big} Array(1e5).fill(a).indexOf(b + 'y'); for (;;) [a].includes(b);"),
+        format!("{huge} for (;;) n * n;"),
+        format!("{huge} for (;;) n / 12345678901234567890123n;"),
+        format!("{huge} for (;;) String(n);"),
+        format!("{huge} const s = '9'.repeat(5e4); for (;;) BigInt(s);"),
+        format!("{array} for (;;) t.slice().sort();"),
+    ];
+    let config = JsConfig {
+        time_budget: Duration::from_millis(300),
+        ..JsConfig::default()
+    };
+    for script in scripts {
+        let started = std::time::Instant::now();
+        let html = format!("<script>{{ {script} }}</script>");
+        let (_, report) = run_with(&html, Box::new(NoNetwork), &config);
+        let (took, name) = (started.elapsed(), &script[..script.len().min(130)]);
+        assert!(report.timed_out, "{name}: {:?}", report.errors);
+        assert!(took < Duration::from_secs(5), "{name}: {took:?}");
+    }
+}
+
+/// Accepts requests and never answers.
+struct SilentLoader;
+
+impl ResourceLoader for SilentLoader {
+    fn load(&mut self, _: &Url) -> Result<(u16, String), String> {
+        Err("unused".into())
+    }
+    fn start(&mut self, _: u32, _: &PageRequest) -> bool {
+        true
+    }
+    fn next(&mut self, timeout: Duration) -> Option<(u32, PageEvent)> {
+        std::thread::sleep(timeout);
+        None
+    }
+}
+
+#[test]
+fn pages_hear_about_requests_that_were_given_up() {
+    let config = JsConfig {
+        network_budget: Duration::from_millis(600),
+        request_patience: Duration::from_millis(50),
+        ..JsConfig::default()
+    };
+    let html = r#"<p id=a>loading</p><p id=b>loading</p><script>
+        fetch("/a").catch((e) => { a_.textContent = e.name; });
+        const a_ = document.getElementById("a"), x = new XMLHttpRequest();
+        x.onerror = () => { document.getElementById("b").textContent = "error"; };
+        x.open("GET", "/b");
+        x.send();
+    </script>"#;
+    let started = std::time::Instant::now();
+    let (doc, report) = run_with(html, Box::new(SilentLoader), &config);
+    assert!(started.elapsed() < Duration::from_millis(500));
+    assert_eq!(doc.select("#a").unwrap()[0].text, "TypeError");
+    assert_eq!(doc.select("#b").unwrap()[0].text, "error");
+    assert!(report.errors[0].contains("2 of the page's requests"));
+
+    // Someone waiting for an element gets the whole budget.
+    let started = std::time::Instant::now();
+    let wait = Wait {
+        wait_for: Some("#never".into()),
+        ..Wait::default()
+    };
+    let base = Url::parse("https://headless-chicken.test/").unwrap();
+    let doc = Document::parse(html, Some(&base));
+    run_page(doc, Box::new(SilentLoader), &config, &wait);
+    assert!(started.elapsed() >= Duration::from_millis(590));
+}
+
+#[test]
+fn data_urls_need_no_network() {
+    let (doc, report) = run(
+        r#"<script src="data:text/javascript,document.title='one'"></script>
+        <script src="data:text/javascript;base64,ZG9jdW1lbnQudGl0bGUrPScgdHdvJw=="></script><script>
+        fetch('data:application/json,{"n":3}').then(async (r) => {
+            const { n } = await r.json();
+            document.title += ` ${n} ${r.headers.get("content-type")}`;
+        });
+    </script>"#,
+    );
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(doc.title().as_deref(), Some("one two 3 application/json"));
+    assert_eq!(report.network_loads, 0);
+}
+
+/// Runs a page and returns what it logged, failing on errors.
+fn lines_of(html: &str) -> Vec<String> {
+    let (_, report) = run(html);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    report.console.into_iter().map(|line| line.text).collect()
+}
+
+#[test]
+fn parsing_html_elsewhere_leaves_the_page_alone() {
+    let (doc, report) = run(r##"<body><p id=mine>hi</p><script>
+        // What jQuery does to see whether it can parse HTML on its own.
+        const other = document.implementation.createHTMLDocument("<b>");
+        other.body.innerHTML = "<form></form><form></form>";
+        console.log(other.body.childNodes.length, other.title, other !== document, other.nodeType);
+        const parsed = new DOMParser().parseFromString("<head><title>T</title></head><body><i>x</i></body>", "text/html");
+        console.log(parsed.title, parsed.querySelector("i").textContent, parsed.body.contains(document.body));
+        const xml = new DOMParser().parseFromString("<svg><g></g></svg>", "image/svg+xml");
+        console.log(xml.documentElement.tagName, document.querySelectorAll("form,i,svg").length);
+    </script>"##);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let lines: Vec<_> = report.console.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(lines, ["2 <b> true 9", "T x false", "SVG 0"]);
+    assert!(doc.text().contains("hi"));
+}
+
+#[test]
+fn trees_are_walked_like_in_browsers() {
+    let lines = lines_of(
+        r##"<body><div id=r>a<!--c--><p>b<i>d</i></p><s><b>e</b></s></div><script>
+        const root = document.getElementById("r");
+        const walk = (w, step = "nextNode") => { const out = []; while (w[step]()) out.push(w.currentNode.nodeName + (w.currentNode.data ?? "")); return out.join(" "); };
+        console.log(walk(document.createTreeWalker(root)));
+        console.log(walk(document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_COMMENT)));
+        const noP = (n) => (n.nodeName === "P" ? NodeFilter.FILTER_REJECT : n.nodeName === "S" ? NodeFilter.FILTER_SKIP : NodeFilter.FILTER_ACCEPT);
+        const w = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, { acceptNode: noP });
+        console.log(walk(w), "|", w.firstChild(), w.parentNode() === root);
+        const back = document.createTreeWalker(root, 1);
+        back.currentNode = root.querySelector("b");
+        console.log(walk(back, "previousNode"));
+        const all = document.createTreeWalker(root, 1);
+        console.log(all.firstChild().nodeName, all.nextSibling().nodeName, all.nextSibling(), all.previousSibling().nodeName, all.lastChild().nodeName);
+        const it = document.createNodeIterator(root, 1);
+        console.log(it.nextNode() === root, it.nextNode().nodeName, it.previousNode().nodeName, it.previousNode() === root);
+    </script>"##,
+    );
+    assert_eq!(
+        lines,
+        [
+            "#texta #commentc P #textb I #textd S B #texte",
+            "#commentc P I S B",
+            "B | null true",
+            "S I P DIV",
+            "P S null P I",
+            "true P P true",
+        ]
+    );
+}
+
+#[test]
+fn browser_classes_that_pages_test_for_exist() {
+    let lines = lines_of(
+        r##"<body><script>
+        console.log(document.querySelectorAll("p") instanceof NodeList, [] instanceof NodeList, document.body.className instanceof SVGAnimatedString);
+        console.log(new ErrorEvent("error", { message: "m" }).message, new MessageEvent("message", { data: 1 }).data, new PopStateEvent("x") instanceof Event);
+        console.log(document.doctype instanceof DocumentType, document.doctype.name, typeof Path2D, "serviceWorker" in navigator);
+        console.log(performance.timing.loadEventEnd - performance.timing.navigationStart, navigator.appVersion.split(" ").length > 1);
+        const ctx = document.createElement("canvas").getContext("2d");
+        ctx.fillStyle = "red"; ctx.fillRect(0, 0, 9, 9); ctx.createLinearGradient(0, 0, 1, 1).addColorStop(0, "red");
+        console.log(ctx.measureText("abcd").width, ctx.getImageData(0, 0, 2, 2).data.length, ctx.canvas.localName);
+        class Mine extends ErrorEvent {}
+        console.log(new Mine("x").lineno);
+        const e = document.createEvent("CustomEvent"); e.initCustomEvent("go", true, false, 5);
+        console.log(e.type, e.detail);
+        Object.defineProperty(DOMException.prototype, "code", { get: () => 1, configurable: true });
+        console.log(new DOMException("m", "AbortError").code);
+        console.log(window.name.split("#").length, typeof History.prototype.go, history instanceof History, navigator instanceof Navigator);
+        const h = document.createElement("h2"); document.body.append(h, document.createElement("ul"));
+        console.log(h instanceof HTMLHeadingElement, h instanceof HTMLUListElement, document.body.children.item(1) === h);
+        const range = document.createRange(); range.selectNodeContents(document.body);
+        console.log(range.getBoundingClientRect().width, range.endOffset, range.createContextualFragment("<i></i>").firstChild.localName);
+    </script>"##,
+    );
+    assert_eq!(
+        lines,
+        [
+            "true false false",
+            "m 1 true",
+            "true html function false",
+            "0 true",
+            "20 16 canvas",
+            "0",
+            "go 5",
+            "20",
+            "1 function true true",
+            "true false true",
+            "0 3 i",
+        ]
+    );
+}
+
+#[test]
+fn rules_added_by_scripts_reach_the_style_element() {
+    let (doc, report) = run(
+        r##"<head><style id=s>a{color:red} @media x{b{c:d}}</style></head><body><script>
+        const { sheet } = document.getElementById("s");
+        console.log(sheet.cssRules.length, sheet.cssRules[0].selectorText, document.styleSheets[0] === sheet);
+        sheet.insertRule("i{e:f}", 2);
+        sheet.insertRule("u{g:h}");
+        sheet.deleteRule(1);
+        try { sheet.insertRule("x{}", 9); } catch (e) { console.log(e.name); }
+        const own = new CSSStyleSheet(); own.replaceSync("q{r:s} t{u:v}");
+        document.adoptedStyleSheets = [own];
+        console.log(own.cssRules.length);
+    </script>"##,
+    );
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let lines: Vec<_> = report.console.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(lines, ["2 a true", "IndexSizeError", "2"]);
+    let style = doc.elements_by_tag("style")[0];
+    assert_eq!(
+        doc.text_content(style),
+        "u{g:h}\n@media x{b{c:d}}\ni{e:f}\n"
+    );
+}
+
+#[test]
+fn import_maps_name_modules() {
+    let files = [
+        (
+            "https://cdn.test/react.js",
+            "export default 'react ' + import.meta.url",
+        ),
+        (
+            "https://headless-chicken.test/lib/a/b.js",
+            "export default 'b'",
+        ),
+    ];
+    let files = files.map(|(url, source)| (url.to_owned(), source.to_owned()));
+    let (_, report) = run_with(
+        r#"<script type=importmap>{"imports":{"react":"https://cdn.test/react.js","lib/":"/lib/","bad":null}}</script>
+        <script type=module>
+            import r from "react"; import b from "lib/a/b.js";
+            console.log(r, b);
+            import("bad").catch(() => console.log("no"));
+        </script>"#,
+        Box::new(MapLoader(files.into())),
+        &JsConfig::default(),
+    );
+    let lines: Vec<_> = report.console.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(
+        lines,
+        ["react https://cdn.test/react.js b", "no"],
+        "{:?}",
+        report.errors
+    );
+}
+
+#[test]
+fn imports_are_found_ahead_of_time() {
+    let base = Url::parse("https://a.test/js/app.js").unwrap();
+    let source = r#"import{a}from"./a.js";import"/b.js";import x from '../c.js'
+        export * from "./a.js"; import r from "react"; import("./later.js"); let from = "x"; import é from "é"#;
+    let found = modules::imported(source, &base, 10);
+    let found: Vec<_> = found.iter().map(Url::path).collect();
+    assert_eq!(found, ["/js/a.js", "/c.js", "/b.js"]);
+    assert_eq!(modules::imported(source, &base, 1).len(), 1);
+}
+
+#[test]
+fn custom_elements_live_with_the_page() {
+    let lines = lines_of(
+        r##"<body><my-tag id=a size=1><b>x</b></my-tag><script>
+        const log = [];
+        class MyTag extends HTMLElement {
+            static observedAttributes = ["size"];
+            constructor() { super(); this.made = true; log.push("new"); }
+            connectedCallback() { log.push("in" + this.isConnected); }
+            disconnectedCallback() { log.push("out"); }
+            attributeChangedCallback(name, old, now) { log.push(`${name}:${old}>${now}`); }
+        }
+        const before = document.getElementById("a");
+        const flush = () => console.log(log.splice(0).join(" "));
+        customElements.whenDefined("my-tag").then((C) => console.log("defined", C === MyTag));
+        customElements.define("my-tag", MyTag);
+        flush();
+        console.log(before instanceof MyTag, before.made, before.querySelector("b").textContent);
+        before.setAttribute("size", "2"); before.setAttribute("other", "2"); before.removeAttribute("size");
+        flush();
+        const second = new MyTag(); second.id = "n"; const third = document.createElement("my-tag");
+        const holder = document.createElement("div"); holder.append(second, third);
+        flush();
+        document.body.append(holder);
+        flush();
+        holder.innerHTML = "<p><my-tag size=3></my-tag></p>";
+        flush();
+        holder.remove();
+        flush();
+        console.log(second.localName, second.outerHTML);
+        for (const bad of [() => customElements.define("plain", class {}), () => customElements.define("my-tag", class {}), () => new HTMLElement()])
+            try { bad(); } catch (e) { console.log(e.name); }
+        class Broken extends HTMLElement { connectedCallback() { throw new Error("oops"); } }
+        customElements.define("broken-tag", Broken);
+        document.body.append(document.createElement("broken-tag"));
+        console.log("still here");
+    </script>"##,
+    );
+    assert_eq!(
+        lines[..14],
+        [
+            "new size:null>1 intrue",
+            "true true x",
+            "size:1>2 size:2>null",
+            "new new",
+            "intrue intrue",
+            "out out new size:null>3 intrue",
+            "out",
+            "my-tag <my-tag id=\"n\"></my-tag>",
+            "SyntaxError",
+            "NotSupportedError",
+            "TypeError",
+            &lines[11],
+            "still here",
+            "defined true",
+        ]
+    );
+    assert!(lines[11].contains("oops"), "{}", lines[11]);
+}
+
+#[test]
+fn selectors_see_state_and_fonts_are_ready() {
+    let lines = lines_of(
+        r#"<input type=checkbox id=a><input type=checkbox id=b checked><script>
+        const ids = (css) => [...document.querySelectorAll(css)].map((el) => el.id).join();
+        console.log(ids(":checked"));
+        a.checked = true; b.checked = false;
+        console.log(ids("input:checked"), a.matches(":checked"), ids(":target") === "");
+        document.fonts.ready.then((f) => console.log(f === document.fonts, f.check("1em x")));
+    </script>"#
+            .replace("a.checked", "document.getElementById('a').checked")
+            .replace("b.checked", "document.getElementById('b').checked")
+            .replace("a.matches", "document.getElementById('a').matches")
+            .as_str(),
+    );
+    assert_eq!(lines, ["b", "a true true", "true true"]);
+}
+
+#[test]
+fn mutation_observers_hear_about_changes() {
+    let text = output(
+        "<ul id=list><li>1</li></ul>",
+        r##"
+        const list = document.getElementById("list"), told = [];
+        const observer = new MutationObserver((records) => {
+            for (const r of records) told.push([r.type, r.target.nodeName, r.attributeName, r.oldValue, r.addedNodes.length, r.removedNodes.length].join());
+            out(told.join("|"));
+        });
+        observer.observe(list, { childList: true, subtree: true, attributeFilter: ["class"], attributeOldValue: true, characterDataOldValue: true });
+        const li = document.createElement("li");
+        li.append("2");
+        list.append(li);
+        li.className = "a";
+        li.className = "b";
+        li.id = "ignored";
+        li.firstChild.data = "3";
+        li.remove();
+        li.className = "too late";
+        const elsewhere = document.createElement("p");
+        elsewhere.innerHTML = "<b>x</b>";"##,
+    );
+    assert_eq!(
+        text,
+        "childList,UL,,,1,0|attributes,LI,class,,0,0|attributes,LI,class,a,0,0|\
+         characterData,#text,,2,0,0|childList,UL,,,0,1"
+    );
+}
+
+fn logs(report: &JsReport) -> Vec<&str> {
+    report.console.iter().map(|m| m.text.as_str()).collect()
+}
+
+#[test]
+fn shadow_trees_are_apart_from_the_page() {
+    let (doc, report) = run(r##"<body><x-card id=card><i slot=t>T</i>body</x-card>
+        <div id=declared><template shadowrootmode=open><u>d</u></template></div><script>
+      const log = (...a) => console.log(a.join());
+      const seen = [];
+      customElements.define("x-in", class extends HTMLElement {
+        connectedCallback() { seen.push("in"); }
+        disconnectedCallback() { seen.push("out"); }
+      });
+      const card = document.querySelector("#card");
+      const root = card.attachShadow({ mode: "open" });
+      root.innerHTML = "<h2><slot name=t></slot></h2><p><slot>none</slot></p><button id=b><x-in></x-in></button>";
+      log(root === card.shadowRoot, root instanceof ShadowRoot, root.host === card, card.children.length);
+      log(document.querySelector("h2"), root.querySelector("h2").localName, root.getElementById("b").isConnected);
+      const [title, rest] = root.querySelectorAll("slot");
+      log(title.assignedNodes()[0].localName, rest.assignedNodes()[0].data, card.querySelector("i").assignedSlot === title);
+      const b = root.getElementById("b");
+      log(b.getRootNode() === root, b.getRootNode({ composed: true }) === document);
+      card.addEventListener("click", (e) => log("card", e.target.id, e.eventPhase, e.composedPath().length > 5));
+      document.addEventListener("click", (e) => log("page", e.target.id));
+      root.addEventListener("click", (e) => log("root", e.target.id));
+      b.click();
+      b.addEventListener("own", () => log("own"));
+      card.addEventListener("own", () => log("never"));
+      b.dispatchEvent(new Event("own", { bubbles: true }));
+      try { card.attachShadow({ mode: "open" }); } catch (e) { log(e.name); }
+      const d = document.querySelector("#declared");
+      log(d.children.length, d.shadowRoot.firstChild.textContent);
+      const closed = document.createElement("div");
+      closed.attachShadow({ mode: "closed" });
+      log(closed.shadowRoot);
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync("p{color:red}");
+      root.adoptedStyleSheets = [sheet];
+      title.addEventListener("slotchange", () => log("changed", title.assignedNodes().length));
+      card.querySelector("i").remove();
+      card.remove();
+      document.body.append(card);
+      log(seen);
+    </script>"##);
+    assert_eq!(
+        logs(&report),
+        [
+            "true,true,true,1",
+            ",h2,true",
+            "i,body,true",
+            "true,true",
+            "root,b",
+            "card,card,2,true",
+            "page,card",
+            "own",
+            "NotSupportedError",
+            "0,d",
+            "",
+            "in,out,in",
+            "changed,0",
+        ],
+        "{:?}",
+        report.errors
+    );
+    let flat = doc.flattened().to_html();
+    assert!(
+        flat.contains("<p><slot>body</slot></p>") && flat.contains("{p{color:red}}"),
+        "{flat}"
+    );
+}
+
+#[test]
+fn dialogs_popovers_and_details_open_and_close() {
+    let (_, report) = run(
+        r##"<body><dialog id=d><form method=dialog><button value=yes>ok</button></form></dialog>
+        <div popover id=p>pop</div><button id=pb popovertarget=p></button>
+        <details id=t><summary id=s>S</summary>x</details><script>
+      const log = (...a) => console.log(a.join());
+      const at = (id) => document.getElementById(id);
+      const d = at("d");
+      d.addEventListener("close", () => log("close", d.returnValue, d.open));
+      d.showModal();
+      log(d.open, document.activeElement.value);
+      try { d.show(); } catch (e) { log(e.name); }
+      d.querySelector("button").click();
+      at("p").addEventListener("toggle", (e) => log("pop", e.newState));
+      at("pb").click();
+      at("t").addEventListener("toggle", (e) => log("details", e.newState, at("t").open));
+      at("s").click();
+      const x = document.createElement("template");
+      x.innerHTML = "<td>1</td>";
+      log(x.content === x.content, x.content.firstChild.nodeName, x.childNodes.length, x.innerHTML);
+      const copy = document.importNode(x.content, true);
+      document.body.append(copy);
+      log(document.body.lastChild.nodeName);
+    </script>"##,
+    );
+    assert_eq!(
+        logs(&report),
+        [
+            "true,yes",
+            "InvalidStateError",
+            "true,TD,0,<td>1</td>",
+            "TD",
+            "close,yes,false",
+            "pop,open",
+            "details,open,true",
+            "pop,closed"
+        ],
+        "{:?}",
+        report.errors
+    );
+}
+
+#[test]
+fn frames_have_documents() {
+    let (_, report) = run(r##"<body><script>
+      const f = document.createElement("iframe");
+      console.log(f.contentDocument);
+      f.srcdoc = "<title>T</title><p>in</p>";
+      f.onload = () => {
+        const doc = f.contentDocument;
+        console.log(doc.title, doc.body.textContent, f.contentWindow.document === doc, doc.defaultView === f.contentWindow);
+        console.log(f.contentWindow.parent === window, f.contentWindow.Array === Array, f.contentWindow.nothing);
+      };
+      document.body.append(f);
+      const blank = document.createElement("iframe");
+      document.body.append(blank);
+      blank.contentDocument.write("<b>written</b>");
+      console.log(blank.contentDocument.querySelector("b").textContent);
+      const none = document.createElement("div");
+      none.innerHTML = "a";
+      none.append("b", "");
+      none.normalize();
+      console.log(none.childNodes.length, none.textContent);
+    </script>"##);
+    assert_eq!(
+        logs(&report),
+        [
+            "null",
+            "written",
+            "1 ab",
+            "T in true true",
+            "true true undefined"
+        ],
+        "{:?}",
+        report.errors
+    );
+}
+
+#[test]
+fn values_and_files_are_copied_and_read() {
+    let lines = logged(
+        r#"
+        const log = (...a) => console.log(a.join());
+        const from = { a: new Date(0), m: new Map([[1, { x: [1, 2] }]]), b: new Uint8Array([1, 2]), e: new TypeError("no"), u: undefined };
+        from.self = from;
+        const to = structuredClone(from);
+        log(to !== from, to.self === to, to.a.getTime(), to.m.get(1).x, to.b, to.e instanceof TypeError, "u" in to);
+        try { structuredClone({ f() {} }); } catch (e) { log(e.name); }
+        let deep = {};
+        for (let i = 0; i < 20000; i++) deep = { deep };
+        log(typeof structuredClone(deep));
+        performance.mark("a");
+        const m = performance.measure("m", "a");
+        log(m.entryType, m.duration >= 0, performance.getEntriesByType("mark").length);
+        const blob = new Blob(["hé"], { type: "text/plain" });
+        const url = URL.createObjectURL(blob);
+        log(url.startsWith("blob:"));
+        const read = (how) => new Promise((done) => {
+          const r = new FileReader();
+          r.onload = () => done(r.result);
+          r[how](blob);
+        });
+        const channel = new BroadcastChannel("c");
+        channel.onmessage = (e) => log("heard", e.data.n);
+        new BroadcastChannel("c").postMessage({ n: 1 });
+        addEventListener("message", (e) => log("self", e.data, e.source === window));
+        postMessage("hi", "*");
+        (async () => {
+          log(await (await fetch(url)).text());
+          log(await read("readAsText"), await read("readAsDataURL"), (await read("readAsArrayBuffer")).byteLength);
+        })();
+        "#,
+    );
+    assert_eq!(
+        lines,
+        [
+            "true,true,0,1,2,1,2,true,true",
+            "DataCloneError",
+            "object",
+            "measure,true,1",
+            "true",
+            "heard,1",
+            "self,hi,true",
+            "hé",
+            "hé,data:text/plain;base64,aMOp,3",
+        ]
+    );
+}
+
+#[test]
+fn keys_encrypt_sign_and_derive() {
+    let lines = logged(
+        r#"
+        const log = (...a) => console.log(a.join());
+        const hex = (b) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
+        const text = new TextEncoder().encode("abc");
+        const s = crypto.subtle;
+        const both = { name: "ECDSA", namedCurve: "P-256" };
+        (async () => {
+          log(hex(await s.digest("SHA-256", text)).slice(0, 16), hex(await s.digest("SHA-1", text)).slice(0, 8));
+          const mac = await s.importKey("raw", new TextEncoder().encode("Jefe"), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
+          const tag = await s.sign("HMAC", mac, new TextEncoder().encode("what do ya want for nothing?"));
+          log(hex(tag).slice(0, 16), await s.verify("HMAC", mac, tag, text));
+          for (const name of ["AES-GCM", "AES-CBC", "AES-CTR"]) {
+            const key = await s.generateKey({ name, length: 256 }, true, ["encrypt", "decrypt"]);
+            const iv = crypto.getRandomValues(new Uint8Array(name === "AES-GCM" ? 12 : 16));
+            const how = { name, iv, counter: iv, length: 64 };
+            const sealed = await s.encrypt(how, key, text);
+            log(name, sealed.byteLength, new TextDecoder().decode(await s.decrypt(how, key, sealed)));
+          }
+          const pass = await s.importKey("raw", new TextEncoder().encode("password"), "PBKDF2", false, ["deriveBits", "deriveKey"]);
+          const salt = new TextEncoder().encode("salt");
+          log(hex(await s.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations: 2 }, pass, 256)).slice(0, 16));
+          for (const how of [both, { name: "Ed25519" }, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256", modulusLength: 2048 }]) {
+            const { publicKey, privateKey } = await s.generateKey(how, true, ["sign", "verify"]);
+            const sign = { ...how, hash: "SHA-256" };
+            const again = await s.importKey("jwk", await s.exportKey("jwk", privateKey), how, true, ["sign"]);
+            const signature = await s.sign(sign, again, text);
+            const open = await s.importKey("spki", await s.exportKey("spki", publicKey), how, true, ["verify"]);
+            log(how.name, signature.byteLength, await s.verify(sign, open, signature, text), await s.verify(sign, open, signature, salt));
+          }
+          for (const how of [{ name: "ECDH", namedCurve: "P-384" }, { name: "X25519" }]) {
+            const [a, b] = [await s.generateKey(how, true, ["deriveBits"]), await s.generateKey(how, true, ["deriveBits"])];
+            const one = await s.deriveBits({ ...how, public: b.publicKey }, a.privateKey, 256);
+            const two = await s.deriveBits({ ...how, public: a.publicKey }, b.privateKey, 256);
+            log(how.name, hex(one) === hex(two), one.byteLength);
+          }
+          const rsa = await s.generateKey({ name: "RSA-OAEP", hash: "SHA-256", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]) }, true, ["encrypt", "decrypt"]);
+          const sealed = await s.encrypt("RSA-OAEP", rsa.publicKey, text);
+          log(new TextDecoder().decode(await s.decrypt("RSA-OAEP", rsa.privateKey, sealed)));
+          await s.decrypt("RSA-OAEP", rsa.privateKey, text).catch((e) => log(e.name));
+        })().catch((e) => log(e.name, e.message, e.stack));
+        "#,
+    );
+    assert_eq!(
+        lines,
+        [
+            "ba7816bf8f01cfea,a9993e36",
+            "5bdcc146bf60754e,false",
+            "AES-GCM,19,abc",
+            "AES-CBC,16,abc",
+            "AES-CTR,3,abc",
+            "ae4d0c95af6b46d3",
+            "ECDSA,64,true,false",
+            "Ed25519,64,true,false",
+            "RSASSA-PKCS1-v1_5,256,true,false",
+            "ECDH,true,32",
+            "X25519,true,32",
+            "abc",
+            "OperationError",
+        ]
+    );
+}
+
+#[test]
+fn databases_keep_records_in_order() {
+    let lines = logged(
+        r#"
+        const log = (...a) => console.log(a.join());
+        const wait = (r) => new Promise((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = (e) => { e.preventDefault(); no(r.error); }; });
+        const ended = (t) => new Promise((ok) => { t.oncomplete = () => ok("complete"); t.onabort = () => ok("abort"); });
+        (async () => {
+          const open = indexedDB.open("db", 2);
+          open.onupgradeneeded = (e) => {
+            log("upgrade", e.oldVersion, e.newVersion);
+            const s = open.result.createObjectStore("people", { keyPath: "id", autoIncrement: true });
+            s.createIndex("name", "name", { unique: true });
+            s.createIndex("tags", "tags", { multiEntry: true });
+          };
+          const db = await wait(open);
+          log(db.version, db.objectStoreNames.contains("people"));
+          let t = db.transaction("people", "readwrite");
+          let s = t.objectStore("people");
+          log(await wait(s.add({ name: "b", tags: ["x", "y"] })), await wait(s.add({ name: "a", tags: ["x"] })), await wait(s.put({ id: 10, name: "c" })));
+          log(await wait(s.add({ name: "d" })));
+          await wait(s.add({ name: "a" })).catch((e) => log(e.name));
+          log(await ended(t));
+          s = db.transaction("people").objectStore("people");
+          log((await wait(s.index("name").getAll())).map((p) => p.id), await wait(s.index("tags").count("x")), await wait(s.getAllKeys(IDBKeyRange.bound(2, 10))));
+          const seen = [];
+          await new Promise((ok) => {
+            s.openCursor(null, "prev").onsuccess = ({ target: { result: c } }) => (c ? (seen.push(c.value.name), c.continue()) : ok());
+          });
+          log(seen);
+          t = db.transaction("people", "readwrite");
+          t.objectStore("people").clear();
+          t.objectStore("people").delete(1).onsuccess = () => t.abort();
+          log(await ended(t), await wait(db.transaction("people").objectStore("people").count()));
+          try { db.transaction("people").objectStore("people").put({}); } catch (e) { log(e.name); }
+          log((await indexedDB.databases())[0].name, indexedDB.cmp([1], [1, 2]), indexedDB.cmp("a", 1));
+          db.close();
+          await wait(indexedDB.deleteDatabase("db"));
+          log((await indexedDB.databases()).length);
+        })().catch((e) => log(e.name, e.message, e.stack));
+        "#,
+    );
+    assert_eq!(
+        lines,
+        [
+            "upgrade,0,2",
+            "2,true",
+            "1,2,10",
+            "11",
+            "ConstraintError",
+            "complete",
+            "2,1,10,11,2,2,10",
+            "d,c,a,b",
+            "abort,4",
+            "ReadOnlyError",
+            "db,-1,1",
+            "0",
+        ]
+    );
+}
+
+#[test]
+fn elements_are_variables_under_their_ids() {
+    let (doc, report) = run(
+        r#"<p id=out></p><p id=taken>x</p><p id=kebab-case></p><script>
+        var taken = 5;
+        out.textContent = [typeof missing, taken, window.out === out].join();
+    </script><script>let out2 = out.textContent; out.textContent = out2 + "!"</script>"#,
+    );
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(doc.select("#out").unwrap()[0].text, "undefined,5,true!");
+}
+
+#[test]
+fn canvases_work_without_a_painter() {
+    let (doc, report) = run(
+        r#"<canvas id=c width=20 height=10></canvas><p id=out></p><script>
+        const ctx = c.getContext("2d");
+        ctx.fillRect(0, 0, 5, 5);
+        ctx.fillText("x", 1, 1);
+        out.textContent = [ctx === c.getContext("2d"), c.getContext("webgl"), ctx.getImageData(0, 0, 2, 2).data.length, c.width, ctx instanceof CanvasRenderingContext2D, c.toDataURL()].join();
+    </script>"#,
+    );
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(
+        doc.select("#out").unwrap()[0].text,
+        "true,,16,20,true,data:,"
+    );
+}
+
+#[test]
+fn workers_have_a_global_object_of_their_own() {
+    let mut files = HashMap::new();
+    for (name, source) in [
+        (
+            "work/main.js",
+            r#"
+            importScripts("helper.js");
+            var count = 1;
+            self.onmessage = async ({ data, ports }) => {
+                const { list, when, bytes } = data;
+                const plain = Object.getPrototypeOf(data) === Object.prototype && list instanceof Array && when instanceof Date && bytes instanceof Uint8Array;
+                const reply = await (await fetch("data.txt")).text();
+                setTimeout(() => postMessage([typeof document, typeof window, self instanceof WorkerGlobalScope, plain, helped(20), self.count, reply, location.pathname, name].join()), 5);
+                ports[0]?.postMessage("through the port");
+            };
+            "#,
+        ),
+        (
+            "work/helper.js",
+            "const factor = 2; function helped(n) { return n * factor }",
+        ),
+        ("work/data.txt", "answer"),
+        (
+            "work/module.js",
+            "import { two } from './two.js'; postMessage({ two, url: import.meta.url })",
+        ),
+        ("work/two.js", "export const two = 2"),
+    ] {
+        files.insert(
+            format!("https://headless-chicken.test/{name}"),
+            source.to_owned(),
+        );
+    }
+    let (_, report) = run_with(
+        r##"<script>
+        const worker = new Worker("/work/main.js", { name: "helper" });
+        const { port1, port2 } = new MessageChannel();
+        port1.onmessage = (e) => console.log(e.data);
+        worker.onmessage = (e) => { console.log(e.data, typeof count, e.data.length > 5); worker.terminate(); };
+        worker.postMessage({ list: [1], when: new Date(0), bytes: new Uint8Array(3) }, [port2]);
+        const module = new Worker("/work/module.js", { type: "module" });
+        module.addEventListener("message", (e) => console.log(JSON.stringify(e.data)));
+        const code = "onmessage = (e) => { if (e.data > 1) throw new TypeError('too much'); postMessage(e.data + 1); }";
+        const inline = new Worker(URL.createObjectURL(new Blob([code])));
+        inline.onmessage = (e) => { console.log("inline", e.data); inline.postMessage(e.data); };
+        inline.onerror = (e) => { console.log(e.message); e.preventDefault(); };
+        inline.postMessage(1);
+        const missing = new Worker("/work/nothing.js");
+        missing.onerror = (e) => { console.log("missing"); e.preventDefault(); };
+        try { new Worker("https://elsewhere.test/x.js") } catch (e) { console.log(e.name) }
+        const shared = new SharedWorker("data:text/javascript,onconnect=(e)=>e.ports[0].postMessage('shared')");
+        shared.port.onmessage = (e) => console.log(e.data);
+        </script>"##,
+        Box::new(MapLoader(files)),
+        &JsConfig::default(),
+    );
+    assert!(report.errors.is_empty(), "{report:?}");
+    let mut lines: Vec<_> = report
+        .console
+        .iter()
+        .filter(|line| !line.text.contains("fetch failed"))
+        .map(|line| line.text.as_str())
+        .collect();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        [
+            "SecurityError",
+            "Uncaught TypeError: too much",
+            "inline 2",
+            "missing",
+            "shared",
+            "through the port",
+            "undefined,undefined,true,true,40,1,answer,/work/main.js,helper undefined true",
+            r#"{"two":2,"url":"https://headless-chicken.test/work/module.js"}"#,
+        ]
+    );
+}
+
+/// The expected sum is what V8 gives for the same script.
+#[test]
+fn webassembly_calculates_like_other_engines() {
+    let source = concat!(
+        "<script>",
+        include_str!("../tests/data/wasm.js"),
+        "</script><script>
+        const lines = [];
+        wasmOps((line) => lines.push(line));
+        let sum = 0; for (const line of lines) for (let i = 0; i <= line.length; i++) sum = (Math.imul(sum, 31) + (line.charCodeAt(i) || 10)) | 0;
+        console.log(lines.length, sum);
+        </script>"
+    );
+    let (_, report) = run(source);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.console[0].text, "847 804761319");
+}
+
+#[test]
+fn webassembly_has_the_javascript_interface() {
+    // (import "env" "log" (func (param i32))) (memory (export "m") 1 2)
+    // (data (i32.const 8) "hi") (table (export "t") 2 funcref) (elem (i32.const 0) 1)
+    // (global (export "g") (mut i64) (i64.const 7)) (custom "note" "x")
+    // (func (export "f") (param i32) local.get 0 call 0)
+    // (func (export "go") (param i32) (i32.const 5) local.get 0 call_indirect)
+    let (_, report) = run(r#"<script>
+        const text = (s) => [s.length, ...[...s].map((c) => c.charCodeAt())];
+        const section = (id, ...bytes) => [id, bytes.length, ...bytes];
+        const bytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0,
+            ...section(1, 1, 0x60, 1, 0x7f, 0),
+            ...section(2, 1, ...text("env"), ...text("log"), 0, 0),
+            ...section(3, 2, 0, 0),
+            ...section(4, 1, 0x70, 0, 2),
+            ...section(5, 1, 1, 1, 2),
+            ...section(6, 1, 0x7e, 1, 0x42, 7, 0x0b),
+            ...section(7, 5, ...text("m"), 2, 0, ...text("t"), 1, 0, ...text("g"), 3, 0, ...text("f"), 0, 1, ...text("go"), 0, 2),
+            ...section(9, 1, 0, 0x41, 0, 0x0b, 1, 1),
+            ...section(10, 2, 6, 0, 0x20, 0, 0x10, 0, 0x0b, 9, 0, 0x41, 5, 0x20, 0, 0x11, 0, 0, 0x0b),
+            ...section(11, 1, 0, 0x41, 8, 0x0b, ...text("hi")),
+            ...section(0, ...text("note"), 120)]);
+        (async () => {
+            const seen = [];
+            const env = { log: (n) => seen.push(n) };
+            const { module, instance } = await WebAssembly.instantiate(bytes, { env });
+            const { m, t, g, f, go } = instance.exports;
+            f(3.7); go(0); t.get(0)(9); t.set(1, f); go(1);
+            console.log(seen.join(), t.get(0) === f, t.length, g.value);
+            g.value = 2n ** 63n;
+            const before = m.buffer;
+            console.log(g.value, String.fromCharCode(...new Uint8Array(m.buffer, 8, 2)), m.grow(1), before.byteLength, m.buffer.byteLength);
+            const failed = (run) => { try { run(); return "nothing" } catch (e) { return e.name } };
+            console.log(failed(() => m.grow(1)), failed(() => go(7)), failed(() => new WebAssembly.Instance(module, { env: {} })), failed(() => new WebAssembly.Module(new Uint8Array(9))), failed(() => t.set(0, () => 1)));
+            console.log(JSON.stringify(WebAssembly.Module.imports(module)), WebAssembly.Module.exports(module).length, new Uint8Array(WebAssembly.Module.customSections(module, "note")[0])[0]);
+            const answer = (type) => new Response(bytes, { headers: { "content-type": type } });
+            const streamed = await WebAssembly.instantiateStreaming(answer("application/wasm"), { env });
+            console.log(typeof streamed.instance.exports.f, await WebAssembly.compileStreaming(answer("text/html")).catch((e) => e.name));
+        })();
+        </script>"#);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let lines: Vec<_> = report.console.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(
+        lines,
+        [
+            "3,5,9,5 true 2 7",
+            "-9223372036854775808 hi 1 0 131072",
+            "RangeError RuntimeError LinkError CompileError TypeError",
+            r#"[{"module":"env","name":"log","kind":"function"}] 5 120"#,
+            "function TypeError",
+        ]
+    );
+}
+
+/// The parser decides with a quick look what a bracket starts; these are the
+/// cases where a look is not enough.
+#[test]
+fn brackets_are_understood() {
+    let (_, report) = run(r##"<script>
+        const out = [];
+        const ok = (...v) => out.push(v.join());
+        let a, b, c, o = {};
+        ok(((a, b) => a + b)(1, 2), ((a = (1, 2), { b, c: [d = "})"] } = { b: 3, c: [] }) => a + b + d)());
+        ok(((/* ) */ a) => a)(4), ((a, // )
+            b) => b)(1, 5), ((a) /* ) */ => a)(6), ((a, b)));
+        ok((a), (a, b, 9), (a = 1, a == 1), (a) / 2);
+        [a, b] = [1, 2]; ok(a, b);
+        ({ a, b: [b], ...c } = { a: "x}=", b: ["`"], d: 4 }); ok(a, b, c.d);
+        ({ a: o["]"], b: o[`}`] } /* } */ = { a: 1, b: 2 }); ok(o["]"], o["}"]);
+        ({ a = /[}\]]=/.source } = {}); ok(a);
+        [o.x = 4 / 2, ...o.y] = [, 3, 4]; ok(o.x, o.y);
+        ok({ a: "}" }.a, [1, 2, [3, { z: "\"]" }]][2][1].z, [1] == 1, { } === {}, [[1, 2], [3]] .length);
+        for (const { x, y: [z] = [5] } of [{ x: 1 }]) ok(x, z);
+        for ([a, b] of [[1, 2]]) ok(a, b);
+        function defaults(a, b = () => a, { c } = { c: 3 }) { var a = 5; return [a, b(), c] }
+        ok(defaults(1));
+        const f = async (x, y) => { await 0; return x + y }, g = async(1, 2);
+        function async(x, y) { return x * y }
+        ok(g, (function (a, b) { return a - b })(3, 1), ((π, $_) => π + $_)(1, 2), ((\u0061) => a)(8));
+        var h = (x) => ({ x }), i = (x) => { x }; ok(h(1).x, i(1));
+        f(1, 2).then((v) => { ok(v); console.log(out.join(";")); });
+        </script>"##);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(
+        report.console[0].text,
+        r#"3,5});4,5,6,;,9,true,0.5;1,2;x}=,`,4;1,2;[}\]]=;2,3,4;},"],true,false,2;1,5;1,2;5,1,3;2,2,3,8;1,;3"#
+    );
+}
+
+/// Names are looked up in a table once a function has many variables. That
+/// must find the same ones.
+#[test]
+fn scopes_are_the_same_with_many_names() {
+    let script = include_str!("../tests/data/scopes.js");
+    let (_, report) = run(&format!("<script>{script}</script>"));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let line = format!("{:?}", report.console);
+    assert!(line.contains("[true,10,12,"), "{line}");
+    let expected = r#""inner",1,"arg","arg!1","block","deep","block""#;
+    assert!(line.replace('\\', "").contains(expected), "{line}");
 }

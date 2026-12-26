@@ -152,12 +152,12 @@ export function watchBudget(listener: (budget: Budget) => void) {
 }
 
 /** Sends a request; anything but success becomes an `ApiError`. */
-async function send(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<Response> {
+async function send(method: string, path: string, body?: unknown, signal?: AbortSignal, accept?: string): Promise<Response> {
   let res: Response;
   try {
     res = await fetch(`/api${path}`, {
       method,
-      headers: body ? { "content-type": "application/json" } : undefined,
+      headers: { ...(body ? { "content-type": "application/json" } : {}), ...(accept ? { accept } : {}) },
       body: body ? JSON.stringify(body) : undefined,
       signal,
     });
@@ -180,10 +180,44 @@ async function call<T>(method: string, path: string, body?: unknown, signal?: Ab
   return (res.status === 204 ? undefined : await res.json()) as T;
 }
 
-async function screenshot(url: string, options: ScreenshotRequest, signal: AbortSignal): Promise<{ image: Blob; meta: ScreenshotMeta }> {
-  const res = await send("POST", "/v1/screenshot", { url, ...options }, signal);
-  const meta = JSON.parse(res.headers.get("x-headless-chicken-screenshot") ?? "{}") as ScreenshotMeta;
-  return { image: await res.blob(), meta };
+/** What the server is doing with the page right now. */
+export type Stage = "loading" | "running" | "drawing";
+type Line<T> = { stage?: Stage; result?: T; error?: ApiErrorBody };
+
+/** Like `call`, for answers that arrive line by line: progress, then the result. */
+async function follow<T>(path: string, body: unknown, signal: AbortSignal, onStage: (stage: Stage) => void): Promise<T> {
+  const res = await send("POST", path, body, signal, "application/x-ndjson");
+  const reader = res.body!.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  for (;;) {
+    const { value, done } = await reader.read().catch(() => {
+      if (signal.aborted) throw signal.reason;
+      throw new ApiError("unreachable", "The connection was lost.");
+    });
+    text += decoder.decode(value, { stream: !done });
+    const lines = text.split("\n");
+    text = lines.pop()!;
+    for (const line of lines) {
+      const { stage, result, error } = JSON.parse(line) as Line<T>;
+      if (stage) onStage(stage);
+      if (error) throw new ApiError(error.code, error.message);
+      if (result !== undefined) return result;
+    }
+    if (done) throw new ApiError("unreachable", "The connection was lost.");
+  }
+}
+
+async function screenshot(
+  url: string,
+  options: ScreenshotRequest,
+  signal: AbortSignal,
+  onStage: (stage: Stage) => void,
+): Promise<{ image: Blob; meta: ScreenshotMeta }> {
+  type Shot = { screenshot: ScreenshotMeta; png_base64: string };
+  const { screenshot: meta, png_base64 } = await follow<Shot>("/v1/screenshot", { url, ...options }, signal, onStage);
+  const bytes = Uint8Array.from(atob(png_base64), (c) => c.charCodeAt(0));
+  return { image: new Blob([bytes], { type: "image/png" }), meta };
 }
 
 export interface FrameInfo {
@@ -244,7 +278,8 @@ export const api = {
   screenshot,
   stream,
   health: () => call<{ status: string; version: string }>("GET", "/health"),
-  open: (url: string, extract: Extract, signal: AbortSignal) => call<PageReport>("POST", "/v1/open", { url, ...extract }, signal),
+  open: (url: string, extract: Extract, signal: AbortSignal, onStage: (stage: Stage) => void) =>
+    follow<PageReport>("/v1/open", { url, ...extract }, signal, onStage),
   batch: (urls: string[], extract: Extract, signal: AbortSignal) =>
     call<BatchResponse>("POST", "/v1/batch", { urls, ...extract }, signal),
   run: (url: string, steps: Step[], wait: WaitOptions, signal: AbortSignal) =>

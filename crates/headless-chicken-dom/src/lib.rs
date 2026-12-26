@@ -12,15 +12,22 @@
 //! assert_eq!(doc.select("p.a").unwrap()[0].text, "one");
 //! ```
 
+mod changes;
+mod extract;
+mod markdown;
 mod mutate;
 mod select;
 mod serialize;
+mod shadow;
 mod sink;
 mod tokenizer;
 mod tree;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use html5ever::local_name;
 use selectors::matching::SelectorCaches;
 use serde::{Deserialize, Serialize};
@@ -29,6 +36,8 @@ use url::Url;
 use crate::select::Selector;
 use crate::tree::{Data, Edge, Element, Tree};
 
+pub use changes::{Change, Geometry};
+pub use extract::{Metadata, Table};
 pub use mutate::NodeKind;
 pub use serialize::Limits;
 pub use tree::NodeId;
@@ -126,6 +135,9 @@ pub enum Visit<'a> {
     },
 }
 
+/// Tag name of elements that stand for a document fragment made by a script.
+pub const FRAGMENT: &str = "headless-chicken-fragment";
+
 /// A parsed HTML document.
 ///
 /// Backed by Headless Chicken's own arena DOM: html5ever builds the tree (so parsing
@@ -135,6 +147,8 @@ pub enum Visit<'a> {
 pub struct Document {
     tree: Tree,
     base_url: Option<Url>,
+    /// What canvases show, as a CSS declaration.
+    pictures: HashMap<NodeId, Arc<str>>,
 }
 
 impl Document {
@@ -143,10 +157,15 @@ impl Document {
     /// Parsing never fails: like every browser, malformed markup is repaired
     /// according to the HTML5 specification.
     pub fn parse(html: &str, base_url: Option<&Url>) -> Self {
-        Self {
+        let mut doc = Self {
             tree: sink::parse_document(html),
             base_url: base_url.cloned(),
+            pictures: HashMap::new(),
+        };
+        if html.contains("shadowrootmode") {
+            doc.attach_declared_shadows();
         }
+        doc
     }
 
     /// Serializes the whole document (including changes made by scripts).
@@ -157,7 +176,17 @@ impl Document {
     /// The document as HTML to draw: cut to `limits`, without scripts and
     /// comments.
     pub fn to_drawable_html(&self, limits: Limits) -> String {
-        serialize::serialize_for_drawing(&self.tree, limits)
+        serialize::serialize_for_drawing(&self.tree, &self.pictures, limits)
+    }
+
+    /// Shows a PNG file on an element, such as a canvas, when it is drawn.
+    /// The document itself stays as it is.
+    pub fn draw_as(&mut self, id: NodeId, png: &[u8]) {
+        let data = BASE64.encode(png);
+        let css = format!(
+            "background:url(data:image/png;base64,{data}) 0 0/100% 100% no-repeat content-box"
+        );
+        self.pictures.insert(id, css.into());
     }
 
     /// The base URL links are resolved against, if any.
@@ -474,6 +503,27 @@ mod tests {
         );
         assert_eq!(d.select_first("table").unwrap(), None);
         assert_eq!(d.count("a").unwrap(), 3);
+    }
+
+    #[test]
+    fn select_by_state() {
+        let d = Document::parse(
+            "<a href=/>l</a><a>n</a><input checked><input disabled>\
+             <fieldset disabled><select><option selected>o</option></select></fieldset>",
+            None,
+        );
+        for (css, count) in [
+            (":checked", 2),
+            ("input:disabled", 1),
+            ("select:DISABLED", 1),
+            ("input:enabled", 1),
+            ("a:link", 1),
+            ("a:hover, :target, :focus-visible", 0),
+            ("a:not(:hover)", 2),
+        ] {
+            assert_eq!(d.count(css).unwrap(), count, "{css}");
+        }
+        assert!(d.count(":nonsense").is_err());
     }
 
     #[test]
