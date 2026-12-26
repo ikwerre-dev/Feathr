@@ -18,6 +18,7 @@ httpdate.workspace = true
 hyper.workspace = true
 hyper-rustls.workspace = true
 hyper-util.workspace = true
+psl.workspace = true
 rustls.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

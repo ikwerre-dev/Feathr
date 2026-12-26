@@ -165,6 +165,7 @@ fn check(result: StepResult) -> Result<StepResult, Error> {
                 reason: message,
             },
             "unsupported_scheme" => Error::Fetch(FetchError::UnsupportedScheme(message)),
+            "blocked_port" => Error::InvalidRequest(message),
             "private_address" => Error::Fetch(FetchError::PrivateAddress),
             "timeout" => Error::Fetch(FetchError::Timeout),
             "not_a_document" => Error::Fetch(FetchError::NotADocument(message)),

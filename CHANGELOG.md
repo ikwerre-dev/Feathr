@@ -108,6 +108,14 @@ All notable changes to this project are documented here. The format follows
   at the core count.
 
 ### Security
+- Ports that belong to other services, such as email, are refused with
+  `blocked_port`, as in browsers.
+- Session cookies follow more of the rules browsers have: `SameSite`, no
+  cookies for whole suffixes such as `co.uk`, the `__Secure-` and `__Host-`
+  prefixes, and `Secure` cookies only from encrypted pages. `goto` and `back`
+  no longer tell the next site which page was open.
+- The server hangs up on clients that take more than 10 seconds to send a
+  request's headers or body.
 - Limits for pages that try to use up the machine they are opened on: 128 MB
   per document, 64 MB of downloads per page besides its HTML, 50 million image
   pixels and 32 MB per WOFF font in screenshots, 100 selectors and 32 MB of

@@ -26,6 +26,7 @@
 mod guard;
 mod limit;
 mod plans;
+mod slow;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -195,6 +196,7 @@ pub fn router_with(browser: Browser, options: ServerOptions) -> Router {
         .route("/v1/sessions", post(start_session))
         .route("/v1/sessions/{id}/steps", post(session_step))
         .route("/v1/sessions/{id}", delete(end_session))
+        .layer(from_fn(slow::whole_body))
         .layer(axum::middleware::from_fn_with_state(limiter, limit::count))
         .layer(from_fn(guard::same_site))
         .route("/health", get(health))
@@ -225,9 +227,10 @@ pub async fn serve(
     if listener.local_addr()?.ip().is_loopback() && !proxied {
         app = app.layer(from_fn(guard::local_host));
     }
+    let app = app.layer(from_fn(slow::peer));
     axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
+        slow::Listener(listener),
+        app.into_make_service_with_connect_info::<slow::Peer>(),
     )
     .await
 }
@@ -308,7 +311,9 @@ impl From<Error> for ApiError {
         let status = match &err {
             Error::InvalidUrl { .. }
             | Error::Dom(_)
-            | Error::Fetch(FetchError::UnsupportedScheme(_)) => StatusCode::BAD_REQUEST,
+            | Error::Fetch(FetchError::UnsupportedScheme(_) | FetchError::BlockedPort(_)) => {
+                StatusCode::BAD_REQUEST
+            }
             Error::Fetch(FetchError::PrivateAddress) => StatusCode::FORBIDDEN,
             Error::Fetch(FetchError::Timeout) => StatusCode::GATEWAY_TIMEOUT,
             Error::Render(headless_chicken::RenderError::InvalidSize { .. }) => {

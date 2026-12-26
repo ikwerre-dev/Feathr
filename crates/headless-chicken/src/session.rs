@@ -377,6 +377,18 @@ struct Live {
     js: JsPage,
 }
 
+/// Who started a navigation. Sites learn where a link or form was, but not
+/// which page was open before someone typed an address.
+enum Origin {
+    /// A link, form or script of the open page.
+    Page,
+    /// A `goto` or `back` step.
+    User {
+        /// Whether `back` returns to the page open now.
+        remember: bool,
+    },
+}
+
 /// Owns the page on the session thread.
 struct Driver {
     browser: Browser,
@@ -470,7 +482,7 @@ impl Driver {
                 if let Some(css) = &wait.wait_for {
                     Document::parse("", None).count(css)?;
                 }
-                let status = self.navigate(url, None, &wait, true)?;
+                let status = self.navigate(url, None, &wait, Origin::User { remember: true })?;
                 let found = self
                     .page
                     .as_ref()
@@ -598,7 +610,12 @@ impl Driver {
                     .history
                     .pop()
                     .ok_or_else(|| StepError::new("no_history", "there is no previous page"))?;
-                let status = self.navigate(previous, None, &Wait::default(), false)?;
+                let status = self.navigate(
+                    previous,
+                    None,
+                    &Wait::default(),
+                    Origin::User { remember: false },
+                )?;
                 Ok(Outcome {
                     status: Some(status),
                     navigated: true,
@@ -634,7 +651,7 @@ impl Driver {
         let navigation = self.page()?.js.take_navigation();
         match navigation {
             Some(nav) => {
-                let status = self.navigate(nav.url, nav.form, &Wait::default(), true)?;
+                let status = self.navigate(nav.url, nav.form, &Wait::default(), Origin::Page)?;
                 Ok(Outcome {
                     status: Some(status),
                     navigated: true,
@@ -652,8 +669,9 @@ impl Driver {
         url: Url,
         form: Option<String>,
         wait: &Wait,
-        remember: bool,
+        origin: Origin,
     ) -> Result<u16, StepError> {
+        let remember = !matches!(origin, Origin::User { remember: false });
         if remember && let Some(old) = &self.page {
             if self.history.len() >= MAX_HISTORY {
                 self.history.remove(0);
@@ -661,7 +679,8 @@ impl Driver {
             self.history.push(old.url.clone());
         }
         // The old page's engine is released before the next one starts.
-        let mut referrer = self.page.take().map(|old| old.url);
+        let old = self.page.take().map(|old| old.url);
+        let mut referrer = old.filter(|_| matches!(origin, Origin::Page));
         let inner = std::sync::Arc::clone(&self.browser.inner);
         let fetcher = self.browser.fetcher();
         let config = self.browser.js_config();
