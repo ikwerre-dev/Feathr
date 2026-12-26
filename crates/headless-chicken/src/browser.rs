@@ -48,7 +48,8 @@ pub struct BrowserConfig {
     pub screenshot_cache_bytes: usize,
     /// Memory budget (approximate bytes) for reusing processed pages whose
     /// HTML has not changed; 0 disables it. A hit skips parsing and
-    /// JavaScript. Pages whose scripts touched the network are not cached.
+    /// JavaScript. Pages with quick scripts are kept from the second visit on.
+    /// Pages without scripts, or whose scripts touched the network, are not.
     pub page_cache_bytes: usize,
 }
 
@@ -439,6 +440,7 @@ impl Browser {
         };
         if let Some(key) = cache_key
             && deterministic
+            && self.inner.pages.wants(&key, content.js.as_ref())
         {
             self.inner.pages.insert(key, content.clone());
         }
@@ -1110,19 +1112,23 @@ mod tests {
             .report(server.url("/inline-js").as_str(), &extract)
             .await
             .unwrap();
-        let second = b
+        b.report(server.url("/inline-js").as_str(), &extract)
+            .await
+            .unwrap();
+        // Kept the second time if the scripts were quick.
+        let again = b
             .report(server.url("/inline-js").as_str(), &extract)
             .await
             .unwrap();
         assert!(!first.cached);
-        assert!(second.cached);
-        assert_eq!(second.timings.js_ms, 0.0);
+        assert!(again.cached);
+        assert_eq!(again.timings.js_ms, 0.0);
         assert_eq!(
-            second.matches["li.item"].len(),
+            again.matches["li.item"].len(),
             2,
             "cached DOM includes script output"
         );
-        assert_eq!(first.signature, second.signature);
+        assert_eq!(first.signature, again.signature);
         assert_eq!(b.page_cache_len(), 1);
     }
 
@@ -1135,6 +1141,7 @@ mod tests {
                 .await
                 .unwrap()
         };
+        open().await;
         open().await;
         b.forget_unused(Duration::from_secs(60));
         assert!(open().await.cached);
@@ -1167,14 +1174,13 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        b.report(server.url("/article").as_str(), &Extract::default())
-            .await
-            .unwrap();
-        let again = b
-            .report(server.url("/article").as_str(), &Extract::default())
-            .await
-            .unwrap();
-        assert!(!again.cached);
+        for _ in 0..3 {
+            let page = b
+                .report(server.url("/inline-js").as_str(), &Extract::default())
+                .await
+                .unwrap();
+            assert!(!page.cached);
+        }
         assert_eq!(b.page_cache_len(), 0);
     }
 

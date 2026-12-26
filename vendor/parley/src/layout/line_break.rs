@@ -3,6 +3,7 @@
 
 //! Greedy line breaking.
 
+use thin_vec::ThinVec; // headless-chicken
 use alloc::vec::Vec;
 
 #[cfg(feature = "libm")]
@@ -31,7 +32,7 @@ use smallvec::SmallVec;
 struct LineLayout {
     lines: Vec<LineData>,
     line_items: Vec<LineItemData>,
-    aligned_subtree_offsets: Vec<AlignedSubtreeOffset>,
+    aligned_subtree_offsets: ThinVec<AlignedSubtreeOffset>,
 }
 
 impl LineLayout {

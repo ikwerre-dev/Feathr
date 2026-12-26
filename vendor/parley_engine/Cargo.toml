@@ -54,6 +54,10 @@ std = [
 name = "parley_engine"
 path = "src/lib.rs"
 
+# headless-chicken
+[dependencies.thin-vec]
+version = "0.2"
+
 [dependencies.harfrust]
 version = "0.16.1"
 default-features = false

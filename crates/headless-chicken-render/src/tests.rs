@@ -591,3 +591,22 @@ fn long_and_deep_pages_are_laid_out_on_several_threads() {
     );
     assert!(live.ask(Duration::from_secs(5), |_| ()).is_none());
 }
+
+#[test]
+fn table_cells_that_share_a_style_keep_their_places() {
+    let html = r#"<!doctype html><style>body{margin:0} table{border-spacing:0} td{padding:0;width:50px} tr{height:50px}
+.r{background:rgb(255,0,0)} .g{background:rgb(0,255,0)} .b{background:rgb(0,0,255)}</style>
+<table><tr><td class=r><td class=g rowspan=2><td class=r><tr><td class=b><td class=b><tr><td class=g colspan=2><td class=r></table>"#;
+    let options = RenderOptions {
+        width: 200,
+        height: 200,
+        ..Default::default()
+    };
+    let (w, _, rgb) = decode(&screenshot(html, None, &Offline, &options).unwrap().png);
+    let (r, g, b) = ([255, 0, 0], [0, 255, 0], [0, 0, 255]);
+    let rows = [[r, g, r], [b, g, b], [g, g, r]];
+    for (y, row) in (25..).step_by(50).zip(rows) {
+        let seen = [25, 75, 125].map(|x| pixel(&rgb, w, x, y));
+        assert_eq!(seen, row, "row at {y}");
+    }
+}

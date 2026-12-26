@@ -1,6 +1,7 @@
 // Copyright 2021 the Parley Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
+use thin_vec::ThinVec; // headless-chicken
 use crate::FloatedBox;
 use crate::inline_box::LayoutInlineBox;
 use crate::layout::spacing::{Gaps, Justification, Spacing};
@@ -215,8 +216,8 @@ pub(crate) struct LayoutData<B: Brush> {
     // Output of style resolution (input to line breaking)
     pub(crate) styles: Vec<Style<B>>,
     pub(crate) style_metrics: Vec<StyleMetrics>,
-    pub(crate) inline_boxes: Vec<LayoutInlineBox>,
-    pub(crate) floated_boxes: Vec<FloatedBox>,
+    pub(crate) inline_boxes: ThinVec<LayoutInlineBox>,
+    pub(crate) floated_boxes: ThinVec<FloatedBox>,
 
     // Output of shaping (input to line breaking)
     pub(crate) shaped_text: ShapedText,
@@ -241,7 +242,7 @@ pub(crate) struct LayoutData<B: Brush> {
     /// The root aligned subtree of each line doesn't have an entry as its offset is trivially zero.
     ///
     /// Each line owns a contiguous slice ([`LineData::aligned_subtree_offsets`]).
-    pub(crate) aligned_subtree_offsets: Vec<AlignedSubtreeOffset>,
+    pub(crate) aligned_subtree_offsets: ThinVec<AlignedSubtreeOffset>,
     /// The width constraint that was used to line break the layout
     pub(crate) layout_max_advance: f32,
     /// The computed width of the layout excluding hanging whitespace
@@ -254,7 +255,7 @@ pub(crate) struct LayoutData<B: Brush> {
     // Output of alignment
     /// Additional spacing for shaped clusters with non-zero spacing or justification.
     /// Each line item's spacing starts at [`LineItemData::gaps_start`].
-    pub(crate) cluster_gaps: Vec<Gaps>,
+    pub(crate) cluster_gaps: ThinVec<Gaps>,
     /// The alignment that was applied when the layout was line broken, if any.
     pub(crate) alignment: Option<super::Alignment>,
 }
@@ -271,15 +272,15 @@ impl<B: Brush> Default for LayoutData<B> {
             height: 0.,
             styles: Vec::new(),
             style_metrics: Vec::new(),
-            inline_boxes: Vec::new(),
-            floated_boxes: Vec::new(),
+            inline_boxes: ThinVec::new(),
+            floated_boxes: ThinVec::new(),
             shaped_text: ShapedText::new(),
             runs: Vec::new(),
             lines: Vec::new(),
             line_items: Vec::new(),
             reshaped: ReshapedText::new(),
-            aligned_subtree_offsets: Vec::new(),
-            cluster_gaps: Vec::new(),
+            aligned_subtree_offsets: ThinVec::new(),
+            cluster_gaps: ThinVec::new(),
             alignment_setting: super::Alignment::default(),
             alignment_options: super::AlignmentOptions::default(),
             alignment: None,

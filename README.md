@@ -102,7 +102,7 @@ for multi-process browsers add up every process and are upper bounds.
   JavaScript and rendering are capped at the core count.
 - **Remembers what it has done.** In `headless-chicken serve`, an HTTP cache (ETag /
   `max-age` revalidation), a page cache keyed by a hash of the downloaded
-  HTML (skips parsing and JavaScript) and a screenshot cache keyed by a hash
+  HTML (skips JavaScript) and a screenshot cache keyed by a hash
   of the final HTML (skips layout and paint) make repeat visits 4–8× faster.
   Each has a 32 MB budget; `--no-cache` turns them off.
 - **Page signatures.** Every page gets a structural hash, a content hash and a

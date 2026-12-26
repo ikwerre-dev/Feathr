@@ -96,6 +96,10 @@ default-features = false
 version = "0.14.0"
 default-features = false
 
+# headless-chicken
+[dependencies.thin-vec]
+version = "0.2"
+
 [dependencies.smallvec]
 version = "1.16.2"
 

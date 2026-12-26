@@ -133,6 +133,12 @@ All notable changes to this project are documented here. The format follows
 - Screenshots of long pages take about a quarter less memory: the page is laid
   out once if nothing arrived since, its text is freed before drawing, and
   short texts no longer reserve room for four lines (`vendor/parley`).
+- Long pages take less memory again: cells of a table share their styles, boxes
+  only keep the sizes they were measured with, and the list of nodes no longer
+  grows by copying (`vendor/blitz-dom`).
+- `serve` keeps a page for reuse only if that saves work: not if it has no
+  scripts, and from the second visit on if they are quick. Opening many
+  different pages takes less memory and is faster.
 - Cached pages count with their real size, so pages that scripts build from
   little HTML no longer go over the 32 MB limit. `serve` drops what nobody
   asked for in 10 minutes; programs can call `Browser::forget_unused`.
