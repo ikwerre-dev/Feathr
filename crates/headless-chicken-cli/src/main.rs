@@ -265,8 +265,8 @@ struct NetArgs {
     /// local network, cloud metadata). Use it when others choose the URLs.
     #[arg(long)]
     block_private: bool,
-    /// Skip files from well-known ad and tracking hosts, which makes many
-    /// pages load faster.
+    /// Skip files from well-known ad and tracking hosts, so pages that use
+    /// them load faster.
     #[arg(long)]
     block_trackers: bool,
 }
