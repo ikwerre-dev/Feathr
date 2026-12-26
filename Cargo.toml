@@ -73,9 +73,10 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 wasmparser = { version = "=0.258.3", default-features = false, features = ["std", "validate", "features"] }
 url = "2.5.9"
 
-# QuickJS with a stricter script time limit, and text layout that takes less
-# memory; see the README.md in each folder.
+# QuickJS with a stricter script time limit, and page and text layout that
+# take less memory; see the README.md in each folder.
 [patch.crates-io]
+blitz-dom = { path = "vendor/blitz-dom" }
 parley = { path = "vendor/parley" }
 parley_engine = { path = "vendor/parley_engine" }
 rquickjs-sys = { path = "vendor/rquickjs-sys" }

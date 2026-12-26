@@ -3,6 +3,7 @@
 
 //! Context for layout.
 
+use thin_vec::ThinVec; // headless-chicken
 use core::ops::Range;
 
 use alloc::{vec, vec::Vec};
@@ -29,8 +30,8 @@ pub struct LayoutContext<B: Brush = [u8; 4]> {
     /// Font features for each style, parallel to `style_table`.
     pub(crate) style_features: Vec<SmallVec<[FontFeature; 8]>>,
     pub(crate) style_runs: Vec<StyleRun>,
-    pub(crate) inline_boxes: Vec<LayoutInlineBox>,
-    pub(crate) floated_boxes: Vec<FloatedBox>,
+    pub(crate) inline_boxes: ThinVec<LayoutInlineBox>,
+    pub(crate) floated_boxes: ThinVec<FloatedBox>,
     pub(crate) shaping_splits: Vec<usize>,
 
     // Reusable text analysis
@@ -56,8 +57,8 @@ impl<B: Brush> LayoutContext<B> {
             style_table: vec![],
             style_features: Vec::new(),
             style_runs: vec![],
-            inline_boxes: vec![],
-            floated_boxes: vec![],
+            inline_boxes: ThinVec::new(),
+            floated_boxes: ThinVec::new(),
             shaping_splits: Vec::new(),
             inline_objects: vec![],
             analyzer: Analyzer::new(),

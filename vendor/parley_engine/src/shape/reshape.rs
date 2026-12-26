@@ -5,6 +5,7 @@
 //!
 //! See [`Reshaper`].
 
+use thin_vec::ThinVec; // headless-chicken
 use core::{mem, ops::Range};
 
 use alloc::{string::String, vec::Vec};
@@ -64,9 +65,9 @@ impl ReshapedRun {
 /// use [`Self::mark`] and [`Self::truncate`] to trim.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ReshapedText {
-    runs: Vec<ReshapedRun>,
-    shaped_clusters: Vec<ShapedCluster>,
-    glyphs: Vec<Glyph>,
+    runs: ThinVec<ReshapedRun>,
+    shaped_clusters: ThinVec<ShapedCluster>,
+    glyphs: ThinVec<Glyph>,
 }
 
 impl ReshapedText {

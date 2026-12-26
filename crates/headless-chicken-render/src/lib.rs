@@ -496,6 +496,9 @@ fn lay_out(
             viewport: Some(Viewport::new(vw, vh, ratio, ColorScheme::Light)),
             net_provider: Some(Arc::clone(&provider) as Arc<dyn NetProvider>),
             font_ctx: Some(fonts::context(html)),
+            // Growing the list of nodes copies all of them. Closing tags make
+            // up for the texts in between.
+            node_capacity: html.bytes().filter(|&b| b == b'<').count(),
             ..Default::default()
         },
     );

@@ -3,7 +3,7 @@
 
 //! Additional advance applied on top of shaped advance.
 
-use alloc::vec::Vec;
+use thin_vec::ThinVec; // headless-chicken
 use core::ops::Range;
 use parley_engine::shape::Whitespace;
 use parley_engine::{Atom, ShapedSlice};
@@ -231,7 +231,7 @@ impl EffectiveSpacing {
 /// If `split_off_by_l1`, the first atom gets no gaps (see
 /// [`super::data::LineItemData::split_off_by_l1`]).
 pub(crate) fn push_cluster_gaps(
-    cluster_gaps: &mut Vec<Gaps>,
+    cluster_gaps: &mut ThinVec<Gaps>,
     slice: ShapedSlice<'_>,
     spacing: EffectiveSpacing,
     is_rtl: bool,

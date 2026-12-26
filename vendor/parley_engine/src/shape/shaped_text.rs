@@ -3,6 +3,7 @@
 
 //! Data structures to store the result of shaping.
 
+use thin_vec::ThinVec; // headless-chicken
 use core::range::Range;
 
 use alloc::vec::Vec;
@@ -121,11 +122,11 @@ impl FontMetrics {
 pub struct ShapedText {
     runs: Vec<ShapedRun>,
     characters: Vec<Character>,
-    shaped_clusters: Vec<ShapedCluster>,
-    glyphs: Vec<Glyph>,
+    shaped_clusters: ThinVec<ShapedCluster>,
+    glyphs: ThinVec<Glyph>,
     fonts: Vec<FontInstance>,
-    normalized_coords: Vec<NormalizedCoord>,
-    features: Vec<FontFeature>,
+    normalized_coords: ThinVec<NormalizedCoord>,
+    features: ThinVec<FontFeature>,
     /// See [`Self::has_safe_to_concat_flags`].
     pub(crate) has_safe_to_concat_flags: bool,
 }
@@ -423,8 +424,8 @@ pub struct ShapedRun {
 
 /// Append the clusters and glyphs of `glyph_buffer`.
 pub(crate) fn push_glyph_buffer(
-    shaped_clusters: &mut Vec<ShapedCluster>,
-    glyphs: &mut Vec<Glyph>,
+    shaped_clusters: &mut ThinVec<ShapedCluster>,
+    glyphs: &mut ThinVec<Glyph>,
     glyph_buffer: &harfrust::Buffer,
     font_unit_scale: f32,
     is_rtl: bool,
@@ -499,8 +500,8 @@ pub(crate) fn push_glyph_buffer(
 /// * `produce_safe_to_concat_flags` - Whether `HarfRust` was asked to produce the unsafe-to-concat
 ///   glyph flags.
 fn process_shaped_clusters<'a>(
-    shaped_clusters: &mut Vec<ShapedCluster>,
-    glyphs: &mut Vec<Glyph>,
+    shaped_clusters: &mut ThinVec<ShapedCluster>,
+    glyphs: &mut ThinVec<Glyph>,
     scale_factor: f32,
     glyph_infos: impl Iterator<Item = &'a harfrust::GlyphInfo>,
     glyph_positions: impl Iterator<Item = &'a harfrust::GlyphPosition>,
@@ -525,8 +526,8 @@ fn process_shaped_clusters<'a>(
         cluster: &Cluster,
         char_end: usize,
         characters: &[Character],
-        shaped_clusters: &mut Vec<ShapedCluster>,
-        glyphs: &mut Vec<Glyph>,
+        shaped_clusters: &mut ThinVec<ShapedCluster>,
+        glyphs: &mut ThinVec<Glyph>,
     ) {
         let first_character = &characters[cluster.characters_start];
         let is_newline = first_character.whitespace == Whitespace::Newline;
