@@ -2187,3 +2187,16 @@ fn brackets_are_understood() {
         r#"3,5});4,5,6,;,9,true,0.5;1,2;x}=,`,4;1,2;[}\]]=;2,3,4;},"],true,false,2;1,5;1,2;5,1,3;2,2,3,8;1,;3"#
     );
 }
+
+/// Names are looked up in a table once a function has many variables. That
+/// must find the same ones.
+#[test]
+fn scopes_are_the_same_with_many_names() {
+    let script = include_str!("../tests/data/scopes.js");
+    let (_, report) = run(&format!("<script>{script}</script>"));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let line = format!("{:?}", report.console);
+    assert!(line.contains("[true,10,12,"), "{line}");
+    let expected = r#""inner",1,"arg","arg!1","block","deep","block""#;
+    assert!(line.replace('\\', "").contains(expected), "{line}");
+}

@@ -22682,6 +22682,7 @@ typedef struct JSFunctionDef {
 
     JSVarDef *vars;
     uint32_t *vars_htab; // indexes into vars[]
+    bool has_with_var; /* headless-chicken: one of vars[] is a 'with' object */
     int var_size; /* allocated size for vars[] */
     int var_count;
     JSVarDef *args;
@@ -24612,6 +24613,52 @@ static int find_var_htab(JSFunctionDef *fd, JSAtom var_name)
     return -1; // pacify compiler
 }
 
+/* headless-chicken: where to start looking for 'name' among the variables
+   seen from 'scope_level'. That is the variable itself or the end of the
+   list if the table of names can tell, as bundled scripts declare hundreds
+   of variables in one scope. Only valid once the scopes are linked. */
+static int first_scope_var(JSFunctionDef *fd, int scope_level, JSAtom name)
+{
+    uint32_t i, j, m, *p;
+    int idx, level;
+
+    if (!fd->vars_htab || fd->has_with_var || scope_level < 1 ||
+        fd->has_parameter_expressions)
+        goto walk;
+    idx = -1;
+    i = hash32(name);
+    j = 1;
+    m = fd->var_count + fd->var_count/5;
+    m = UINT32_MAX >> clz32(m);
+    for (;;) {
+        p = &fd->vars_htab[i & m];
+        if (*p == UINT32_MAX)
+            break;
+        if (fd->vars[*p].var_name == name && fd->vars[*p].scope_level != 0) {
+            if (idx >= 0)
+                goto walk; /* the innermost one counts */
+            idx = *p;
+        }
+        i += j;
+        j += 1; // quadratic probing
+    }
+    if (idx < 0)
+        return -1;
+    /* parents come before their children */
+    level = fd->vars[idx].scope_level;
+    while (scope_level > level)
+        scope_level = fd->scopes[scope_level].parent;
+    return scope_level == level ? idx : -1;
+ walk:
+    return fd->scopes[scope_level].first;
+}
+
+/* headless-chicken: false if no variable has this name */
+static bool may_have_var(JSFunctionDef *fd, JSAtom name)
+{
+    return !fd->vars_htab || find_var_htab(fd, name) >= 0;
+}
+
 /* return the variable index or -1 if not found,
    add ARGUMENT_VAR_OFFSET for argument variables */
 static int find_arg(JSContext *ctx, JSFunctionDef *fd, JSAtom name)
@@ -24680,6 +24727,8 @@ static int find_var_in_child_scope(JSContext *ctx, JSFunctionDef *fd,
                                    JSAtom name, int scope_level)
 {
     int i;
+    if (!may_have_var(fd, name))
+        return -1;
     for(i = 0; i < fd->var_count; i++) {
         JSVarDef *vd = &fd->vars[i];
         if (vd->var_name == name && vd->scope_level == 0) {
@@ -24716,6 +24765,8 @@ static JSGlobalVar *find_lexical_global_var(JSFunctionDef *fd, JSAtom name)
 static int find_lexical_decl(JSContext *ctx, JSFunctionDef *fd, JSAtom name,
                              int scope_idx, bool check_catch_var)
 {
+    if (!may_have_var(fd, name))
+        scope_idx = -1;
     while (scope_idx >= 0) {
         JSVarDef *vd = &fd->vars[scope_idx];
         if (vd->var_name == name &&
@@ -24820,6 +24871,8 @@ static int add_var(JSContext *ctx, JSFunctionDef *fd, JSAtom name)
     memset(vd, 0, sizeof(*vd));
     vd->var_name = JS_DupAtom(ctx, name);
     vd->func_pool_idx = -1;
+    if (name == JS_ATOM__with_)
+        fd->has_with_var = true;
     if (update_var_htab(ctx, fd))
         goto fail;
     return fd->var_count - 1;
@@ -34489,7 +34542,7 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
 
     /* resolve local scoped variables */
     var_idx = -1;
-    for (idx = s->scopes[scope_level].first; idx >= 0;) {
+    for (idx = first_scope_var(s, scope_level, var_name); idx >= 0;) {
         vd = &s->vars[idx];
         if (vd->var_name == var_name) {
             if (op == OP_scope_put_var || op == OP_scope_make_ref) {
@@ -34654,7 +34707,7 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
     for (fd = s; fd->parent;) {
         scope_level = fd->parent_scope_level;
         fd = fd->parent;
-        for (idx = fd->scopes[scope_level].first; idx >= 0;) {
+        for (idx = first_scope_var(fd, scope_level, var_name); idx >= 0;) {
             vd = &fd->vars[idx];
             if (vd->var_name == var_name) {
                 if (op == OP_scope_put_var || op == OP_scope_make_ref) {
