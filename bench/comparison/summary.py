@@ -5,8 +5,7 @@ OUT = HERE + "/../../frontend/src/comparison.json"
 def load(name):
     with open(f"{HERE}/results/{name}.json") as f: return json.load(f)
 r3 = lambda x: float(f"{x:.3g}")
-text, shot, long, batch, serve = load("text"), load("shot"), load("long"), load("batch"), load("serve-2")
-batch |= load("batch-2")  # another program disturbed the first run of the script-built pages
+text, shot, long, batch, serve = load("text"), load("shot"), load("long"), load("batch"), load("serve")
 def one(d, key, name):
     c = d[key]; assert c["hc"]["failed"] == c["bb"]["failed"] == 0
     return dict(name=name, time=[r3(c[t]["wall"]["median"]) for t in ("hc", "bb")], memory=[r3(c[t]["foot"]["median"]) for t in ("hc", "bb")])
