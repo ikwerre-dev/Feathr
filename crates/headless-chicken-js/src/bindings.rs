@@ -555,6 +555,42 @@ pub(crate) fn install<'js>(
             st.doc.draw_as(node, &file);
         }
     });
+    // Asks for another global object, for a worker. It arrives through
+    // `__headless_chicken_realm`.
+    native!("makeRealm", s, move || s.borrow_mut().realms_wanted += 1);
+    // A script a worker waits for.
+    native!("importScript", s, move |url: String| -> Option<String> {
+        let mut st = s.borrow_mut();
+        crate::load_script(&mut st, None, &url).map(|(_, source)| source)
+    });
+    api.set(
+        "runScript",
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>, source: String, name: String| -> Result<()> {
+                let mut options = rquickjs::context::EvalOptions::default();
+                options.strict = false;
+                options.filename = Some(name);
+                ctx.eval_with_options(source, options)
+            },
+        )?,
+    )?;
+    // The source is only given for modules that are not at their address.
+    native!("runModule", s, move |ctx: Ctx<'js>,
+                                  url: String,
+                                  source: Option<String>|
+          -> Result<rquickjs::Promise<'js>> {
+        let source = match source {
+            Some(source) => Some(source),
+            None => crate::load_script(&mut s.borrow_mut(), None, &url).map(|(_, source)| source),
+        };
+        let source = source
+            .ok_or_else(|| Exception::throw_type(&ctx, &format!("{url} could not be loaded")))?;
+        let module = rquickjs::Module::declare(ctx.clone(), url.as_str(), source)?;
+        module.meta()?.set("url", url)?;
+        Ok(module.eval()?.1)
+    });
+    native!("paints", s, move || s.borrow_mut().paints());
     // Opens a WebSocket or an event stream; what happens to it arrives
     // through `__headless_chicken_heard`.
     native!("connect", s, move |url: String,

@@ -2000,3 +2000,83 @@ fn canvases_work_without_a_painter() {
         "true,,16,20,true,data:,"
     );
 }
+
+#[test]
+fn workers_have_a_global_object_of_their_own() {
+    let mut files = HashMap::new();
+    for (name, source) in [
+        (
+            "work/main.js",
+            r#"
+            importScripts("helper.js");
+            var count = 1;
+            self.onmessage = async ({ data, ports }) => {
+                const { list, when, bytes } = data;
+                const plain = Object.getPrototypeOf(data) === Object.prototype && list instanceof Array && when instanceof Date && bytes instanceof Uint8Array;
+                const reply = await (await fetch("data.txt")).text();
+                setTimeout(() => postMessage([typeof document, typeof window, self instanceof WorkerGlobalScope, plain, helped(20), self.count, reply, location.pathname, name].join()), 5);
+                ports[0]?.postMessage("through the port");
+            };
+            "#,
+        ),
+        (
+            "work/helper.js",
+            "const factor = 2; function helped(n) { return n * factor }",
+        ),
+        ("work/data.txt", "answer"),
+        (
+            "work/module.js",
+            "import { two } from './two.js'; postMessage({ two, url: import.meta.url })",
+        ),
+        ("work/two.js", "export const two = 2"),
+    ] {
+        files.insert(
+            format!("https://headless-chicken.test/{name}"),
+            source.to_owned(),
+        );
+    }
+    let (_, report) = run_with(
+        r##"<script>
+        const worker = new Worker("/work/main.js", { name: "helper" });
+        const { port1, port2 } = new MessageChannel();
+        port1.onmessage = (e) => console.log(e.data);
+        worker.onmessage = (e) => { console.log(e.data, typeof count, e.data.length > 5); worker.terminate(); };
+        worker.postMessage({ list: [1], when: new Date(0), bytes: new Uint8Array(3) }, [port2]);
+        const module = new Worker("/work/module.js", { type: "module" });
+        module.addEventListener("message", (e) => console.log(JSON.stringify(e.data)));
+        const code = "onmessage = (e) => { if (e.data > 1) throw new TypeError('too much'); postMessage(e.data + 1); }";
+        const inline = new Worker(URL.createObjectURL(new Blob([code])));
+        inline.onmessage = (e) => { console.log("inline", e.data); inline.postMessage(e.data); };
+        inline.onerror = (e) => { console.log(e.message); e.preventDefault(); };
+        inline.postMessage(1);
+        const missing = new Worker("/work/nothing.js");
+        missing.onerror = (e) => { console.log("missing"); e.preventDefault(); };
+        try { new Worker("https://elsewhere.test/x.js") } catch (e) { console.log(e.name) }
+        const shared = new SharedWorker("data:text/javascript,onconnect=(e)=>e.ports[0].postMessage('shared')");
+        shared.port.onmessage = (e) => console.log(e.data);
+        </script>"##,
+        Box::new(MapLoader(files)),
+        &JsConfig::default(),
+    );
+    assert!(report.errors.is_empty(), "{report:?}");
+    let mut lines: Vec<_> = report
+        .console
+        .iter()
+        .filter(|line| !line.text.contains("fetch failed"))
+        .map(|line| line.text.as_str())
+        .collect();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        [
+            "SecurityError",
+            "Uncaught TypeError: too much",
+            "inline 2",
+            "missing",
+            "shared",
+            "through the port",
+            "undefined,undefined,true,true,40,1,answer,/work/main.js,helper undefined true",
+            r#"{"two":2,"url":"https://headless-chicken.test/work/module.js"}"#,
+        ]
+    );
+}

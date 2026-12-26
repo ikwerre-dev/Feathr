@@ -441,17 +441,40 @@ __headless_chicken_withInternals((I) => {
 
   // --------------------------------------------------- messages and blobs
   class MessagePort extends EventTarget {
-    postMessage(data) {
-      const to = this._other;
-      if (typeof data === "object" && data) data = structuredClone(data);
-      setTimeout(() => {
-        if (to._closed) return;
-        const e = new Event("message");
-        e.data = data;
-        to.dispatchEvent(e);
-      }, 0);
+    constructor() {
+      super();
+      for (const [name, value] of [["_queue", []], ["_heard", null], ["_other", null]]) Object.defineProperty(this, name, { value, writable: true });
     }
-    start() {}
+    get [Symbol.toStringTag]() {
+      return "MessagePort";
+    }
+    postMessage(data, transfer) {
+      this._other?._take(data, Array.isArray(transfer) ? transfer : (transfer?.transfer ?? []));
+    }
+    // Copies here, so that a worker gets values of its own kind.
+    _take(data, transfer) {
+      if (typeof data === "object" && data) data = structuredClone(data, { transfer });
+      const ports = transfer.filter((v) => Object.prototype.toString.call(v) === "[object MessagePort]");
+      const e = new MessageEvent("message", { data, ports });
+      if (this._queue) this._queue.push(e);
+      else this._send(e);
+    }
+    _send(e) {
+      I.addTimer(() => this._closed || this.dispatchEvent(e), 0, [], false);
+    }
+    // Messages wait until somebody listens.
+    start() {
+      const queue = this._queue ?? [];
+      this._queue = null;
+      for (const e of queue) this._send(e);
+    }
+    get onmessage() {
+      return this._heard;
+    }
+    set onmessage(fn) {
+      this._heard = fn;
+      this.start();
+    }
     close() {
       this._closed = true;
     }

@@ -45,6 +45,8 @@ pub(crate) enum Chunk {
     Canvas,
     /// WebGL contexts (`webgl.js`).
     Webgl,
+    /// Web workers (`realm.js`).
+    Realm,
 }
 
 impl Chunk {
@@ -61,6 +63,7 @@ impl Chunk {
             "database" => Some(Self::Database),
             "canvas" => Some(Self::Canvas),
             "webgl" => Some(Self::Webgl),
+            "realm" => Some(Self::Realm),
             _ => None,
         }
     }
@@ -78,6 +81,7 @@ impl Chunk {
             Self::Database => "headless-chicken:database",
             Self::Canvas => "headless-chicken:canvas",
             Self::Webgl => "headless-chicken:webgl",
+            Self::Realm => "headless-chicken:realm",
         }
     }
 
@@ -94,11 +98,12 @@ impl Chunk {
             Self::Database => include_str!("database.js"),
             Self::Canvas => include_str!("canvas.js"),
             Self::Webgl => include_str!("webgl.js"),
+            Self::Realm => include_str!("realm.js"),
         }
     }
 
     fn cache(self) -> &'static OnceLock<Option<Vec<u8>>> {
-        static CACHES: [OnceLock<Option<Vec<u8>>>; 11] = [const { OnceLock::new() }; 11];
+        static CACHES: [OnceLock<Option<Vec<u8>>>; 12] = [const { OnceLock::new() }; 12];
         &CACHES[self as usize]
     }
 }

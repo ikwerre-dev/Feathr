@@ -291,7 +291,76 @@ __headless_chicken_withInternals((I) => {
     }
   }
 
+  // -------------------------------------------------------------- text
+  // The text as it is shown: without what is hidden, with a line break
+  // around blocks and a tab between cells.
+  const SILENT = new Set(["script", "style", "noscript", "template", "head", "title", "meta", "link", "canvas", "video", "audio", "iframe", "object", "select", "textarea", "svg"]);
+  function innerText(root) {
+    const shown = (el) => (SILENT.has(el.localName) ? "none" : F.computed(el.__h, "display") || BLOCKS.has(el.localName) && "block" || "inline");
+    // What a browser does for elements that are not shown.
+    if (!root.isConnected || shown(root) === "none") return root.textContent;
+    let out = "";
+    let breaks = 0;
+    let space = false;
+    const add = (text) => {
+      if (out && breaks) out += "\n".repeat(breaks);
+      else if (space && out && !/\s$/.test(out)) out += " ";
+      breaks = 0;
+      space = false;
+      out += text;
+    };
+    // Frames: the next child to visit, and what to do at the end.
+    const stack = [[root.firstChild, null, F.computed(root.__h, "white-space")]];
+    while (stack.length) {
+      const frame = stack[stack.length - 1];
+      const node = frame[0];
+      if (!node) {
+        stack.pop();
+        frame[1]?.();
+        continue;
+      }
+      frame[0] = node.nextSibling;
+      if (node.nodeType === 3) {
+        const pre = /^(pre|break)/.test(frame[2]);
+        const text = pre ? node.data : node.data.replace(/[ \t\n\r]+/g, " ");
+        if (pre) {
+          if (text) add(text);
+          continue;
+        }
+        if (text.startsWith(" ")) space = true;
+        if (text.trim()) {
+          add(text.trim());
+          space = text.endsWith(" ");
+        }
+        continue;
+      }
+      if (node.nodeType !== 1) continue;
+      if (node.localName === "br") {
+        out += "\n";
+        space = false;
+        continue;
+      }
+      const display = shown(node);
+      if (display === "none") continue;
+      const cell = display === "table-cell";
+      const block = !cell && !/^(inline|contents|ruby)/.test(display);
+      const lines = node.localName === "p" ? 2 : 1;
+      if (block) breaks = Math.max(breaks, lines);
+      const after = () => {
+        if (block) breaks = Math.max(breaks, lines);
+        else if (cell && node.nextElementSibling) {
+          out += "\t";
+          space = false;
+        }
+      };
+      stack.push([node.firstChild, after, F.computed(node.__h, "white-space")]);
+    }
+    return out;
+  }
+  const BLOCKS = new Set("address article aside blockquote body dd details dialog div dl dt fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hr html li main nav ol p pre section table tr ul".split(" "));
+
   I.provide("view", {
+    innerText,
     getComputedStyle, scrollElement, scrollPage, scrollIntoView, MutationObserver, ResizeObserver, watch,
     position: (el) => scrolled.get(el) ?? [0, 0],
     has: (el) => scrolled.has(el),

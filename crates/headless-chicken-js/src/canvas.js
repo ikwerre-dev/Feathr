@@ -599,7 +599,7 @@ __headless_chicken_withInternals((I) => {
       let size = sizes.get(key);
       if (!size) {
         if (sizes.size > 5000) sizes.clear();
-        sizes.set(key, (size = F.measure(s.font, String(text)) ?? [0, 0, 0, 0, 0]));
+        sizes.set(key, (size = F.paints() ? F.measure(s.font, String(text)) : [String(text).length * 5, 7, 2, 9, 2]));
       }
       const [width, above, below, ascent, descent] = size;
       const before = width * { left: 0, start: 0, center: 0.5, right: 1, end: 1 }[s.align];

@@ -299,6 +299,7 @@
 
   let consoleLines = 0;
   function reportError(e) {
+    if (host) return host.failed(e);
     F.console("error", e && e.stack ? `${e}\n${e.stack}` : String(e));
   }
 
@@ -843,13 +844,13 @@
       this.remove();
     }
     get innerText() {
-      return this.textContent;
+      return chunk("view").innerText(this);
     }
     set innerText(v) {
       this.textContent = v;
     }
     get outerText() {
-      return this.textContent;
+      return this.innerText;
     }
     get nextElementSibling() {
       let n = this.nextSibling;
@@ -1905,12 +1906,22 @@
   let timerSeq = 0;
   const timers = new Map();
   const realNow = () => F.elapsed();
+  // In a worker, what it may use of its page; see realm.js.
+  let host = null;
+  // The global objects of the page's workers.
+  const realms = new Set();
+  const now = () => (host ? host.now() : vnow);
+  function clearTimer(id) {
+    if (host) host.clearTimer(id);
+    else timers.delete(id);
+  }
   function addTimer(fn, delay, args, repeat) {
     if (typeof fn !== "function") {
       const code = String(fn);
       fn = () => (0, eval)(code);
     }
     const ms = Math.max(0, Number(delay) || 0);
+    if (host) return host.addTimer(fn, ms, args, repeat);
     const id = ++timerSeq;
     timers.set(id, { due: vnow + ms, fn, args, every: repeat ? Math.max(1, ms) : 0, seq: id });
     return id;
@@ -1938,7 +1949,7 @@
 
   const performance = {
     timeOrigin: Date.now(),
-    now: () => vnow + realNow(),
+    now: () => now() + realNow(),
     mark: (...args) => chunk("data").measuring.mark(...args),
     measure: (...args) => chunk("data").measuring.measure(...args),
     getEntries: () => loaded.data?.measuring.getEntries() ?? [],
@@ -2112,6 +2123,11 @@
     setDocHref: (href) => (docHref = href),
     automation: () => automation(),
     listens,
+    now,
+    clearTimer,
+    realms,
+    host: () => host,
+    setHost: (page) => (host = page),
     pixelsOf: (source) => chunk("canvas").pixelsOf(source),
     needsElements: () => !!loaded.elements,
     provide: (name, api) => {
@@ -2344,14 +2360,14 @@
     ),
     setTimeout: (fn, ms, ...args) => addTimer(fn, ms, args, false),
     setInterval: (fn, ms, ...args) => addTimer(fn, ms, args, true),
-    clearTimeout: (id) => timers.delete(id),
-    clearInterval: (id) => timers.delete(id),
-    clearImmediate: (id) => timers.delete(id),
+    clearTimeout: (id) => clearTimer(id),
+    clearInterval: (id) => clearTimer(id),
+    clearImmediate: (id) => clearTimer(id),
     setImmediate: (fn, ...args) => addTimer(fn, 0, args, false),
     requestAnimationFrame: (fn) => addTimer(() => fn(performance.now()), 16, [], false),
-    cancelAnimationFrame: (id) => timers.delete(id),
+    cancelAnimationFrame: (id) => clearTimer(id),
     requestIdleCallback: (fn) => addTimer(() => fn({ didTimeout: false, timeRemaining: () => 50 }), 1, [], false),
-    cancelIdleCallback: (id) => timers.delete(id),
+    cancelIdleCallback: (id) => clearTimer(id),
     queueMicrotask: (fn) => Promise.resolve().then(fn),
     structuredClone: (v, options) => (typeof v !== "symbol" && Object(v) !== v ? v : chunk("data").structuredClone(v, options)),
     fetch: (input, init) => chunk("net").fetch(input, init),
@@ -2469,6 +2485,7 @@
   );
   lazyNames("view", "MutationObserver ResizeObserver");
   lazyNames("elements", "ShadowRoot");
+  lazyNames("realm", "Worker SharedWorker");
   lazyNames("data", "FileReader CryptoKey SubtleCrypto PerformanceEntry PerformanceMark PerformanceMeasure PerformanceObserver BroadcastChannel");
   lazyNames("database", "indexedDB IDBFactory IDBDatabase IDBObjectStore IDBIndex IDBKeyRange IDBTransaction IDBRequest IDBOpenDBRequest IDBCursor IDBCursorWithValue IDBVersionChangeEvent");
   lazyNames("net", "Headers Request Response XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload WebSocket EventSource");
@@ -2513,7 +2530,6 @@
     return nav ? [nav.url, nav.body === null ? "GET" : "POST", nav.body ?? ""] : null;
   };
   globalThis.__headless_chicken_vnow = () => vnow;
-  globalThis.__headless_chicken_fetched = (...answer) => chunk("net").fetched(...answer);
   // Elements are global variables under their ids.
   globalThis.__headless_chicken_names = (names) => {
     for (const name of names) {
@@ -2526,12 +2542,24 @@
     }
   };
   globalThis.__headless_chicken_pictured = (id, made) => chunk("canvas").pictured(id, made);
-  globalThis.__headless_chicken_heard = (...said) => chunk("net").heard(...said);
+  // Bytes for a worker have to be of its own kind.
+  const ownBytes = (v) => (host && typeof v === "object" && v ? new Uint8Array(v) : v);
+  globalThis.__headless_chicken_fetched = (id, status, body, ...rest) => {
+    for (const realm of realms) realm.__headless_chicken_fetched(id, status, body, ...rest);
+    loaded.net?.fetched(id, status, ownBytes(body), ...rest);
+  };
+  globalThis.__headless_chicken_heard = (id, kind, data, code) => {
+    for (const realm of realms) realm.__headless_chicken_heard(id, kind, data, code);
+    loaded.net?.heard(id, kind, ownBytes(data), code);
+  };
+  globalThis.__headless_chicken_realm = (realm) => chunk("realm").arrived(realm);
+  globalThis.__headless_chicken_enter = (page) => chunk("realm").enter(page);
   globalThis.__headless_chicken_rejection = (promise, reason, handled) => {
     if (handled) rejected.delete(promise);
     else rejected.set(promise, reason);
   };
   globalThis.__headless_chicken_flushRejections = () => {
+    for (const realm of realms) realm.__headless_chicken_flushRejections();
     for (const [promise, reason] of [...rejected]) {
       rejected.delete(promise);
       const event = new Event("unhandledrejection", { cancelable: true });

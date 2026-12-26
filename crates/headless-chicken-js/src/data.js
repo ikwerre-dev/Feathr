@@ -8,9 +8,8 @@ __headless_chicken_withInternals((I) => {
   const fail = (message, name) => new DOMException(message, name);
 
   // --------------------------------------------------- structured clone
-  const WRAPPED = [Boolean, Number, String, BigInt];
+  const WRAPPED = ["Boolean", "Number", "String", "BigInt"];
   const ERRORS = { Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError };
-  const VIEWS = Object.getPrototypeOf(Uint8Array);
   // Copies without recursion, so that a deep value cannot overflow.
   function structuredClone(value, { transfer = [] } = {}) {
     const copies = new Map();
@@ -28,23 +27,24 @@ __headless_chicken_withInternals((I) => {
       let out;
       const kind = Object.prototype.toString.call(v).slice(8, -1);
       if (Array.isArray(v)) out = new Array(v.length);
-      else if (v instanceof Date) out = new Date(v.getTime());
-      else if (v instanceof RegExp) out = new RegExp(v.source, v.flags);
-      else if (v instanceof Map) out = new Map();
-      else if (v instanceof Set) out = new Set();
+      // By name, as values of workers and frames have classes of their own.
+      else if (kind === "Date") out = new Date(v.getTime());
+      else if (kind === "RegExp") out = new RegExp(v.source, v.flags);
+      else if (kind === "Map") out = new Map();
+      else if (kind === "Set") out = new Set();
       else if (kind === "ArrayBuffer") out = moved.has(v) ? v.transfer() : v.slice(0);
       else if (kind === "SharedArrayBuffer") out = v;
-      else if (v instanceof VIEWS) out = new v.constructor(copy(v.buffer), v.byteOffset, v.length);
-      else if (v instanceof DataView) out = new DataView(copy(v.buffer), v.byteOffset, v.byteLength);
-      else if (v instanceof Error) {
+      else if (ArrayBuffer.isView(v) && kind !== "DataView") out = new globalThis[kind](copy(v.buffer), v.byteOffset, v.length);
+      else if (kind === "DataView") out = new DataView(copy(v.buffer), v.byteOffset, v.byteLength);
+      else if (kind === "Error") {
         const C = ERRORS[v.name] ?? Error;
         out = Object.create(C.prototype);
         for (const k of ["message", "stack", "cause"]) {
           if (Object.hasOwn(v, k)) Object.defineProperty(out, k, { value: k === "cause" ? copy(v[k]) : String(v[k]), writable: true, configurable: true, enumerable: false });
         }
-      } else if (WRAPPED.some((C) => v instanceof C)) out = Object(v.valueOf());
+      } else if (WRAPPED.includes(kind)) out = Object(v.valueOf());
       else if (v instanceof web().DOMException) out = new DOMException(v.message, v.name);
-      else if (v instanceof web().Blob || v instanceof CryptoKey || kind === "ImageData" || kind === "ImageBitmap" || v instanceof DOMRect) out = v; // Never change.
+      else if (v instanceof web().Blob || v._b || v instanceof CryptoKey || kind === "ImageData" || kind === "ImageBitmap" || kind === "OffscreenCanvas" || v instanceof DOMRect) out = v; // Never change.
       else if (moved.has(v)) out = v;
       else if (v instanceof I.Node || v instanceof EventTarget || v instanceof Event || v instanceof Promise || v instanceof WeakMap || v instanceof WeakSet || v === window) refuse(`A ${kind}`);
       else out = {};
@@ -70,7 +70,7 @@ __headless_chicken_withInternals((I) => {
     blobs.set(url, blob);
     return url;
   };
-  const blobAt = (url) => blobs.get(url.split("#")[0]) ?? null;
+  const blobAt = (url) => blobs.get(url.split("#")[0]) ?? I.host()?.blobAt(url) ?? null;
   const dataUrl = (type, bytes) => `data:${type || "application/octet-stream"};base64,${btoa(latin1(bytes))}`;
 
   class FileReader extends EventTarget {

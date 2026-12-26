@@ -30,7 +30,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use headless_chicken_dom::{Change, Document, Geometry, Limits, MAX_DOM_BYTES, NodeId};
-use rquickjs::{CatchResultExt, Context, Function, IntoJs, Module, Runtime, TypedArray, Value};
+use rquickjs::{
+    CatchResultExt, Context, Function, IntoJs, Module, Persistent, Runtime, TypedArray, Value,
+};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -573,6 +575,8 @@ pub(crate) struct State {
     layout: Option<Option<Box<dyn PageLayout>>>,
     /// Like `layout`.
     painter: Option<Option<Box<dyn Painter>>>,
+    /// Global objects for workers that scripts wait for.
+    pub(crate) realms_wanted: usize,
     /// Ids that are global variables already.
     named: std::collections::HashSet<String>,
     /// Requests for images.
@@ -656,6 +660,7 @@ impl State {
             rejections: Rc::new(Cell::new(false)),
             layout: None,
             painter: None,
+            realms_wanted: 0,
             named: std::collections::HashSet::new(),
             images: Vec::new(),
             images_left: MAX_IMAGES,
@@ -1009,12 +1014,21 @@ pub fn run_page(
     }
 }
 
+/// What to do after a turn of the event loop.
+enum Flow {
+    Again,
+    Stop,
+    Found,
+}
+
 /// A page whose JavaScript keeps running between calls, so a caller can
 /// click, type and wait on it like a user would.
 ///
 /// Not `Send`: the interpreter lives on the thread that created it.
 pub struct JsPage {
-    // Field order is drop order: the context must go before the runtime.
+    // Field order is drop order: contexts must go before the runtime.
+    /// Global objects of the page's workers.
+    realms: RefCell<Vec<Context>>,
     context: Context,
     runtime: Runtime,
     state: Rc<RefCell<State>>,
@@ -1157,6 +1171,7 @@ impl JsPage {
             prelude_cache::evaluate(&ctx, prelude_cache::Chunk::Prelude)
         })?;
         Ok(Self {
+            realms: RefCell::default(),
             context,
             runtime,
             state: Rc::clone(state),
@@ -1188,16 +1203,16 @@ impl JsPage {
                 drain(&ctx, &self.state);
                 run_pending(&ctx, &self.state);
             }
-            let found = self.settle(&ctx, wait);
-            self.state.borrow_mut().report.wait_for_found = found;
-            call_hook(&ctx, &self.state, "__headless_chicken_syncForms", ());
         });
+        let found = self.settle(wait);
+        self.state.borrow_mut().report.wait_for_found = found;
+        self.sync();
         self.note_timeout();
     }
 
     /// Runs timers as `wait` asks. Returns whether `wait_for` matched, or
     /// `None` without one.
-    fn settle(&self, ctx: &rquickjs::Ctx<'_>, wait: &Wait) -> Option<bool> {
+    fn settle(&self, wait: &Wait) -> Option<bool> {
         let selector = wait.wait_for.as_deref();
         self.state.borrow_mut().patience = match selector {
             Some(_) => self.config.network_budget,
@@ -1215,14 +1230,20 @@ impl JsPage {
             return Some(true);
         }
         if selector.is_none() && wait.wait_until == WaitUntil::Load {
-            while !self.state.borrow().expired() && deliver(ctx, &self.state) {}
+            while !self.state.borrow().expired() {
+                self.make_realms();
+                if !self.context.with(|ctx| deliver(&ctx, &self.state)) {
+                    break;
+                }
+            }
             return None;
         }
-        let now: f64 = ctx
-            .globals()
-            .get::<_, Function<'_>>("__headless_chicken_vnow")
-            .and_then(|f| f.call(()))
-            .unwrap_or(0.0);
+        let now: f64 = self.context.with(|ctx| {
+            ctx.globals()
+                .get::<_, Function<'_>>("__headless_chicken_vnow")
+                .and_then(|f| f.call(()))
+                .unwrap_or(0.0)
+        });
         let span = wait
             .wait_ms
             .map_or(self.config.virtual_horizon, Duration::from_millis)
@@ -1236,44 +1257,84 @@ impl JsPage {
         while !self.state.borrow().expired()
             && self.state.borrow().report.timers_run < self.state.borrow().timer_limit
         {
-            // The clock only moves once nothing is loading, so a page's own
-            // request timeouts don't fire while the network is busy.
-            let busy = {
-                let st = self.state.borrow();
-                !st.in_flight.is_empty() || !st.fetched.is_empty()
-            };
-            let until = if busy { -1.0 } else { horizon };
-            let status: i32 = match ctx
-                .globals()
-                .get::<_, Function<'_>>("__headless_chicken_runNextTimer")
-            {
-                Ok(f) => match f.call((until,)).catch(ctx) {
-                    Ok(code) => code,
-                    Err(err) => {
-                        self.state.borrow_mut().error(err.to_string());
-                        1
+            self.make_realms();
+            let flow = self.context.with(|ctx| {
+                // The clock only moves once nothing is loading, so a page's own
+                // request timeouts don't fire while the network is busy.
+                let busy = {
+                    let st = self.state.borrow();
+                    !st.in_flight.is_empty() || !st.fetched.is_empty() || st.realms_wanted > 0
+                };
+                let until = if busy { -1.0 } else { horizon };
+                let status: i32 = match ctx
+                    .globals()
+                    .get::<_, Function<'_>>("__headless_chicken_runNextTimer")
+                {
+                    Ok(f) => match f.call((until,)).catch(&ctx) {
+                        Ok(code) => code,
+                        Err(err) => {
+                            self.state.borrow_mut().error(err.to_string());
+                            1
+                        }
+                    },
+                    Err(_) => 0,
+                };
+                if status != 1 {
+                    if !busy && !self.overhear(&mut listening, selector.is_some()) {
+                        return Flow::Stop;
                     }
-                },
-                Err(_) => 0,
-            };
-            if status != 1 {
-                if !busy && !self.overhear(&mut listening, selector.is_some()) {
-                    break;
+                    deliver(&ctx, &self.state);
+                    if found() == Some(true) {
+                        return Flow::Found;
+                    }
+                    return Flow::Again;
                 }
-                deliver(ctx, &self.state);
+                self.state.borrow_mut().report.timers_run += 1;
+                drain(&ctx, &self.state);
+                run_pending(&ctx, &self.state);
                 if found() == Some(true) {
-                    return Some(true);
+                    return Flow::Found;
                 }
-                continue;
-            }
-            self.state.borrow_mut().report.timers_run += 1;
-            drain(ctx, &self.state);
-            run_pending(ctx, &self.state);
-            if found() == Some(true) {
-                return Some(true);
+                Flow::Again
+            });
+            match flow {
+                Flow::Again => {}
+                Flow::Stop => break,
+                Flow::Found => return Some(true),
             }
         }
         found()
+    }
+
+    /// Makes the global objects scripts wait for. No other context may be in
+    /// use meanwhile.
+    fn make_realms(&self) {
+        let wanted = std::mem::take(&mut self.state.borrow_mut().realms_wanted);
+        for _ in 0..wanted {
+            if let Err(err) = self.make_realm() {
+                self.state
+                    .borrow_mut()
+                    .error(format!("starting a worker: {err}"));
+            }
+        }
+    }
+
+    fn make_realm(&self) -> Result<(), String> {
+        let realm = Context::full(&self.runtime).map_err(|e| e.to_string())?;
+        let global = realm.with(|ctx| -> Result<_, String> {
+            bindings::install(&ctx, Rc::clone(&self.state), Rc::new(|| true))
+                .map_err(|e| format!("installing bindings: {e}"))?;
+            prelude_cache::evaluate(&ctx, prelude_cache::Chunk::Prelude)?;
+            Ok(Persistent::save(&ctx, ctx.globals()))
+        })?;
+        self.context.with(|ctx| {
+            if let Ok(global) = global.restore(&ctx) {
+                call_hook(&ctx, &self.state, "__headless_chicken_realm", (global,));
+                drain(&ctx, &self.state);
+            }
+        });
+        self.realms.borrow_mut().push(realm);
+        Ok(())
     }
 
     /// Waits a little for something to arrive over an open connection.
@@ -1317,6 +1378,13 @@ impl JsPage {
             self.state.borrow_mut().report.timers_run += 1;
             drain(ctx, &self.state);
         }
+    }
+
+    /// Copies what only scripts see, such as typed text, into the document.
+    fn sync(&self) {
+        self.context.with(|ctx| {
+            call_hook(&ctx, &self.state, "__headless_chicken_syncForms", ());
+        });
     }
 
     fn note_timeout(&self) {
@@ -1402,10 +1470,10 @@ impl JsPage {
                 .map_err(|e| ActError::Script(e.to_string()));
             drain(&ctx, &self.state);
             run_pending(&ctx, &self.state);
-            self.settle(&ctx, &Wait::default());
-            call_hook(&ctx, &self.state, "__headless_chicken_syncForms", ());
             result
         });
+        self.settle(&Wait::default());
+        self.sync();
         self.note_timeout();
         result
     }
@@ -1414,11 +1482,8 @@ impl JsPage {
     /// `wait_ms` of virtual time). Returns whether `wait_for` matched.
     pub fn wait(&mut self, wait: &Wait) -> Option<bool> {
         self.renew_budget();
-        let found = self.context.with(|ctx| {
-            let found = self.settle(&ctx, wait);
-            call_hook(&ctx, &self.state, "__headless_chicken_syncForms", ());
-            found
-        });
+        let found = self.settle(wait);
+        self.sync();
         self.note_timeout();
         found
     }
@@ -1432,23 +1497,34 @@ impl JsPage {
             )));
         }
         self.renew_budget();
-        let result = self.context.with(|ctx| {
+        let value = self.context.with(|ctx| {
             let mut options = rquickjs::context::EvalOptions::default();
             options.strict = false;
             options.filename = Some("eval.js".to_owned());
             let value = ctx
-                .eval_with_options::<rquickjs::Value<'_>, _>(source, options)
+                .eval_with_options::<Value<'_>, _>(source, options)
                 .catch(&ctx)
                 .map_err(|e| ActError::Script(e.to_string()));
             drain(&ctx, &self.state);
             run_pending(&ctx, &self.state);
-            call_hook(&ctx, &self.state, "__headless_chicken_syncForms", ());
-            let mut value = value?;
+            value.map(|value| {
+                let waits = value
+                    .as_promise()
+                    .is_some_and(|p| p.state() == rquickjs::promise::PromiseState::Pending);
+                (Persistent::save(&ctx, value), waits)
+            })
+        });
+        if matches!(value, Ok((_, true))) {
+            self.settle(&Wait::default());
+        }
+        self.sync();
+        let result = self.context.with(|ctx| {
+            let mut value = value?
+                .0
+                .restore(&ctx)
+                .map_err(|e| ActError::Script(e.to_string()))?;
             if let Some(promise) = value.as_promise().cloned() {
-                if promise.state() == rquickjs::promise::PromiseState::Pending {
-                    self.settle(&ctx, &Wait::default());
-                }
-                value = match promise.result::<rquickjs::Value<'_>>() {
+                value = match promise.result::<Value<'_>>() {
                     Some(result) => result
                         .catch(&ctx)
                         .map_err(|e| ActError::Script(e.to_string()))?,
@@ -1495,11 +1571,13 @@ impl JsPage {
     /// Stops the page and returns its document and report.
     pub fn finish(self) -> (Document, JsReport) {
         let Self {
+            realms,
             context,
             runtime,
             state,
             ..
         } = self;
+        drop(realms);
         drop(context);
         drop(runtime);
         into_parts(state)
