@@ -1,0 +1,27 @@
+{
+  "name": "headless-chicken",
+  "version": "0.1.0",
+  "description": "TypeScript client for the Headless Chicken headless browser.",
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ikwerre-dev/headless-chicken.git",
+    "directory": "sdk/typescript"
+  },
+  "keywords": ["headless", "browser", "scraping", "screenshot", "pdf", "automation"],
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" }
+  },
+  "files": ["dist", "README.md"],
+  "scripts": {
+    "build": "tsc",
+    "prepack": "tsc",
+    "test": "tsc && node --test test/*.test.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  }
+}
