@@ -7,6 +7,10 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Much more of what popular sites use: import maps, `import.meta.url`,
+  `DOMParser`, tree walkers, `<style>` sheets that scripts add rules to (the
+  rules show in screenshots), a canvas context that draws nothing, and some
+  sixty classes that pages test for, such as `DocumentType` and `NodeList`.
 - `Intl` and the `toLocale…` methods, in English: dates with time zones,
   numbers, currencies, plurals, lists, relative times, sorting and text
   segments. Other languages are accepted and written in English. Pages that
@@ -118,6 +122,11 @@ All notable changes to this project are documented here. The format follows
 - A `max-age` too large for a date made the request fail.
 
 ### Fixed
+- `document.implementation.createHTMLDocument` returns a new document. It used
+  to return the page itself, so a test that jQuery runs could empty the page.
+- Pages may load 256 scripts and `fetch` answers instead of 64.
+- `firstChild`, `nextSibling` and the like no longer list all children, which
+  made walking long lists slow.
 - `ReadableStream.tee()` kept writing to a branch the page had cancelled, and
   failed with "The stream is closed". Next.js sites such as leerob.com then
   showed only their error page.

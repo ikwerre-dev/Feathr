@@ -124,7 +124,11 @@ impl rquickjs::loader::Loader for Loader {
         // and loads its imports, which comes back here.
         let loaded = self.0.borrow_mut().load(&url);
         match loaded {
-            Ok((status, source)) if status < 400 => Module::declare(ctx.clone(), name, source),
+            Ok((status, source)) if status < 400 => {
+                let module = Module::declare(ctx.clone(), name, source)?;
+                module.meta()?.set("url", name)?;
+                Ok(module)
+            }
             Ok((status, _)) => Err(Error::new_loading_message(name, format!("HTTP {status}"))),
             Err(err) => Err(Error::new_loading_message(name, err)),
         }

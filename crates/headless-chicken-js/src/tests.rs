@@ -1337,6 +1337,11 @@ fn browser_classes_that_pages_test_for_exist() {
         console.log(e.type, e.detail);
         Object.defineProperty(DOMException.prototype, "code", { get: () => 1, configurable: true });
         console.log(new DOMException("m", "AbortError").code);
+        console.log(window.name.split("#").length, typeof History.prototype.go, history instanceof History, navigator instanceof Navigator);
+        const h = document.createElement("h2"); document.body.append(h, document.createElement("ul"));
+        console.log(h instanceof HTMLHeadingElement, h instanceof HTMLUListElement, document.body.children.item(1) === h);
+        const range = document.createRange(); range.selectNodeContents(document.body);
+        console.log(range.getBoundingClientRect().width, range.endOffset, range.createContextualFragment("<i></i>").firstChild.localName);
     </script>"##,
     );
     assert_eq!(
@@ -1350,6 +1355,9 @@ fn browser_classes_that_pages_test_for_exist() {
             "0",
             "go 5",
             "20",
+            "1 function true true",
+            "true false true",
+            "0 3 i",
         ]
     );
 }
@@ -1382,7 +1390,10 @@ fn rules_added_by_scripts_reach_the_style_element() {
 #[test]
 fn import_maps_name_modules() {
     let files = [
-        ("https://cdn.test/react.js", "export default 'react'"),
+        (
+            "https://cdn.test/react.js",
+            "export default 'react ' + import.meta.url",
+        ),
         (
             "https://headless-chicken.test/lib/a/b.js",
             "export default 'b'",
@@ -1400,5 +1411,10 @@ fn import_maps_name_modules() {
         &JsConfig::default(),
     );
     let lines: Vec<_> = report.console.iter().map(|l| l.text.as_str()).collect();
-    assert_eq!(lines, ["react b", "no"], "{:?}", report.errors);
+    assert_eq!(
+        lines,
+        ["react https://cdn.test/react.js b", "no"],
+        "{:?}",
+        report.errors
+    );
 }

@@ -140,7 +140,7 @@ impl Default for JsConfig {
             network_budget: Duration::from_secs(30),
             virtual_horizon: Duration::from_secs(10),
             max_timers: 10_000,
-            max_loads: 64,
+            max_loads: 256,
             user_agent: concat!(
                 "Mozilla/5.0 (compatible; HeadlessChicken/",
                 env!("CARGO_PKG_VERSION"),
@@ -1226,8 +1226,11 @@ fn run_script(ctx: &rquickjs::Ctx<'_>, state: &Rc<RefCell<State>>, script: NodeI
     let result = match module {
         // Declaring a module loads its imports through `modules::Loader`,
         // so no borrow of the state may be held here.
-        Some(name) => Module::declare(ctx.clone(), name, source)
-            .and_then(Module::eval)
+        Some(name) => Module::declare(ctx.clone(), name.as_str(), source)
+            .and_then(|module| {
+                module.meta()?.set("url", name)?;
+                module.eval()
+            })
             .catch(ctx)
             .map(|(_, promise)| Some(promise)),
         None => {

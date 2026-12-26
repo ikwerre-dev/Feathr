@@ -3,7 +3,7 @@
 // page uses one.
 __headless_chicken_withInternals((I) => {
   "use strict";
-  const { EventTarget, Event, F, UIEvent, MouseEvent, Node, document } = I;
+  const { EventTarget, Event, F, UIEvent, MouseEvent, Node, HTMLElement, document } = I;
 
   class AbortSignal extends EventTarget {
     constructor() {
@@ -621,7 +621,81 @@ __headless_chicken_withInternals((I) => {
   const Attr = nameOnly((value) => value?.nodeType === 2);
   const HTMLUnknownElement = nameOnly();
   const ShadowRoot = nameOnly();
-  class Range {}
+  const HEADINGS = /^h[1-6]$/;
+  const TAGS = {
+    HTMLAreaElement: "area", HTMLBRElement: "br", HTMLDetailsElement: "details", HTMLDialogElement: "dialog", HTMLEmbedElement: "embed",
+    HTMLFieldSetElement: "fieldset", HTMLHeadingElement: HEADINGS, HTMLHRElement: "hr", HTMLLabelElement: "label", HTMLLIElement: "li",
+    HTMLObjectElement: "object", HTMLOListElement: "ol", HTMLOptGroupElement: "optgroup", HTMLParagraphElement: "p", HTMLPictureElement: "picture",
+    HTMLPreElement: "pre", HTMLProgressElement: "progress", HTMLQuoteElement: /^(blockquote|q)$/, HTMLSlotElement: "slot", HTMLSourceElement: "source",
+    HTMLTableElement: "table", HTMLTableCellElement: /^t[dh]$/, HTMLTableRowElement: "tr", HTMLTableSectionElement: /^t(head|body|foot)$/,
+    HTMLTitleElement: "title", HTMLTrackElement: "track", HTMLUListElement: "ul",
+  };
+  const byTag = Object.fromEntries(
+    Object.entries(TAGS).map(([name, tag]) => {
+      const is = (el) => el instanceof HTMLElement && (typeof tag === "string" ? el.localName === tag : tag.test(el.localName));
+      return [name, class extends HTMLElement { static [Symbol.hasInstance](value) { return is(value); } }];
+    }),
+  );
+  const Navigator = nameOnly((value) => value === navigator);
+  const Location = nameOnly((value) => value === I.location);
+  const Screen = nameOnly((value) => value === screen);
+  const Performance = nameOnly((value) => value === performance);
+  const IntersectionObserverEntry = nameOnly();
+  Object.assign(IntersectionObserverEntry.prototype, { isIntersecting: false, intersectionRatio: 0 });
+  // Remembers its ends. Text has no position while scripts run.
+  class Range {
+    constructor() {
+      this.startContainer = this.endContainer = document;
+      this.startOffset = this.endOffset = 0;
+    }
+    get collapsed() {
+      return this.startContainer === this.endContainer && this.startOffset === this.endOffset;
+    }
+    get commonAncestorContainer() {
+      let node = this.startContainer;
+      while (node && !node.contains(this.endContainer)) node = node.parentNode;
+      return node ?? document;
+    }
+    setStart(node, offset) {
+      this.startContainer = node;
+      this.startOffset = offset;
+    }
+    setEnd(node, offset) {
+      this.endContainer = node;
+      this.endOffset = offset;
+    }
+    selectNodeContents(node) {
+      this.setStart(node, 0);
+      this.setEnd(node, node.childNodes.length);
+    }
+    selectNode(node) {
+      this.selectNodeContents(node);
+    }
+    collapse(toStart = false) {
+      if (toStart) this.setEnd(this.startContainer, this.startOffset);
+      else this.setStart(this.endContainer, this.endOffset);
+    }
+    cloneRange() {
+      return Object.assign(new Range(), this);
+    }
+    detach() {}
+    createContextualFragment(html) {
+      const holder = document.createElement("div");
+      holder.innerHTML = html;
+      const fragment = document.createDocumentFragment();
+      for (const child of holder.childNodes) fragment.appendChild(child);
+      return fragment;
+    }
+    getBoundingClientRect() {
+      return new DOMRect();
+    }
+    getClientRects() {
+      return [];
+    }
+    toString() {
+      return this.startContainer === this.endContainer ? this.startContainer.textContent : "";
+    }
+  }
   class DocumentType extends Node {
     get nodeType() {
       return 10;
@@ -906,6 +980,7 @@ __headless_chicken_withInternals((I) => {
     NodeList, HTMLCollection, NamedNodeMap, DOMTokenList, DOMStringMap, Attr, DocumentType, ShadowRoot, Range, Selection, HTMLUnknownElement,
     NodeFilter, TreeWalker, NodeIterator, DOMParser, XMLSerializer, doctype,
     CSSStyleDeclaration, StyleSheet, CSSStyleSheet, StyleSheetList, CSSRule, SVGAnimatedString, Path2D, CanvasRenderingContext2D,
+    ...byTag, Navigator, Location, Screen, Performance, IntersectionObserverEntry,
     canvas2d: (canvas) => new CanvasRenderingContext2D(canvas),
     AbortController, AbortSignal, FormData, TextEncoder, TextDecoder, DOMException,
     ReadableStream, WritableStream, TransformStream, TextDecoderStream, TextEncoderStream,

@@ -298,7 +298,7 @@
       return p instanceof Element ? p : null;
     }
     get childNodes() {
-      return F.children(this.__h).map(wrap);
+      return nodeList(F.children(this.__h).map(wrap));
     }
     get firstChild() {
       return wrap(F.near(this.__h, 0));
@@ -395,7 +395,7 @@
   // Shared by elements, documents and fragments.
   const ParentNodeMixin = {
     get children() {
-      return this.childNodes.filter((n) => n instanceof Element);
+      return nodeList(this.childNodes.filter((n) => n instanceof Element));
     },
     get childElementCount() {
       return this.children.length;
@@ -434,8 +434,11 @@
   };
   const mixin = (C, m) => Object.defineProperties(C.prototype, Object.getOwnPropertyDescriptors(m));
 
+  function itemOf(i) {
+    return this[i] ?? null;
+  }
   function nodeList(arr) {
-    arr.item = (i) => arr[i] ?? null;
+    arr.item = itemOf;
     return arr;
   }
   function cssEscape(s) {
@@ -946,7 +949,7 @@
 
   class HTMLAnchorElement extends HTMLElement {}
   reflectUrl(HTMLAnchorElement, ["href"]);
-  reflect(HTMLAnchorElement, ["target", "rel", "download"]);
+  reflect(HTMLAnchorElement, ["target", "rel", "download", "hreflang", "type"]);
   for (const part of ["protocol", "host", "hostname", "port", "pathname", "search", "hash", "origin"]) {
     Object.defineProperty(HTMLAnchorElement.prototype, part, {
       get() {
@@ -980,11 +983,12 @@
       return Number(this.getAttribute("height") ?? 0);
     }
   }
+  HTMLImageElement.prototype.decode = () => Promise.resolve();
   reflectUrl(HTMLImageElement, ["src"]);
   reflect(HTMLImageElement, ["alt", "srcset", "sizes", "loading", "width", "height"]);
   class HTMLLinkElement extends HTMLElement {}
   reflectUrl(HTMLLinkElement, ["href"]);
-  reflect(HTMLLinkElement, ["rel", "type", "as", "media"]);
+  reflect(HTMLLinkElement, ["rel", "type", "as", "media", "hreflang"]);
   class HTMLMetaElement extends HTMLElement {}
   reflect(HTMLMetaElement, ["name", "content", "charset"]);
 
@@ -1368,7 +1372,7 @@
       return e;
     }
     createRange() {
-      return { selectNodeContents() {}, createContextualFragment: (html) => { const d = this.createElement("div"); d.innerHTML = html; const f = this.createDocumentFragment(); for (const c of d.childNodes) f.appendChild(c); return f; } };
+      return new (chunk("webapis").Range)();
     }
     createTreeWalker(root, whatToShow, filter) {
       return new (chunk("webapis").TreeWalker)(root, whatToShow, filter);
@@ -1956,6 +1960,7 @@
     InputEvent,
     UIEvent,
     Node,
+    HTMLElement,
     detachedDocument,
     nodeList,
     EventTarget,
@@ -2066,6 +2071,18 @@
       return value === window;
     }
   }
+  class History {
+    pushState(state, _t, url) {
+      this.state = state;
+      if (url) location.href = docHref = new URL(url, location.href).href;
+    }
+    replaceState(state, _t, url) {
+      this.pushState(state, _t, url);
+    }
+    back() {}
+    forward() {}
+    go() {}
+  }
   class DOMRect {
     constructor(x = 0, y = 0, width = 0, height = 0) {
       Object.assign(this, { x, y, width, height });
@@ -2085,6 +2102,7 @@
 
   const globals = {
     Window,
+    History,
     DOMRect,
     DOMRectReadOnly: DOMRect,
     AbortController: lazyClass("AbortController"),
@@ -2116,6 +2134,9 @@
     MathMLElement,
     window,
     self: window,
+    name: "",
+    frameElement: null,
+    opener: null,
     globalThis: window,
     top: window,
     parent: window,
@@ -2148,20 +2169,7 @@
       javaEnabled: () => false,
       permissions: { query: () => Promise.resolve({ state: "denied", onchange: null, ...noopListenerTarget }) },
     },
-    history: {
-      length: 1,
-      state: null,
-      pushState(state, _t, url) {
-        this.state = state;
-        if (url) location.href = docHref = new URL(url, location.href).href;
-      },
-      replaceState(state, _t, url) {
-        this.pushState(state, _t, url);
-      },
-      back() {},
-      forward() {},
-      go() {},
-    },
+    history: Object.assign(Object.create(History.prototype), { length: 1, state: null }),
     screen: { width: viewWidth, height: viewHeight, availWidth: viewWidth, availHeight: viewHeight, colorDepth: 24, pixelDepth: 24 },
     innerWidth: viewWidth,
     innerHeight: viewHeight,
@@ -2192,6 +2200,7 @@
     setInterval: (fn, ms, ...args) => addTimer(fn, ms, args, true),
     clearTimeout: (id) => timers.delete(id),
     clearInterval: (id) => timers.delete(id),
+    clearImmediate: (id) => timers.delete(id),
     setImmediate: (fn, ...args) => addTimer(fn, 0, args, false),
     requestAnimationFrame: (fn) => addTimer(() => fn(performance.now()), 16, [], false),
     cancelAnimationFrame: (id) => timers.delete(id),
@@ -2298,7 +2307,9 @@
   for (const name of (
     "ErrorEvent PromiseRejectionEvent MessageEvent ProgressEvent PopStateEvent HashChangeEvent PageTransitionEvent StorageEvent TransitionEvent AnimationEvent SubmitEvent WheelEvent DragEvent ClipboardEvent CloseEvent CompositionEvent " +
     "NodeList HTMLCollection NamedNodeMap DOMTokenList DOMStringMap Attr DocumentType ShadowRoot Range Selection NodeFilter TreeWalker NodeIterator DOMParser XMLSerializer " +
-    "CSSStyleDeclaration StyleSheet CSSStyleSheet StyleSheetList CSSRule SVGAnimatedString Path2D CanvasRenderingContext2D HTMLUnknownElement"
+    "CSSStyleDeclaration StyleSheet CSSStyleSheet StyleSheetList CSSRule SVGAnimatedString Path2D CanvasRenderingContext2D HTMLUnknownElement IntersectionObserverEntry Navigator Location Screen Performance " +
+    // Elements without a class of their own.
+    "HTMLAreaElement HTMLBRElement HTMLDetailsElement HTMLDialogElement HTMLEmbedElement HTMLFieldSetElement HTMLHeadingElement HTMLHRElement HTMLLabelElement HTMLLIElement HTMLObjectElement HTMLOListElement HTMLOptGroupElement HTMLParagraphElement HTMLPictureElement HTMLPreElement HTMLProgressElement HTMLQuoteElement HTMLSlotElement HTMLSourceElement HTMLTableElement HTMLTableCellElement HTMLTableRowElement HTMLTableSectionElement HTMLTitleElement HTMLTrackElement HTMLUListElement"
   ).split(" ")) {
     Object.defineProperty(globalThis, name, {
       get: () => chunk("webapis")[name],
