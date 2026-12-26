@@ -2821,3 +2821,30 @@ fn texts_and_comments_have_neighbours() {
         ]
     );
 }
+
+#[test]
+fn media_have_tracks_and_drawings_have_classes() {
+    let (_, report) = run(
+        r##"<video><track kind=captions srclang=en src=/a.vtt></video><svg><a href=/x></a></svg><script>
+        const [video, track, svg, a] = document.querySelectorAll("video, track, svg, svg a");
+        console.log(video.canPlayType("video/mp4") === "", track instanceof HTMLTrackElement);
+        console.log(track.track.cues, track.track.kind, track.track.mode, track.track === track.track);
+        console.log(video.textTracks.length, video.textTracks[0] === track.track, video.textTracks === video.textTracks);
+        video.currentTime = 3; video.paused = false; video.muted = true;
+        console.log(video.currentTime, video.paused, String(video.duration), video.volume, video.muted);
+        console.log(svg instanceof SVGGraphicsElement, a instanceof SVGAElement, typeof a.href);
+    </script>"##,
+    );
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let console: Vec<_> = report.console.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(
+        console,
+        [
+            "true true",
+            "null captions disabled true",
+            "1 true true",
+            "3 true NaN 1 true",
+            "true false string"
+        ]
+    );
+}

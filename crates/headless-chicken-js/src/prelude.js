@@ -1546,7 +1546,40 @@
     }
     pause() {}
     load() {}
+    canPlayType() {
+      return "";
+    }
+    get textTracks() {
+      const tracks = [...this.querySelectorAll("track")].map((el) => el.track);
+      return Object.assign(cached(this, "textTracks", () => Object.assign([], noopListenerTarget)), { length: 0 }, tracks);
+    }
   }
+  // Nothing is ever played: these are what a player starts with.
+  for (const [name, value] of Object.entries({ currentTime: 0, duration: NaN, paused: true, ended: false, seeking: false, volume: 1, playbackRate: 1, readyState: 0, networkState: 0, error: null })) {
+    Object.defineProperty(HTMLMediaElement.prototype, name, {
+      get() {
+        return this["_" + name] ?? value;
+      },
+      set(v) {
+        if (/^(currentTime|volume|playbackRate)$/.test(name)) Object.defineProperty(this, "_" + name, { value: +v, configurable: true });
+      },
+      enumerable: true,
+      configurable: true,
+    });
+  }
+  reflectUrl(HTMLMediaElement, ["src", "poster"]);
+  reflect(HTMLMediaElement, ["preload"]);
+  reflectBool(HTMLMediaElement, ["autoplay", "controls", "loop", "muted", "playsInline"]);
+  // Subtitles, which are never loaded.
+  class HTMLTrackElement extends HTMLElement {
+    get track() {
+      const { kind, label, srclang: language, id } = this;
+      return cached(this, "track", () => Object.assign(new EventTarget(), { kind, label, language, id, mode: "disabled", cues: null, activeCues: null }));
+    }
+  }
+  reflectUrl(HTMLTrackElement, ["src"]);
+  reflect(HTMLTrackElement, ["kind", "label", "srclang"]);
+  reflectBool(HTMLTrackElement, ["default"]);
 
   class SVGElement extends Element {
     get ownerSVGElement() {
@@ -1582,6 +1615,7 @@
     canvas: HTMLCanvasElement,
     video: HTMLMediaElement,
     audio: HTMLMediaElement,
+    track: HTMLTrackElement,
   };
 
   class DocumentFragment extends Node {
@@ -2586,6 +2620,7 @@
     HTMLMediaElement,
     HTMLVideoElement: HTMLMediaElement,
     HTMLAudioElement: HTMLMediaElement,
+    HTMLTrackElement,
     HTMLDivElement: HTMLElement,
     HTMLSpanElement: HTMLElement,
     HTMLBodyElement: HTMLElement,
@@ -2630,9 +2665,9 @@
     "webapis",
       "ErrorEvent PromiseRejectionEvent MessageEvent ProgressEvent PopStateEvent HashChangeEvent PageTransitionEvent StorageEvent TransitionEvent AnimationEvent SubmitEvent WheelEvent DragEvent ClipboardEvent CloseEvent CompositionEvent " +
       "NodeList HTMLCollection NamedNodeMap DOMTokenList DOMStringMap Attr DocumentType Range Selection NodeFilter TreeWalker NodeIterator DOMParser XMLSerializer " +
-      "CSSStyleDeclaration StyleSheet CSSStyleSheet StyleSheetList CSSRule SVGAnimatedString HTMLUnknownElement IntersectionObserverEntry Navigator Location Screen Performance " +
+      "CSSStyleDeclaration StyleSheet CSSStyleSheet StyleSheetList CSSRule SVGAElement SVGGraphicsElement SVGAnimatedString HTMLUnknownElement IntersectionObserverEntry Navigator Location Screen Performance " +
       // Elements without a class of their own.
-      "HTMLAreaElement HTMLBRElement HTMLEmbedElement HTMLFieldSetElement HTMLHeadingElement HTMLHRElement HTMLLabelElement HTMLLIElement HTMLObjectElement HTMLOListElement HTMLOptGroupElement HTMLParagraphElement HTMLPictureElement HTMLPreElement HTMLProgressElement HTMLQuoteElement HTMLSourceElement HTMLTableElement HTMLTableCellElement HTMLTableRowElement HTMLTableSectionElement HTMLTitleElement HTMLTrackElement HTMLUListElement",
+      "HTMLAreaElement HTMLBRElement HTMLEmbedElement HTMLFieldSetElement HTMLHeadingElement HTMLHRElement HTMLLabelElement HTMLLIElement HTMLObjectElement HTMLOListElement HTMLOptGroupElement HTMLParagraphElement HTMLPictureElement HTMLPreElement HTMLProgressElement HTMLQuoteElement HTMLSourceElement HTMLTableElement HTMLTableCellElement HTMLTableRowElement HTMLTableSectionElement HTMLTitleElement HTMLUListElement",
   );
   Object.defineProperty(document, "adoptedStyleSheets", {
     get: () => {

@@ -216,6 +216,11 @@ All notable changes to this project are documented here. The format follows
 - A `max-age` too large for a date made the request fail.
 
 ### Fixed
+- Sites built with Vite, VitePress or Svelte could stay half empty. Links now
+  have `relList`, and say when their file has loaded or failed, which also turns
+  on stylesheets that wait for that. Texts and comments have `before`, `after`,
+  `replaceWith` and `splitText`, and videos have `textTracks` and the other
+  properties players read.
 - Text that needs a fallback font, such as Thai or Chinese, could look a little
   different from one screenshot to the next.
 
