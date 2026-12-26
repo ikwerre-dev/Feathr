@@ -7,6 +7,8 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- A [/comparison](https://headless-chicken.pxxl.pro/comparison) page on the
+  website, with its scripts and raw results in `bench/comparison`.
 - Pages as PDF: `headless-chicken pdf`, `POST /v1/pdf` and `Browser::pdf`, and
   `page.pdf()` of Puppeteer and Playwright. Text stays text, links work, and
   headings make an outline.
