@@ -21,8 +21,11 @@ mod sink;
 mod tokenizer;
 mod tree;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use html5ever::local_name;
 use selectors::matching::SelectorCaches;
 use serde::{Deserialize, Serialize};
@@ -141,6 +144,8 @@ pub const FRAGMENT: &str = "headless-chicken-fragment";
 pub struct Document {
     tree: Tree,
     base_url: Option<Url>,
+    /// What canvases show, as a CSS declaration.
+    pictures: HashMap<NodeId, Arc<str>>,
 }
 
 impl Document {
@@ -152,6 +157,7 @@ impl Document {
         let mut doc = Self {
             tree: sink::parse_document(html),
             base_url: base_url.cloned(),
+            pictures: HashMap::new(),
         };
         if html.contains("shadowrootmode") {
             doc.attach_declared_shadows();
@@ -167,7 +173,17 @@ impl Document {
     /// The document as HTML to draw: cut to `limits`, without scripts and
     /// comments.
     pub fn to_drawable_html(&self, limits: Limits) -> String {
-        serialize::serialize_for_drawing(&self.tree, limits)
+        serialize::serialize_for_drawing(&self.tree, &self.pictures, limits)
+    }
+
+    /// Shows a PNG file on an element, such as a canvas, when it is drawn.
+    /// The document itself stays as it is.
+    pub fn draw_as(&mut self, id: NodeId, png: &[u8]) {
+        let data = BASE64.encode(png);
+        let css = format!(
+            "background:url(data:image/png;base64,{data}) 0 0/100% 100% no-repeat content-box"
+        );
+        self.pictures.insert(id, css.into());
     }
 
     /// The base URL links are resolved against, if any.

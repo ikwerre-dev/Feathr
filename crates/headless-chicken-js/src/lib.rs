@@ -18,6 +18,7 @@
 
 mod bindings;
 mod crypto;
+mod gl;
 mod modules;
 mod prelude_cache;
 
@@ -91,6 +92,12 @@ pub trait ResourceLoader {
         None
     }
 
+    /// What draws on the canvases of the page. Called once, the first time
+    /// a script draws. `None` (the default) leaves every picture blank.
+    fn painter(&mut self) -> Option<Box<dyn Painter>> {
+        None
+    }
+
     /// What `document.cookie` shows, or `None` (the default) when this
     /// loader keeps no cookies.
     fn cookies(&mut self) -> Option<String> {
@@ -121,6 +128,8 @@ pub struct PageRequest {
     pub body: Option<Vec<u8>>,
     /// Which cookies go along.
     pub credentials: Credentials,
+    /// Whether this is an image to show, which may come from any site.
+    pub image: bool,
 }
 
 /// Which cookies a [`PageRequest`] carries.
@@ -199,6 +208,32 @@ pub trait PageLayout {
     fn scroll(&mut self, id: NodeId, x: f64, y: f64, patience: Duration);
     /// Whether a condition as in `@supports` holds.
     fn supports(&mut self, condition: String, patience: Duration) -> bool;
+}
+
+/// The size of a text: its width, then how far its letters and its font reach
+/// above and below the baseline.
+pub type TextExtent = [f64; 5];
+
+/// Draws the pictures of a page. A picture is known by a number.
+pub trait Painter {
+    /// A CSS color as red, green, blue and opacity.
+    fn color(&mut self, css: &str) -> Option<[u8; 4]>;
+    /// An empty picture, unless it would be too large.
+    fn make(&mut self, width: u32, height: u32) -> Option<u32>;
+    /// Takes an image file. Gives the picture, its width and its height.
+    fn decode(&mut self, file: Vec<u8>) -> Option<(u32, u32, u32)>;
+    /// Lets go of a picture.
+    fn discard(&mut self, id: u32);
+    /// Runs drawing commands until `deadline`. Returns whether it ran all.
+    fn draw(&mut self, id: u32, commands: &[f64], texts: &[String], deadline: Instant) -> bool;
+    /// How large a text is in a CSS `font`.
+    fn measure(&mut self, font: &str, text: &str) -> TextExtent;
+    /// Red, green, blue and opacity of the pixels of a part of a picture.
+    fn read(&mut self, id: u32, x: i32, y: i32, width: u32, height: u32) -> Option<Vec<u8>>;
+    /// Replaces pixels, given in rows of `width`.
+    fn write(&mut self, id: u32, x: i32, y: i32, width: u32, pixels: Vec<u8>);
+    /// The picture as a file of a MIME type, or another type if it must be.
+    fn encode(&mut self, id: u32, kind: &str, quality: f64) -> Option<(&'static str, Vec<u8>)>;
 }
 
 /// A loader that refuses every request. Useful for tests and offline runs.
@@ -344,6 +379,12 @@ const LAID_OUT: Limits = Limits {
 
 /// Longest wait for stylesheets when a script first asks for the layout.
 const LAYOUT_PATIENCE: Duration = Duration::from_secs(5);
+
+/// Elements whose ids scripts can use as variables.
+const MAX_NAMES: usize = 1000;
+
+/// Images scripts can load on one page.
+const MAX_IMAGES: usize = 200;
 
 /// Most WebSockets and event streams a page may have open.
 const MAX_CONNECTIONS: usize = 32;
@@ -530,6 +571,14 @@ pub(crate) struct State {
     rejections: Rc<Cell<bool>>,
     /// Made when a script first needs it; `Some(None)` if there is none.
     layout: Option<Option<Box<dyn PageLayout>>>,
+    /// Like `layout`.
+    painter: Option<Option<Box<dyn Painter>>>,
+    /// Ids that are global variables already.
+    named: std::collections::HashSet<String>,
+    /// Requests for images.
+    images: Vec<u32>,
+    /// Images the page may still load.
+    pub(crate) images_left: usize,
     /// Conditions scripts asked about; the answers never change.
     supported: HashMap<String, bool>,
 }
@@ -606,6 +655,10 @@ impl State {
             fetched: VecDeque::new(),
             rejections: Rc::new(Cell::new(false)),
             layout: None,
+            painter: None,
+            named: std::collections::HashSet::new(),
+            images: Vec::new(),
+            images_left: MAX_IMAGES,
             supported: HashMap::new(),
         }
     }
@@ -659,6 +712,66 @@ impl State {
         let answer = ask(&mut *layout, self.time_left());
         self.layout = Some(Some(layout));
         Some(answer)
+    }
+
+    /// Asks the painter. The default without one.
+    pub(crate) fn paint<T: Default>(
+        &mut self,
+        ask: impl FnOnce(&mut dyn Painter, Instant) -> T,
+    ) -> T {
+        let deadline = self.deadline.get();
+        let painter = self.painter.get_or_insert_with(|| self.loader.painter());
+        painter
+            .as_deref_mut()
+            .map_or_else(T::default, |painter| ask(painter, deadline))
+    }
+
+    pub(crate) fn paints(&self) -> bool {
+        !matches!(self.painter, Some(None))
+    }
+
+    /// Ids of elements a script mentions, which are variables for it.
+    fn names_in(&mut self, source: &str) -> Vec<String> {
+        // Libraries and bundles don't count on them.
+        if source.len() > 64 * 1024 {
+            return Vec::new();
+        }
+        let root = self.doc.document_id();
+        let with_id = self.doc.query(root, "[id]", false).unwrap_or_default();
+        let mut names = Vec::new();
+        for id in with_id.into_iter().take(MAX_NAMES) {
+            let Some(name) = self.doc.attribute(id, "id") else {
+                continue;
+            };
+            let letter = |c: char| c.is_ascii_alphabetic() || c == '_' || c == '$';
+            let fits = name.len() <= 64
+                && name.starts_with(letter)
+                && name.chars().all(|c| letter(c) || c.is_ascii_digit());
+            if fits && !self.named.contains(name) && source.contains(name) {
+                self.named.insert(name.to_owned());
+                names.push(name.to_owned());
+            }
+        }
+        names
+    }
+
+    /// Starts loading an image. The page hears of it through
+    /// `__headless_chicken_pictured`.
+    pub(crate) fn start_image(&mut self, raw: &str) -> u32 {
+        let url = self.resolve(raw);
+        // Images must not use up what scripts need.
+        let loads = std::mem::replace(&mut self.loads_left, self.images_left);
+        let id = self.start_fetch(url, raw, |url| PageRequest {
+            url,
+            method: "GET".into(),
+            headers: Vec::new(),
+            body: None,
+            credentials: Credentials::SameOrigin,
+            image: true,
+        });
+        self.images_left = std::mem::replace(&mut self.loads_left, loads);
+        self.images.push(id);
+        id
     }
 
     fn time_left(&self) -> Duration {
@@ -1005,10 +1118,15 @@ impl JsPage {
             modules::Loader(Rc::clone(state)),
         );
         let interrupted = Rc::new(Cell::new(false));
+        let stop: Rc<dyn Fn() -> bool>;
         {
             let deadline = Rc::clone(&deadline);
             let interrupted = Rc::clone(&interrupted);
             let config = config.clone();
+            stop = {
+                let (deadline, config) = (Rc::clone(&deadline), config.clone());
+                Rc::new(move || config.stopped() || Instant::now() >= deadline.get())
+            };
             runtime.set_interrupt_handler(Some(Box::new(move || {
                 let stop = config.stopped() || Instant::now() >= deadline.get();
                 if stop {
@@ -1034,7 +1152,7 @@ impl JsPage {
         }
         let context = Context::full(&runtime).map_err(|e| e.to_string())?;
         context.with(|ctx| -> Result<(), String> {
-            bindings::install(&ctx, Rc::clone(state))
+            bindings::install(&ctx, Rc::clone(state), stop)
                 .map_err(|e| format!("installing bindings: {e}"))?;
             prelude_cache::evaluate(&ctx, prelude_cache::Chunk::Prelude)
         })?;
@@ -1541,6 +1659,10 @@ fn run_script(ctx: &rquickjs::Ctx<'_>, state: &Rc<RefCell<State>>, script: NodeI
     let classic = module.is_none();
     if classic {
         call_hook(ctx, state, "__headless_chicken_currentScript", (handle,));
+        let names = state.borrow_mut().names_in(&source);
+        if !names.is_empty() {
+            call_hook(ctx, state, "__headless_chicken_names", (names,));
+        }
     }
     let result = match module {
         // Declaring a module loads its imports through `modules::Loader`,
@@ -1630,6 +1752,15 @@ fn body_value<'js>(ctx: &rquickjs::Ctx<'js>, body: Vec<u8>) -> rquickjs::Result<
 fn hand_over(ctx: &rquickjs::Ctx<'_>, state: &Rc<RefCell<State>>, id: u32, event: PageEvent) {
     const HEARD: &str = "__headless_chicken_heard";
     match event {
+        PageEvent::Answer(result) if state.borrow().images.contains(&id) => {
+            let mut st = state.borrow_mut();
+            st.images.retain(|&image| image != id);
+            let file = result.ok().filter(|answer| answer.status < 400);
+            let picture = file.and_then(|file| st.paint(|painter, _| painter.decode(file.body)));
+            drop(st);
+            let picture = picture.map(|(id, width, height)| vec![id, width, height]);
+            call_hook(ctx, state, "__headless_chicken_pictured", (id, picture));
+        }
         PageEvent::Answer(result) => {
             let answer = result.unwrap_or_default();
             let headers: Vec<String> = answer

@@ -1049,6 +1049,83 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn scripts_draw_on_canvases() {
+        let server = FixtureServer::start().await;
+        let lines = logged(
+            &server,
+            "/login",
+            r##"
+            const canvas = document.createElement("canvas");
+            [canvas.width, canvas.height] = [100, 50];
+            const c = canvas.getContext("2d");
+            const at = (x, y) => [...c.getImageData(x, y, 1, 1).data].join();
+            c.fillStyle = "rgb(200 0 0)";
+            c.fillRect(0, 0, 50, 50);
+            const fade = c.createLinearGradient(50, 0, 100, 0);
+            fade.addColorStop(0, "#000");
+            fade.addColorStop(1, "#fff");
+            c.fillStyle = fade;
+            c.fillRect(50, 0, 50, 50);
+            out([c.fillStyle === fade, at(10, 10), at(75, 10)[0] > "0", at(200, 10)].join(" "));
+            c.save();
+            c.beginPath();
+            c.rect(0, 0, 5, 50);
+            c.clip();
+            c.translate(0, 10);
+            c.fillStyle = "blue";
+            c.fillRect(0, 0, 20, 20);
+            c.restore();
+            c.clearRect(20, 0, 10, 10);
+            out([at(2, 15), at(8, 15), at(25, 5), c.fillStyle === fade].join(" "));
+            c.fillStyle = "nonsense";
+            c.globalAlpha = 7;
+            const size = c.measureText("wide words").width;
+            c.font = "20px sans-serif";
+            out([c.globalAlpha, c.measureText("wide words").width / size, c.isPointInPath(new Path2D("M0 0h10v10h-10z"), 5, 5)].join(" "));
+            const image = new Image();
+            const url = canvas.toDataURL();
+            image.onload = async () => {
+                c.clearRect(0, 0, 100, 50);
+                c.drawImage(image, 0, 0);
+                out([image.naturalWidth, image.naturalHeight, image.complete, at(8, 15), url.slice(0, 22)].join(" "));
+                const gl = document.createElement("canvas").getContext("webgl");
+                gl.clearColor(0, 1, 0, 1);
+                gl.clear(gl.COLOR_BUFFER_BIT);
+                c.drawImage(gl.canvas, 0, 0);
+                const blob = await new Promise((done) => canvas.toBlob(done, "image/jpeg"));
+                const bitmap = await createImageBitmap(blob);
+                out([at(8, 15), blob.type, bitmap.width, gl instanceof WebGLRenderingContext].join(" "));
+            };
+            image.onerror = () => out("failed");
+            image.src = url;
+            const missing = new Image();
+            missing.addEventListener("error", () => out("missing"));
+            missing.src = "/nowhere.png";
+            "##,
+        )
+        .await;
+        assert_eq!(
+            lines[..3],
+            [
+                "true 200,0,0,255 true 0,0,0,0",
+                "0,0,255,255 200,0,0,255 0,0,0,0 true",
+                "1 2 true",
+            ]
+        );
+        let mut rest = lines[3..].to_vec();
+        rest.sort();
+        assert_eq!(
+            rest,
+            [
+                "0,255,0,255 image/jpeg 100 true",
+                "100 50 true 200,0,0,255 data:image/png;base64,",
+                "done",
+                "missing",
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn scripts_see_where_things_are() {
         let server = FixtureServer::start().await;
         let lines = logged(

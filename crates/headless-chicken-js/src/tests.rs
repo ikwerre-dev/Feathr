@@ -955,7 +955,7 @@ fn probe_prelude_eval() {
         let ctx = Context::full(&rt).unwrap();
         ctx.with(|ctx| {
             let t = Instant::now();
-            bindings::install(&ctx, Rc::clone(&state)).unwrap();
+            bindings::install(&ctx, Rc::clone(&state), Rc::new(|| false)).unwrap();
             install.push(t.elapsed().as_micros());
             let t = Instant::now();
             prelude_cache::evaluate(&ctx, prelude_cache::Chunk::Prelude).unwrap();
@@ -1969,5 +1969,34 @@ fn databases_keep_records_in_order() {
             "db,-1,1",
             "0",
         ]
+    );
+}
+
+#[test]
+fn elements_are_variables_under_their_ids() {
+    let (doc, report) = run(
+        r#"<p id=out></p><p id=taken>x</p><p id=kebab-case></p><script>
+        var taken = 5;
+        out.textContent = [typeof missing, taken, window.out === out].join();
+    </script><script>let out2 = out.textContent; out.textContent = out2 + "!"</script>"#,
+    );
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(doc.select("#out").unwrap()[0].text, "undefined,5,true!");
+}
+
+#[test]
+fn canvases_work_without_a_painter() {
+    let (doc, report) = run(
+        r#"<canvas id=c width=20 height=10></canvas><p id=out></p><script>
+        const ctx = c.getContext("2d");
+        ctx.fillRect(0, 0, 5, 5);
+        ctx.fillText("x", 1, 1);
+        out.textContent = [ctx === c.getContext("2d"), c.getContext("webgl"), ctx.getImageData(0, 0, 2, 2).data.length, c.width, ctx instanceof CanvasRenderingContext2D, c.toDataURL()].join();
+    </script>"#,
+    );
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(
+        doc.select("#out").unwrap()[0].text,
+        "true,,16,20,true,data:,"
     );
 }

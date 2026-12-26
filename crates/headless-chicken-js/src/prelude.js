@@ -1102,18 +1102,69 @@
   reflectBool(HTMLScriptElement, ["async", "defer", "noModule"]);
   class HTMLImageElement extends HTMLElement {
     get complete() {
-      return true;
+      return chunk("canvas").loadImage(this).done;
     }
     get naturalWidth() {
-      return Number(this.getAttribute("width") ?? 0);
+      return chunk("canvas").loadImage(this).picture?.width ?? 0;
     }
     get naturalHeight() {
-      return Number(this.getAttribute("height") ?? 0);
+      return chunk("canvas").loadImage(this).picture?.height ?? 0;
+    }
+    get currentSrc() {
+      return chunk("canvas").loadImage(this).url;
+    }
+    get x() {
+      return this.getBoundingClientRect().x;
+    }
+    get y() {
+      return this.getBoundingClientRect().y;
+    }
+    decode() {
+      return chunk("canvas").decodeImage(this);
+    }
+    setAttribute(name, value) {
+      super.setAttribute(name, value);
+      if (/^src(set)?$/i.test(name)) heeded(this);
+    }
+    addEventListener(type, ...rest) {
+      super.addEventListener(type, ...rest);
+      if (type === "load" || type === "error") heeded(this);
     }
   }
-  HTMLImageElement.prototype.decode = () => Promise.resolve();
+  // Whether anything hears an event of an element.
+  const listens = (el, type) => typeof el["on" + type] === "function" || !!listenerStore.get(el)?.get(type)?.length;
+  // Loads an image if a script waits for it. The others are only loaded for
+  // screenshots.
+  const heeded = (img) => {
+    if (img.hasAttribute("src") || img.hasAttribute("srcset")) chunk("canvas").consider(img);
+  };
+  for (const type of ["load", "error"]) {
+    Object.defineProperty(HTMLImageElement.prototype, "on" + type, {
+      get() {
+        return this["_on" + type] ?? inlineHandler(this, type);
+      },
+      set(fn) {
+        Object.defineProperty(this, "_on" + type, { value: fn, configurable: true });
+        if (fn) heeded(this);
+      },
+      configurable: true,
+    });
+  }
   reflectUrl(HTMLImageElement, ["src"]);
-  reflect(HTMLImageElement, ["alt", "srcset", "sizes", "loading", "width", "height"]);
+  reflect(HTMLImageElement, ["alt", "srcset", "sizes", "loading", "crossOrigin", "decoding", "fetchPriority"]);
+  // As wide and high as shown, or as asked for if it is not shown.
+  for (const [side, natural] of [["width", "naturalWidth"], ["height", "naturalHeight"]]) {
+    Object.defineProperty(HTMLImageElement.prototype, side, {
+      get() {
+        const asked = parseInt(this.getAttribute(side) ?? "", 10);
+        return asked >= 0 ? asked : this.isConnected ? Math.round(this.getBoundingClientRect()[side]) : this[natural];
+      },
+      set(v) {
+        this.setAttribute(side, String(v));
+      },
+      configurable: true,
+    });
+  }
   class HTMLLinkElement extends HTMLElement {}
   reflectUrl(HTMLLinkElement, ["href"]);
   reflect(HTMLLinkElement, ["rel", "type", "as", "media", "hreflang"]);
@@ -1362,12 +1413,37 @@
   }
   reflect(HTMLIFrameElement, ["srcdoc", "name", "width", "height", "allow", "loading"]);
   class HTMLCanvasElement extends HTMLElement {
-    getContext(type) {
-      return type === "2d" ? cached(this, "canvas2d", chunk("webapis").canvas2d) : null;
+    getContext(type, attributes) {
+      return chunk("canvas").getContext(this, String(type), attributes);
     }
-    toDataURL() {
-      return "data:,";
+    toDataURL(type, quality) {
+      return chunk("canvas").toDataURL(this, type, quality);
     }
+    toBlob(done, type, quality) {
+      chunk("canvas").toBlob(this, done, type, quality);
+    }
+    transferControlToOffscreen() {
+      return chunk("canvas").offscreen(this);
+    }
+    captureStream() {
+      return { getTracks: () => [], getVideoTracks: () => [], getAudioTracks: () => [] };
+    }
+    setAttribute(name, value) {
+      super.setAttribute(name, value);
+      if (loaded.canvas && /^(width|height)$/i.test(name)) chunk("canvas").resized(this);
+    }
+  }
+  for (const [side, usual] of [["width", 300], ["height", 150]]) {
+    Object.defineProperty(HTMLCanvasElement.prototype, side, {
+      get() {
+        const n = parseInt(this.getAttribute(side) ?? "", 10);
+        return n >= 0 ? n : usual;
+      },
+      set(v) {
+        this.setAttribute(side, String(Math.max(0, Math.trunc(v) || 0)));
+      },
+      configurable: true,
+    });
   }
   class HTMLMediaElement extends HTMLElement {
     play() {
@@ -2035,6 +2111,8 @@
     setNav: (nav) => (pendingNav = nav),
     setDocHref: (href) => (docHref = href),
     automation: () => automation(),
+    listens,
+    pixelsOf: (source) => chunk("canvas").pixelsOf(source),
     needsElements: () => !!loaded.elements,
     provide: (name, api) => {
       loaded[name] = api;
@@ -2109,12 +2187,12 @@
   // chunk; the stand-in's prototype then inherits the real one, so
   // `instanceof` and subclasses work.
   const lazyStubs = {};
-  function lazyClass(name, statics = []) {
+  function lazyClass(name, statics = [], from = "webapis") {
     const stub = function (...args) {
       if (!new.target) throw new TypeError(`Failed to construct '${name}': use 'new'`);
-      return Reflect.construct(chunk("webapis")[name], args, new.target);
+      return Reflect.construct(chunk(from)[name], args, new.target);
     };
-    for (const s of statics) stub[s] = (...args) => chunk("webapis")[name][s](...args);
+    for (const s of statics) stub[s] = (...args) => chunk(from)[name][s](...args);
     lazyStubs[name] = stub;
     return stub;
   }
@@ -2384,6 +2462,11 @@
       });
     }
   };
+  lazyNames("canvas", "CanvasRenderingContext2D OffscreenCanvasRenderingContext2D CanvasGradient CanvasPattern Path2D TextMetrics ImageData ImageBitmap OffscreenCanvas DOMMatrix DOMMatrixReadOnly DOMPoint DOMPointReadOnly createImageBitmap");
+  lazyNames(
+    "webgl",
+    "WebGLRenderingContext WebGL2RenderingContext WebGLProgram WebGLShader WebGLBuffer WebGLTexture WebGLFramebuffer WebGLRenderbuffer WebGLVertexArrayObject WebGLQuery WebGLSampler WebGLSync WebGLTransformFeedback WebGLUniformLocation WebGLActiveInfo WebGLShaderPrecisionFormat WebGLContextEvent",
+  );
   lazyNames("view", "MutationObserver ResizeObserver");
   lazyNames("elements", "ShadowRoot");
   lazyNames("data", "FileReader CryptoKey SubtleCrypto PerformanceEntry PerformanceMark PerformanceMeasure PerformanceObserver BroadcastChannel");
@@ -2393,7 +2476,7 @@
     "webapis",
       "ErrorEvent PromiseRejectionEvent MessageEvent ProgressEvent PopStateEvent HashChangeEvent PageTransitionEvent StorageEvent TransitionEvent AnimationEvent SubmitEvent WheelEvent DragEvent ClipboardEvent CloseEvent CompositionEvent " +
       "NodeList HTMLCollection NamedNodeMap DOMTokenList DOMStringMap Attr DocumentType Range Selection NodeFilter TreeWalker NodeIterator DOMParser XMLSerializer " +
-      "CSSStyleDeclaration StyleSheet CSSStyleSheet StyleSheetList CSSRule SVGAnimatedString Path2D CanvasRenderingContext2D HTMLUnknownElement IntersectionObserverEntry Navigator Location Screen Performance " +
+      "CSSStyleDeclaration StyleSheet CSSStyleSheet StyleSheetList CSSRule SVGAnimatedString HTMLUnknownElement IntersectionObserverEntry Navigator Location Screen Performance " +
       // Elements without a class of their own.
       "HTMLAreaElement HTMLBRElement HTMLEmbedElement HTMLFieldSetElement HTMLHeadingElement HTMLHRElement HTMLLabelElement HTMLLIElement HTMLObjectElement HTMLOListElement HTMLOptGroupElement HTMLParagraphElement HTMLPictureElement HTMLPreElement HTMLProgressElement HTMLQuoteElement HTMLSourceElement HTMLTableElement HTMLTableCellElement HTMLTableRowElement HTMLTableSectionElement HTMLTitleElement HTMLTrackElement HTMLUListElement",
   );
@@ -2431,6 +2514,18 @@
   };
   globalThis.__headless_chicken_vnow = () => vnow;
   globalThis.__headless_chicken_fetched = (...answer) => chunk("net").fetched(...answer);
+  // Elements are global variables under their ids.
+  globalThis.__headless_chicken_names = (names) => {
+    for (const name of names) {
+      if (name in globalThis) continue;
+      Object.defineProperty(globalThis, name, {
+        get: () => document.getElementById(name) ?? undefined,
+        set: (value) => Object.defineProperty(globalThis, name, { value, writable: true, configurable: true, enumerable: true }),
+        configurable: true,
+      });
+    }
+  };
+  globalThis.__headless_chicken_pictured = (id, made) => chunk("canvas").pictured(id, made);
   globalThis.__headless_chicken_heard = (...said) => chunk("net").heard(...said);
   globalThis.__headless_chicken_rejection = (promise, reason, handled) => {
     if (handled) rejected.delete(promise);
@@ -2451,6 +2546,7 @@
   // shows its attribute, not the value a script or the user set. Called by
   // Rust after the page loads and after every action.
   globalThis.__headless_chicken_syncForms = () => {
+    loaded.canvas?.show();
     if (!dirtyControls) return;
     for (const el of dirtyControls) {
       if (el.localName === "textarea") {
@@ -2467,6 +2563,7 @@
     currentScript = h ? wrap(h) : null;
   };
   globalThis.__headless_chicken_lifecycle = () => {
+    for (const h of F.query(document.__h, "img[onload]", false)) heeded(wrap(h));
     readyState = "interactive";
     document.dispatchEvent(new Event("readystatechange"));
     document.dispatchEvent(new Event("DOMContentLoaded", { bubbles: true }));

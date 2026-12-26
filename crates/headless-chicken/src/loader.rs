@@ -6,7 +6,8 @@ use std::time::Duration;
 use headless_chicken_dom::{Change, Geometry, NodeId};
 use headless_chicken_dom::{Document, Limits};
 use headless_chicken_js::{
-    JsConfig, PageEvent, PageLayout, PageRequest, PageResponse, ResourceLoader, Viewport,
+    JsConfig, PageEvent, PageLayout, PageRequest, PageResponse, Painter, ResourceLoader,
+    TextExtent, Viewport,
 };
 use headless_chicken_net::{
     Call, Connection, CookieJar, Credentials, FetchError, Fetcher, RawResponse, Said,
@@ -228,6 +229,16 @@ impl ResourceLoader for NetLoader {
         let jar = self.jar.clone();
         self.requests.spawn_on(
             async move {
+                if request.image {
+                    let result = fetcher.get_bytes(&request.url).await;
+                    let result = result.map(|image| PageResponse {
+                        status: image.status,
+                        body: image.body,
+                        headers: Vec::new(),
+                        url: None,
+                    });
+                    return (id, result.map_err(|err| format!("{}: {err}", request.url)));
+                }
                 let call = Call {
                     page: &page,
                     url: &request.url,
@@ -309,6 +320,12 @@ impl ResourceLoader for NetLoader {
         }))
     }
 
+    fn painter(&mut self) -> Option<Box<dyn Painter>> {
+        Some(Box::new(PagePainter(
+            headless_chicken_render::Painter::new(),
+        )))
+    }
+
     fn cookies(&mut self) -> Option<String> {
         let page = self.page.as_ref()?;
         Some(self.jar.visible_to_scripts(page))
@@ -346,6 +363,60 @@ impl ResourceLoader for NetLoader {
         // Dropping the previous JoinSet aborts every in-flight task without
         // leaving cancelled completions in the new set.
         self.requests = JoinSet::new();
+    }
+}
+
+/// Draws the pictures of a page.
+struct PagePainter(headless_chicken_render::Painter);
+
+impl Painter for PagePainter {
+    fn color(&mut self, css: &str) -> Option<[u8; 4]> {
+        headless_chicken_render::css_color(css)
+    }
+
+    fn make(&mut self, width: u32, height: u32) -> Option<u32> {
+        self.0.make(width, height)
+    }
+
+    fn decode(&mut self, file: Vec<u8>) -> Option<(u32, u32, u32)> {
+        self.0.decode(file)
+    }
+
+    fn discard(&mut self, id: u32) {
+        self.0.discard(id);
+    }
+
+    fn draw(
+        &mut self,
+        id: u32,
+        commands: &[f64],
+        texts: &[String],
+        deadline: std::time::Instant,
+    ) -> bool {
+        self.0.draw(id, commands, texts, deadline)
+    }
+
+    fn measure(&mut self, font: &str, text: &str) -> TextExtent {
+        let size = self.0.measure(font, text);
+        [
+            size.width,
+            size.letters_above,
+            size.letters_below,
+            size.ascent,
+            size.descent,
+        ]
+    }
+
+    fn read(&mut self, id: u32, x: i32, y: i32, width: u32, height: u32) -> Option<Vec<u8>> {
+        self.0.read(id, x, y, width, height)
+    }
+
+    fn write(&mut self, id: u32, x: i32, y: i32, width: u32, pixels: Vec<u8>) {
+        self.0.write(id, x, y, width, pixels);
+    }
+
+    fn encode(&mut self, id: u32, kind: &str, quality: f64) -> Option<(&'static str, Vec<u8>)> {
+        self.0.encode(id, kind, quality)
     }
 }
 

@@ -1,5 +1,8 @@
 //! HTML serialization (the HTML fragment serialization algorithm), iterative.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use html5ever::ns;
 
 use crate::tree::{Data, Edge, Element, NodeId, Tree};
@@ -78,7 +81,11 @@ fn is_formatting(local: &str) -> bool {
 
 /// The document as HTML, cut to `limits` and without scripts and comments,
 /// which are never drawn.
-pub(crate) fn serialize_for_drawing(tree: &Tree, limits: Limits) -> String {
+pub(crate) fn serialize_for_drawing(
+    tree: &Tree,
+    pictures: &HashMap<NodeId, Arc<str>>,
+    limits: Limits,
+) -> String {
     let mut out = String::with_capacity(4096);
     let (mut depth, mut formatting) = (0usize, 0usize);
     let (mut nodes, mut text) = (0usize, 0usize);
@@ -91,7 +98,7 @@ pub(crate) fn serialize_for_drawing(tree: &Tree, limits: Limits) -> String {
                     depth += 1;
                     nodes += 1 + formatting;
                     if depth <= limits.depth && nodes <= limits.nodes {
-                        open_tag(&mut out, tree, el);
+                        open_tag(&mut out, tree, el, pictures.get(&id).map(|css| &**css));
                         open.push(id);
                         formatting += usize::from(is_formatting(el.local()));
                     }
@@ -144,9 +151,18 @@ pub(crate) fn serialize_for_drawing(tree: &Tree, limits: Limits) -> String {
     out
 }
 
-fn open_tag(out: &mut String, tree: &Tree, el: &Element) {
+/// Writes a start tag, with `css` added to its style.
+fn open_tag(out: &mut String, tree: &Tree, el: &Element, css: Option<&str>) {
     out.push('<');
     out.push_str(el.local());
+    if let Some(css) = css {
+        // Only the first of two attributes with a name counts.
+        out.push_str(" style=\"");
+        escape(out, tree.attr(el, "style").unwrap_or(""), true);
+        out.push(';');
+        escape(out, css, true);
+        out.push('"');
+    }
     for attr in &el.attrs {
         out.push(' ');
         // The parser gives `xmlns` an empty prefix.
@@ -179,7 +195,7 @@ pub(crate) fn serialize(tree: &Tree, root: NodeId, include_root: bool) -> String
             Edge::Open(id) if id == root && !include_root => {}
             Edge::Close(id) if id == root && !include_root => {}
             Edge::Open(id) => match tree.data(id) {
-                Some(Data::Element(el)) => open_tag(&mut out, tree, el),
+                Some(Data::Element(el)) => open_tag(&mut out, tree, el, None),
                 Some(Data::Text(s)) => {
                     let raw = tree.parent(id).is_some_and(|p| tree.is_raw_text_parent(p));
                     if raw {

@@ -33,7 +33,11 @@ fn check_room(ctx: &Ctx<'_>, state: &State, bytes: usize) -> Result<()> {
     }
 }
 
-pub(crate) fn install<'js>(ctx: &Ctx<'js>, state: Shared) -> Result<()> {
+pub(crate) fn install<'js>(
+    ctx: &Ctx<'js>,
+    state: Shared,
+    stop: Rc<dyn Fn() -> bool>,
+) -> Result<()> {
     let api = Object::new(ctx.clone())?;
 
     macro_rules! native {
@@ -455,7 +459,101 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, state: Shared) -> Result<()> {
             headers: pairs,
             body,
             credentials,
+            image: false,
         })
+    });
+    let contexts = crate::gl::install(ctx, &api, stop)?;
+    // The picture of a WebGL context: its number and size.
+    native!("glPaint", s, move |id: u32| -> Option<Vec<u32>> {
+        let (width, height, pixels) = contexts.picture(id)?;
+        s.borrow_mut().paint(|painter, _| {
+            let made = painter.make(width, height)?;
+            painter.write(made, 0, 0, width, pixels);
+            Some(vec![made, width, height])
+        })
+    });
+    native!("loadImage", s, move |url: String| -> u32 {
+        s.borrow_mut().start_image(&url)
+    });
+    native!("color", s, move |css: String| -> Option<Vec<u8>> {
+        let mut st = s.borrow_mut();
+        let color = st.paint(|painter, _| painter.color(&css));
+        // Where nothing is drawn, every color will do.
+        let color = color.or_else(|| (!st.paints()).then_some([0, 0, 0, 255]));
+        color.map(Vec::from)
+    });
+    native!("makePicture", s, move |width: u32, height: u32| -> u32 {
+        s.borrow_mut()
+            .paint(|painter, _| painter.make(width, height))
+            .unwrap_or(0)
+    });
+    native!("decodeImage", s, move |file: String| -> Option<Vec<u32>> {
+        let (id, width, height) = s
+            .borrow_mut()
+            .paint(|painter, _| painter.decode(from_latin1(&file)))?;
+        Some(vec![id, width, height])
+    });
+    native!("discard", s, move |id: u32| {
+        // Runs whenever QuickJS lets go of something.
+        if let Ok(mut st) = s.try_borrow_mut() {
+            st.paint(|painter, _| painter.discard(id));
+        }
+    });
+    native!("draw", s, move |id: u32,
+                             commands: Vec<f64>,
+                             texts: Vec<String>| {
+        s.borrow_mut()
+            .paint(|painter, deadline| painter.draw(id, &commands, &texts, deadline));
+    });
+    native!("measure", s, move |font: String,
+                                text: String|
+          -> Vec<f64> {
+        let size = s
+            .borrow_mut()
+            .paint(|painter, _| painter.measure(&font, &text));
+        size.to_vec()
+    });
+    native!("write", s, move |id: u32,
+                              x: i32,
+                              y: i32,
+                              width: u32,
+                              data: String| {
+        s.borrow_mut()
+            .paint(|painter, _| painter.write(id, x, y, width, from_latin1(&data)));
+    });
+    {
+        let s = Rc::clone(&state);
+        let read = move |ctx: Ctx<'js>, id: u32, x: i32, y: i32, width: u32, height: u32| {
+            let pixels = s
+                .borrow_mut()
+                .paint(|painter, _| painter.read(id, x, y, width, height));
+            pixels
+                .map(|pixels| TypedArray::<u8>::new(ctx, pixels))
+                .transpose()
+        };
+        api.set("read", Function::new(ctx.clone(), read)?)?;
+        let s = Rc::clone(&state);
+        let encode = move |ctx: Ctx<'js>, id: u32, kind: String, quality: f64| {
+            let file = s
+                .borrow_mut()
+                .paint(|painter, _| painter.encode(id, &kind, quality));
+            file.map(|(kind, file)| {
+                let made = rquickjs::Array::new(ctx.clone())?;
+                made.set(0, kind)?;
+                made.set(1, TypedArray::<u8>::new(ctx, file)?)?;
+                Ok::<_, rquickjs::Error>(made)
+            })
+            .transpose()
+        };
+        api.set("encodeImage", Function::new(ctx.clone(), encode)?)?;
+    }
+    // Shows a picture on a canvas in screenshots.
+    native!("showPicture", s, move |h: u32, id: u32| {
+        let mut st = s.borrow_mut();
+        let Some(node) = st.node(h) else { return };
+        if let Some((_, file)) = st.paint(|painter, _| painter.encode(id, "image/png", 0.0)) {
+            st.doc.draw_as(node, &file);
+        }
     });
     // Opens a WebSocket or an event stream; what happens to it arrives
     // through `__headless_chicken_heard`.

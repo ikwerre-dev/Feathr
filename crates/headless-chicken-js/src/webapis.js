@@ -935,54 +935,6 @@ __headless_chicken_withInternals((I) => {
   }
   const StyleSheetList = nameOnly(isList);
 
-  // -------------------------------------------------------------- canvas
-  // Accepts everything and draws nothing, which is enough for the page
-  // around the picture to work.
-  class CanvasRenderingContext2D {
-    constructor(canvas) {
-      Object.assign(this, {
-        canvas, fillStyle: "#000000", strokeStyle: "#000000", font: "10px sans-serif", textAlign: "start", textBaseline: "alphabetic", lineWidth: 1,
-        globalAlpha: 1, globalCompositeOperation: "source-over", imageSmoothingEnabled: true, shadowBlur: 0, shadowColor: "rgba(0, 0, 0, 0)", filter: "none",
-      });
-    }
-    measureText(text) {
-      const size = parseFloat(/([\d.]+)px/.exec(this.font)?.[1] ?? "10");
-      const width = String(text).length * size * 0.5;
-      return { width, actualBoundingBoxLeft: 0, actualBoundingBoxRight: width, actualBoundingBoxAscent: size * 0.75, actualBoundingBoxDescent: size * 0.25, fontBoundingBoxAscent: size * 0.9, fontBoundingBoxDescent: size * 0.25 };
-    }
-    createImageData(width, height) {
-      const [w, h] = typeof width === "object" ? [width.width, width.height] : [Math.abs(width), Math.abs(height)];
-      return { width: w, height: h, colorSpace: "srgb", data: new Uint8ClampedArray(w * h * 4) };
-    }
-    getImageData(_x, _y, width, height) {
-      return this.createImageData(width, height);
-    }
-    createLinearGradient() {
-      return { addColorStop() {} };
-    }
-    createPattern() {
-      return { setTransform() {} };
-    }
-    getLineDash() {
-      return [];
-    }
-    isPointInPath() {
-      return false;
-    }
-    getContextAttributes() {
-      return { alpha: true };
-    }
-  }
-  const drawing = CanvasRenderingContext2D.prototype;
-  drawing.createRadialGradient = drawing.createConicGradient = drawing.createLinearGradient;
-  drawing.isPointInStroke = drawing.isPointInPath;
-  class Path2D {}
-  const pathMethods = "arc arcTo bezierCurveTo closePath ellipse lineTo moveTo quadraticCurveTo rect roundRect";
-  for (const k of (pathMethods + " addPath").split(" ")) Path2D.prototype[k] = function () {};
-  for (const k of (pathMethods + " beginPath clearRect clip drawImage fill fillRect fillText putImageData reset resetTransform restore rotate save scale setLineDash setTransform stroke strokeRect strokeText transform translate").split(" ")) {
-    drawing[k] = function () {};
-  }
-
   // Fonts are loaded when the page is drawn, after its scripts.
   const fonts = Object.assign(new EventTarget(), {
     status: "loaded",
@@ -1140,9 +1092,8 @@ __headless_chicken_withInternals((I) => {
     TransitionEvent, AnimationEvent, SubmitEvent, WheelEvent, DragEvent, ClipboardEvent, CloseEvent, CompositionEvent,
     NodeList, HTMLCollection, NamedNodeMap, DOMTokenList, DOMStringMap, Attr, DocumentType, Range, Selection, HTMLUnknownElement,
     NodeFilter, TreeWalker, NodeIterator, DOMParser, XMLSerializer, doctype,
-    CSSStyleDeclaration, StyleSheet, CSSStyleSheet, StyleSheetList, CSSRule, SVGAnimatedString, Path2D, CanvasRenderingContext2D,
+    CSSStyleDeclaration, StyleSheet, CSSStyleSheet, StyleSheetList, CSSRule, SVGAnimatedString, 
     ...byTag, Navigator, Location, Screen, Performance, IntersectionObserverEntry,
-    canvas2d: (canvas) => new CanvasRenderingContext2D(canvas),
     AbortController, AbortSignal, FormData, TextEncoder, TextDecoder, DOMException,
     ReadableStream, WritableStream, TransformStream, TextDecoderStream, TextEncoderStream,
     MessageChannel, MessagePort, Blob, File, Animation,

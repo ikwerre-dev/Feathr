@@ -1202,6 +1202,7 @@ dependencies = [
 name = "headless-chicken-dom"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "cssparser",
  "html5ever",
  "memchr",
@@ -1264,6 +1265,7 @@ name = "headless-chicken-render"
 version = "0.1.0"
 dependencies = [
  "anyrender",
+ "anyrender_svg",
  "anyrender_vello_cpu",
  "blitz-dom",
  "blitz-html",
@@ -1284,6 +1286,7 @@ dependencies = [
  "thiserror",
  "url",
  "usvg",
+ "vello_cpu",
 ]
 
 [[package]]
@@ -3785,6 +3788,7 @@ dependencies = [
  "glifo",
  "hashbrown",
  "ordered-channel",
+ "png",
  "rayon",
  "thread_local",
  "vello_common",

@@ -261,6 +261,12 @@ fn heavy_svgs(doc: &BaseDocument) -> Vec<NodeId> {
     heavy
 }
 
+/// Whether drawing an SVG by itself is too much work.
+pub(crate) fn too_heavy(tree: &usvg::Tree) -> bool {
+    let work = dashes(tree);
+    work.is_nan() || work > MAX_MARKS
+}
+
 /// The work of drawing an SVG, in dashes.
 fn dashes(tree: &usvg::Tree) -> f64 {
     fn visit(group: &usvg::Group, depth: usize) -> f64 {

@@ -14,6 +14,7 @@
 //! platform's font frameworks out of the process until rendering is
 //! actually used, so plain page loads keep their fast startup.
 
+mod canvas;
 mod clips;
 mod colors;
 mod fonts;
@@ -36,6 +37,7 @@ use style::computed_values::background_attachment::single_value::T as Attachment
 use style::computed_values::position::T as Position;
 use url::Url;
 
+pub use canvas::{Painter, TextSize, css_color, image_size};
 pub use live::LiveLayout;
 use shifted::Shifted;
 
