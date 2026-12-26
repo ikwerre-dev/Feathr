@@ -26,6 +26,10 @@ pub struct StreamOptions {
     pub interval_ms: u64,
     /// How long to stream, in milliseconds.
     pub duration_ms: u64,
+    /// Skip files from well-known ad and tracking hosts; `None` uses the
+    /// browser default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block_trackers: Option<bool>,
     /// Size, scale and full-page settings.
     #[serde(flatten)]
     pub render: RenderOptions,
@@ -36,6 +40,7 @@ impl Default for StreamOptions {
         Self {
             interval_ms: 1000,
             duration_ms: 60_000,
+            block_trackers: None,
             render: RenderOptions::default(),
         }
     }
@@ -91,7 +96,10 @@ impl Browser {
             }));
         }
         let started = Instant::now();
-        let session = self.with_view(&options.render).session()?;
+        let session = self
+            .with_view(&options.render)
+            .with_trackers_blocked(options.block_trackers)
+            .session()?;
         let opened = session
             .step(Step::Goto {
                 url: url.to_owned(),
@@ -188,6 +196,7 @@ mod tests {
         StreamOptions {
             interval_ms,
             duration_ms,
+            block_trackers: None,
             render: RenderOptions {
                 width: 200,
                 height: 120,
@@ -237,6 +246,7 @@ mod tests {
                 StreamOptions {
                     interval_ms: 500,
                     duration_ms: 1000,
+                    block_trackers: None,
                     render: RenderOptions {
                         width: 0,
                         ..Default::default()

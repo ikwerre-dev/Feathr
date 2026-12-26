@@ -284,6 +284,7 @@ fn interactive_routes() -> Router {
             }),
         )
         .route("/app", get(|| async { html(APP_HTML.to_owned()) }))
+        .route("/tracked", get(|| async { html(TRACKED_HTML.to_owned()) }))
         .route(
             "/app/main.js",
             get(|| async { ([(header::CONTENT_TYPE, "text/javascript")], APP_MAIN_JS) }),
@@ -297,6 +298,11 @@ fn interactive_routes() -> Router {
 const LOGIN_HTML: &str = r#"<!doctype html><title>Sign in</title>
 <form method="post" action="/session"><label>User <input name="user"></label>
 <label>Password <input type="password" name="pass"></label><button>Sign in</button></form>"#;
+
+/// Loads a tag manager, then says whether it got one.
+const TRACKED_HTML: &str = r#"<!doctype html><p id="o">static</p>
+<script src="https://www.googletagmanager.com/gtag/js"></script>
+<script>document.getElementById("o").textContent = typeof gtag</script>"#;
 
 /// An app whose markup only exists after its ES modules run. Clicking "Load
 /// more" adds a row after a 15 s (virtual) delay, past the default horizon.

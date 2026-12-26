@@ -29,6 +29,10 @@ pub struct BrowserConfig {
     pub javascript: bool,
     /// JavaScript limits.
     pub js: JsConfig,
+    /// Skip files from well-known ad and tracking hosts by default (requests
+    /// can override it). Pages load faster, but one that insists on them may
+    /// look different.
+    pub block_trackers: bool,
     /// Maximum pages loading at the same time.
     pub max_concurrency: usize,
     /// Maximum plans kept in the plan cache.
@@ -53,6 +57,7 @@ impl Default for BrowserConfig {
             fetch: FetchConfig::default(),
             javascript: true,
             js: JsConfig::default(),
+            block_trackers: false,
             max_concurrency: 64,
             plan_cache_capacity: 1024,
             plan_similarity: 0.9,
@@ -86,6 +91,7 @@ pub struct Browser {
     pub(crate) inner: Arc<Inner>,
     /// The screen pages see.
     view: Viewport,
+    block_trackers: bool,
 }
 
 impl std::fmt::Debug for Browser {
@@ -151,6 +157,7 @@ impl Browser {
         let js = config.js;
         Ok(Self {
             view: js.viewport,
+            block_trackers: config.block_trackers,
             inner: Arc::new(Inner {
                 fetcher: Fetcher::new(&config.fetch)?,
                 limiter: Semaphore::new(config.max_concurrency.max(1)),
@@ -211,6 +218,7 @@ impl Browser {
         let (width, height) = render.layout_size();
         Self {
             inner: Arc::clone(&self.inner),
+            block_trackers: self.block_trackers,
             view: Viewport {
                 width,
                 height,
@@ -225,6 +233,25 @@ impl Browser {
             self.inner.fetcher.mobile()
         } else {
             self.inner.fetcher.clone()
+        }
+    }
+
+    /// The same browser, skipping files from ad and tracking hosts or not.
+    /// `None` keeps the setting.
+    #[must_use]
+    pub fn with_trackers_blocked(&self, block: Option<bool>) -> Self {
+        let mut browser = self.clone();
+        browser.block_trackers = block.unwrap_or(self.block_trackers);
+        browser
+    }
+
+    /// The fetcher for the files of a page, but not the page itself.
+    pub(crate) fn file_fetcher(&self) -> Fetcher {
+        let fetcher = self.fetcher();
+        if self.block_trackers {
+            fetcher.without_trackers()
+        } else {
+            fetcher
         }
     }
 
@@ -270,13 +297,17 @@ impl Browser {
         // memory. Closed only if the semaphore is dropped, which cannot
         // happen while `self` is alive.
         let _permit = self.inner.limiter.acquire().await.ok();
-        let fetcher = self.fetcher();
-        let response = fetcher.get(&parsed).await?;
+        let response = self.fetcher().get(&parsed).await?;
+        let fetcher = self.file_fetcher();
 
         let cache_key = self.inner.pages.enabled().then(|| {
             // Without scripts, a page is the same on every screen.
             let view = javascript.then_some(&self.view);
-            crate::page_cache::key(response.url.as_str(), &response.body, view, wait)
+            let mut address = response.url.to_string();
+            if self.block_trackers {
+                address.push_str(" without trackers");
+            }
+            crate::page_cache::key(&address, &response.body, view, wait)
         });
         if let Some(content) = cache_key.as_ref().and_then(|k| self.inner.pages.get(k)) {
             return Ok(Page {
@@ -365,6 +396,7 @@ impl Browser {
     pub async fn report(&self, url: &str, extract: &Extract) -> Result<PageReport, Error> {
         let started = Instant::now();
         let page = self
+            .with_trackers_blocked(extract.block_trackers)
             .open_waiting(
                 url,
                 extract.js.unwrap_or(self.inner.javascript),
@@ -418,8 +450,10 @@ impl Browser {
         options: &ScreenshotOptions,
     ) -> Result<ScreenshotResult, Error> {
         let started = Instant::now();
-        let browser = self.with_view(&options.render);
-        let mut preloads = Preloads::new(browser.fetcher(), Handle::current());
+        let browser = self
+            .with_view(&options.render)
+            .with_trackers_blocked(options.block_trackers);
+        let mut preloads = Preloads::new(browser.file_fetcher(), Handle::current());
         let page = browser
             .open_inner(
                 url,
@@ -439,6 +473,7 @@ impl Browser {
         let cache_key = if self.inner.screenshots.enabled() {
             let mut digest = blake3::Hasher::new();
             digest.update(page.final_url.as_str().as_bytes());
+            digest.update(&[u8::from(browser.block_trackers)]);
             digest.update(&[0]);
             digest.update(html.as_bytes());
             Some(crate::screenshot_cache::key_for(
@@ -635,6 +670,7 @@ mod tests {
             links: true,
             text: true,
             js: None,
+            block_trackers: None,
             wait: Wait::default(),
         };
         let report = browser()
@@ -808,6 +844,7 @@ mod tests {
                 ..Default::default()
             },
             js: None,
+            block_trackers: None,
             wait: Wait::default(),
         };
         let shot = browser()
@@ -832,6 +869,7 @@ mod tests {
                 ..Default::default()
             },
             js: None,
+            block_trackers: None,
             wait: Wait::default(),
         };
         let browser = browser();
@@ -884,6 +922,7 @@ mod tests {
                 ..Default::default()
             },
             js: None,
+            block_trackers: None,
             wait: Wait::default(),
         };
         let first = browser
@@ -993,6 +1032,26 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), "invalid_selector");
+    }
+
+    #[tokio::test]
+    async fn trackers_can_be_skipped() {
+        let server = FixtureServer::start().await;
+        let extract = Extract {
+            text: true,
+            block_trackers: Some(true),
+            ..Default::default()
+        };
+        let url = server.url("/tracked");
+        let report = browser().report(url.as_str(), &extract).await.unwrap();
+        assert_eq!(report.text.as_deref(), Some("undefined"));
+        let errors = report.js.unwrap().errors;
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("skipped"), "{errors:?}");
+        // The choice of one request does not stick.
+        let plain = browser();
+        assert!(plain.with_trackers_blocked(Some(true)).block_trackers);
+        assert!(!plain.with_trackers_blocked(None).block_trackers);
     }
 
     #[tokio::test]

@@ -17,6 +17,10 @@ All notable changes to this project are documented here. The format follows
   `DOMParser`, tree walkers, `<style>` sheets that scripts add rules to (the
   rules show in screenshots), a canvas context that draws nothing, and some
   sixty classes that pages test for, such as `DocumentType` and `NodeList`.
+- Skipping files from about 90 well-known ad and tracking hosts, which makes
+  many pages load faster: `--block-trackers` for the program and the server,
+  `BrowserConfig::block_trackers`, or `block_trackers` in a request. Off by
+  default.
 - `Intl` and the `toLocale…` methods, in English: dates with time zones,
   numbers, currencies, plurals, lists, relative times, sorting and text
   segments. Other languages are accepted and written in English. Pages that
