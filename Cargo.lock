@@ -2242,8 +2242,6 @@ dependencies = [
 [[package]]
 name = "parley"
 version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "61c998861be0826caf644770d2c2471af7c8167d39094dc863fa02e46de7ae73"
 dependencies = [
  "fontique",
  "hashbrown",
@@ -2272,8 +2270,6 @@ checksum = "5bbf00ee69c3c72a0ed82cd1a0f178db7953bbc9fb0e111a9f77e8cc9471f7a1"
 [[package]]
 name = "parley_engine"
 version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "69dd62a75f25b47df7b5eebb57206a701b92b253b99500169b7aa9c7480d06b9"
 dependencies = [
  "harfrust",
  "icu_locale_core",
