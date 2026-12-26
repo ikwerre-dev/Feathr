@@ -401,3 +401,12 @@ fn fixed_boxes_are_drawn_once_where_they_belong() {
     assert_eq!(pixel(&rgb, w, 220, 610), [0, 255, 0]);
     assert_eq!(pixel(&rgb, w, 220, 590), white);
 }
+
+#[test]
+fn content_that_fades_in_is_drawn() {
+    let html = "<style>body { margin: 0 } @keyframes in { from { opacity: 0 } }
+        div { height: 50px; background: #f00; animation: in .4s 1s both }</style><div></div>";
+    let shot = screenshot(html, None, &Offline, &RenderOptions::default()).unwrap();
+    let (w, _, rgb) = decode(&shot.png);
+    assert_eq!(pixel(&rgb, w, 50, 20), [255, 0, 0]);
+}

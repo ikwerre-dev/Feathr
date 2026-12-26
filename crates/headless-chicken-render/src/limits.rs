@@ -95,7 +95,7 @@ pub(crate) fn simplify(doc: &mut BaseDocument) -> Result<(), RenderError> {
         mutator.set_style_property(id, property, value);
     }
     drop(mutator);
-    doc.resolve_at_time_origin();
+    doc.resolve_at_frame_time();
     // Only a page that insists (`!important`) is still over the limit.
     if excess_marks(doc).is_empty() {
         Ok(())

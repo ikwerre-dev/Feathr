@@ -29,6 +29,7 @@ use blitz_dom::{DocumentConfig, Point};
 use blitz_html::HtmlDocument;
 use blitz_traits::net::{NetHandler, NetProvider, Request};
 use blitz_traits::shell::{ColorScheme, Viewport};
+use blitz_traits::time::Timestamp;
 use serde::{Deserialize, Serialize};
 use style::computed_values::background_attachment::single_value::T as Attachment;
 use style::computed_values::position::T as Position;
@@ -251,6 +252,10 @@ fn embedded(url: &Url) -> Result<Vec<u8>, String> {
 /// well under the budget even for very wide pages.
 const STRIP_HEIGHT_DEVICE: u32 = 512;
 
+/// How far into its CSS animations a page is drawn. Much of what pages show
+/// fades or slides in, and is invisible at the start.
+const SETTLED: Duration = Duration::from_secs(5);
+
 /// Longest time spent painting. Checked between strips, so a picture can take
 /// a little longer.
 pub const PAINT_BUDGET: Duration = Duration::from_secs(20);
@@ -409,6 +414,9 @@ fn draw(
     }
     let layout_started = Instant::now();
     doc.resolve_at_time_origin();
+    if doc.is_animating() {
+        doc.resolve_frame(Timestamp::from_duration(SETTLED));
+    }
     clips::contain_escapes(&mut doc);
     limits::simplify(&mut doc)?;
     let (width, height) = if options.full_page {

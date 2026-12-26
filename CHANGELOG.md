@@ -146,6 +146,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Screenshots left out everything that fades or slides in with a CSS
+  animation. Pages are now drawn as they look five seconds in.
 - Menus and dialogs with `position: fixed` were drawn again every 512 pixels, or
   not at all when they sat at the bottom of the screen.
  The script time budget holds for slow built-in functions too. Searching,
