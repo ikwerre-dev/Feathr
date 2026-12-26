@@ -1213,6 +1213,7 @@ dependencies = [
  "getrandom 0.4.4",
  "headless-chicken",
  "headless-chicken-testkit",
+ "http-body",
  "http-body-util",
  "serde",
  "serde_json",

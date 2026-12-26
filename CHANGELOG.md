@@ -21,6 +21,9 @@ All notable changes to this project are documented here. The format follows
   many pages load faster: `--block-trackers` for the program and the server,
   `BrowserConfig::block_trackers`, or `block_trackers` in a request. Off by
   default.
+- Progress: `/v1/open` and `/v1/screenshot` answer line by line when asked for
+  `application/x-ndjson`, with the stage a page is in and then the result.
+  `Browser::with_progress` does the same in Rust, and the demo shows it.
 - `Intl` and the `toLocale…` methods, in English: dates with time zones,
   numbers, currencies, plurals, lists, relative times, sorting and text
   segments. Other languages are accepted and written in English. Pages that

@@ -1349,7 +1349,9 @@ fn pages_hear_about_requests_that_were_given_up() {
     let doc = Document::parse(html, Some(&base));
     run_page(doc, Box::new(SilentLoader), &config, &wait);
     assert!(started.elapsed() >= Duration::from_millis(590));
+}
 
+#[test]
 fn data_urls_need_no_network() {
     let (doc, report) = run(
         r#"<script src="data:text/javascript,document.title='one'"></script>
@@ -1363,6 +1365,7 @@ fn data_urls_need_no_network() {
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(doc.title().as_deref(), Some("one two 3 application/json"));
     assert_eq!(report.network_loads, 0);
+}
 
 /// Runs a page and returns what it logged, failing on errors.
 fn lines_of(html: &str) -> Vec<String> {
