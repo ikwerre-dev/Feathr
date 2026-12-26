@@ -25,7 +25,7 @@ for the frontend demo and benchmarks).
 ```bash
 git clone https://github.com/ikwerre-dev/headless-chicken.git
 cd headless-chicken
-make check        # fmt + clippy + tests, exactly what CI runs
+make check        # fmt + clippy + tests; CI also looks for vulnerable packages
 ```
 
 Useful targets:
