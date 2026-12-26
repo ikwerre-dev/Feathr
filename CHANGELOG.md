@@ -123,6 +123,11 @@ All notable changes to this project are documented here. The format follows
   `BigInt`s could run far past it, because QuickJS counts steps rather than
   time. It now comes from `vendor/rquickjs-sys`, a copy that counts long work
   as many steps.
+- One request that never got an answer held a page for up to 30 seconds. Pages
+  now wait 10 seconds for the next answer (`JsConfig::request_patience`), and
+  so do scripts and what a screenshot draws. `wait_for` still waits longer.
+- `fetch` and `XMLHttpRequest` report requests that were given up as failed.
+  Before, the page waited for them forever.
 - `ReadableStream.tee()` kept writing to a branch the page had cancelled, and
   failed with "The stream is closed". Next.js sites such as leerob.com then
   showed only their error page.

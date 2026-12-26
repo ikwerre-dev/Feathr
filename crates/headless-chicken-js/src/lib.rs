@@ -119,6 +119,10 @@ pub struct JsConfig {
     /// Total time one load or action may spend waiting for the network.
     /// Later requests fail once it is used up.
     pub network_budget: Duration,
+    /// How long to wait for the next answer when a page has nothing else to
+    /// do. Requests still unanswered then fail, as if the connection was
+    /// lost. Waiting for a selector uses the whole `network_budget` instead.
+    pub request_patience: Duration,
     /// How far the virtual clock may advance while running timers.
     pub virtual_horizon: Duration,
     /// Maximum timer callbacks executed.
@@ -138,6 +142,7 @@ impl Default for JsConfig {
             max_stack: 512 * 1024,
             time_budget: Duration::from_secs(3),
             network_budget: Duration::from_secs(30),
+            request_patience: Duration::from_secs(10),
             virtual_horizon: Duration::from_secs(10),
             max_timers: 10_000,
             max_loads: 64,
@@ -366,11 +371,13 @@ pub(crate) struct State {
     pub(crate) viewport: Viewport,
     deadline: Rc<Cell<Instant>>,
     network_left: Duration,
+    /// Longest wait for the next answer.
+    patience: Duration,
     /// Stop running timers once this many have run.
     timer_limit: usize,
     next_fetch: u32,
     /// Requests the loader is working on.
-    in_flight: usize,
+    in_flight: Vec<u32>,
     /// Finished requests the page has not been told about.
     fetched: VecDeque<(u32, PageResponse)>,
     /// Set when a promise was rejected without a handler.
@@ -424,9 +431,10 @@ impl State {
             viewport: config.viewport,
             deadline,
             network_left: config.network_budget,
+            patience: config.request_patience,
             timer_limit: config.max_timers,
             next_fetch: 0,
-            in_flight: 0,
+            in_flight: Vec::new(),
             fetched: VecDeque::new(),
             rejections: Rc::new(Cell::new(false)),
         }
@@ -478,7 +486,7 @@ impl State {
         self.loads_left -= 1;
         self.report.network_loads += 1;
         if self.loader.start(id, &request) {
-            self.in_flight += 1;
+            self.in_flight.push(id);
         } else {
             let result = self
                 .off_the_clock(|st| st.loader.load(&request.url))
@@ -503,18 +511,24 @@ impl State {
 
     /// The next finished request, waiting for one if some are in flight.
     fn next_fetched(&mut self) -> Option<(u32, PageResponse)> {
-        if self.fetched.is_empty() && self.in_flight > 0 {
-            let budget = self.network_left;
+        if self.fetched.is_empty() && !self.in_flight.is_empty() {
+            let budget = self.network_left.min(self.patience);
             match self.off_the_clock(|st| st.loader.next(budget)) {
                 Some((id, result)) => {
-                    self.in_flight -= 1;
+                    self.in_flight.retain(|&waiting| waiting != id);
                     self.finish_fetch(id, result);
                 }
                 None => {
-                    self.in_flight = 0;
-                    self.network_left = Duration::ZERO;
                     self.loader.cancel_pending();
-                    self.error("gave up waiting for the page's requests".into());
+                    let given_up = std::mem::take(&mut self.in_flight);
+                    self.error(format!(
+                        "gave up waiting for {} of the page's requests",
+                        given_up.len()
+                    ));
+                    // The page hears that they failed, so it can show what
+                    // it has instead of waiting forever.
+                    let failed = |id| (id, PageResponse::default());
+                    self.fetched.extend(given_up.into_iter().map(failed));
                 }
             }
         }
@@ -779,6 +793,10 @@ impl JsPage {
     /// `None` without one.
     fn settle(&self, ctx: &rquickjs::Ctx<'_>, wait: &Wait) -> Option<bool> {
         let selector = wait.wait_for.as_deref();
+        self.state.borrow_mut().patience = match selector {
+            Some(_) => self.config.network_budget,
+            None => self.config.request_patience,
+        };
         let found = || {
             selector.map(|css| {
                 let st = self.state.borrow();
@@ -811,7 +829,7 @@ impl JsPage {
             // request timeouts don't fire while the network is busy.
             let busy = {
                 let st = self.state.borrow();
-                st.in_flight > 0 || !st.fetched.is_empty()
+                !st.in_flight.is_empty() || !st.fetched.is_empty()
             };
             let until = if busy { -1.0 } else { horizon };
             let status: i32 = match ctx
@@ -862,10 +880,10 @@ impl JsPage {
         while !self.state.borrow().expired()
             && self.state.borrow().report.timers_run < self.state.borrow().timer_limit
         {
-            let until = if self.state.borrow().in_flight > 0 {
-                -1.0
-            } else {
+            let until = if self.state.borrow().in_flight.is_empty() {
                 now + FRAME_MS
+            } else {
+                -1.0
             };
             match run_next.call::<_, i32>((until,)).catch(ctx) {
                 Ok(1) => {}

@@ -305,7 +305,7 @@ impl Browser {
         if javascript && headless_chicken_js::has_scripts(&document) {
             let config = self.js_config();
             // Before waiting for an engine slot: scripts download meanwhile.
-            let loader = NetLoader::new(fetcher, Handle::current(), &document, config.max_loads);
+            let loader = NetLoader::new(fetcher, Handle::current(), &document, &config);
             let _js_permit = self.inner.js_limiter.acquire().await.ok();
             let js_started = Instant::now();
             let wait = wait.clone();
@@ -467,6 +467,7 @@ impl Browser {
         let render = options.render.clone();
         let fetcher = BatchFetcher {
             preloads: std::sync::Mutex::new(preloads),
+            patience: self.inner.js.request_patience,
         };
 
         let _permit = self.inner.render_limiter.acquire().await.ok();
@@ -579,6 +580,22 @@ mod tests {
         assert_eq!(page.status(), 200);
         assert_eq!(page.document().title().as_deref(), Some("Fixture Article"));
         assert_eq!(page.signature().structure.len(), 32);
+    }
+
+    #[tokio::test]
+    async fn slow_files_do_not_hold_up_the_page() {
+        let server = FixtureServer::start().await;
+        let mut config = BrowserConfig::default();
+        config.js.request_patience = Duration::from_millis(200);
+        let browser = Browser::new(config).unwrap();
+        let started = Instant::now();
+        let shot = browser
+            .screenshot(server.url("/slow-files").as_str(), &Default::default())
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert_eq!(shot.title.as_deref(), Some("Slow files shown"));
+        assert_eq!(shot.resources_failed, 1);
     }
 
     #[tokio::test]

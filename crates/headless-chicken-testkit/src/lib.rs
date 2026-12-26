@@ -155,6 +155,13 @@ fn routes() -> Router {
             }),
         )
         .route(
+            "/slow-files",
+            get(|| async {
+                html("<title>Slow files</title><script src=/slow></script><img src=/slow>\
+                    <script>document.title += ' shown'</script>".to_owned())
+            }),
+        )
+        .route(
             "/big",
             get(|| async { html("<p>".to_owned() + &"x".repeat(3 * 1024 * 1024)) }),
         )
