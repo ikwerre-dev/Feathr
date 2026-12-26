@@ -1053,6 +1053,9 @@ static inline int dbuf_claim(DynBuf *s, size_t len)
             new_allocated_size = new_size;
         else
             new_allocated_size = size;
+        /* headless-chicken: not one byte more at a time in the beginning */
+        if (new_allocated_size < 64)
+            new_allocated_size = 64;
         new_buf = s->realloc_func(s->opaque, s->buf, new_allocated_size);
         if (!new_buf) {
             s->error = true;

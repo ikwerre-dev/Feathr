@@ -6091,7 +6091,9 @@ static no_inline int resize_properties(JSContext *ctx, JSShape **psh,
     intptr_t h;
 
     sh = *psh;
-    new_size = max_int(count, sh->prop_size * 3 / 2);
+    /* headless-chicken: small objects double, to grow less often */
+    new_size = max_int(count, sh->prop_size < 16 ? sh->prop_size * 2
+                                                 : sh->prop_size * 3 / 2);
     /* Reallocate prop array first to avoid crash or size inconsistency
        in case of memory allocation failure */
     if (p) {
@@ -35805,6 +35807,8 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
     cc.bc_buf = bc_buf = s->byte_code.buf;
     cc.bc_len = bc_len = s->byte_code.size;
     js_dbuf_init(ctx, &bc_out);
+    /* headless-chicken: what comes out is about as long as what goes in */
+    dbuf_claim(&bc_out, s->byte_code.size + 16);
 
     /* first pass for runtime checks (must be done before the
        variables are created) */
@@ -36462,6 +36466,8 @@ static __exception int resolve_labels(JSContext *ctx, JSFunctionDef *s)
     cc.bc_buf = bc_buf = s->byte_code.buf;
     cc.bc_len = bc_len = s->byte_code.size;
     js_dbuf_init(ctx, &bc_out);
+    /* headless-chicken: what comes out is about as long as what goes in */
+    dbuf_claim(&bc_out, s->byte_code.size + 16);
 
     if (s->jump_size) {
         s->jump_slots = js_mallocz(s->ctx, sizeof(*s->jump_slots) * s->jump_size);
