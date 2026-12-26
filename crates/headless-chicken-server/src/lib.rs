@@ -26,6 +26,7 @@
 mod guard;
 mod limit;
 mod plans;
+mod progress;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -357,10 +358,18 @@ impl AppState {
 async fn open(
     State(state): State<AppState>,
     Extension(client): Extension<ClientAddr>,
+    headers: HeaderMap,
     Json(req): Json<OpenRequest>,
-) -> Result<Json<PageReport>, ApiError> {
-    let report = state.browser.report(&req.url, &req.extract).await?;
-    Ok(Json(state.own_plan(client, report)))
+) -> Result<Response, ApiError> {
+    let browser = state.browser.clone();
+    let work = async move |browser: Browser| {
+        let report = browser.report(&req.url, &req.extract).await?;
+        Ok(state.own_plan(client, report))
+    };
+    if progress::wanted(&headers) {
+        return Ok(progress::respond(&browser, work));
+    }
+    Ok(Json(work(browser).await?).into_response())
 }
 
 async fn batch(
@@ -424,8 +433,16 @@ pub struct ScreenshotRequest {
 /// `x-headless-chicken-screenshot` header as JSON.
 async fn screenshot(
     State(browser): State<Browser>,
+    headers: HeaderMap,
     Json(req): Json<ScreenshotRequest>,
 ) -> Result<Response, ApiError> {
+    if progress::wanted(&headers) {
+        return Ok(progress::respond(&browser, async move |browser| {
+            let shot = browser.screenshot(&req.url, &req.options).await?;
+            let png = base64::engine::general_purpose::STANDARD.encode(&shot.png);
+            Ok(json!({ "screenshot": shot, "png_base64": png }))
+        }));
+    }
     let shot = browser.screenshot(&req.url, &req.options).await?;
     let meta = serde_json::to_string(&shot).unwrap_or_default();
     let mut response = (
@@ -915,6 +932,43 @@ mod tests {
         let bad = json!({ "url": server.url("/ticker").as_str(), "interval_ms": 1 });
         let response = app.oneshot(request(bad)).await.unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn progress_is_reported_line_by_line() {
+        let server = FixtureServer::start().await;
+        let app = app();
+        let lines = async |uri: &str, url: &str| {
+            let request = Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .header("accept", "application/x-ndjson")
+                .body(Body::from(json!({ "url": url }).to_string()))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.headers()["content-type"], "application/x-ndjson");
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let text = String::from_utf8(bytes.to_vec()).unwrap();
+            assert!(text.ends_with('\n'));
+            text.lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect::<Vec<serde_json::Value>>()
+        };
+        let page = server.url("/app");
+        let open = lines("/v1/open", page.as_str()).await;
+        assert_eq!(open[..2], [json!({"stage": "loading"}), json!({"stage": "running"})]);
+        assert_eq!(open[2]["result"]["title"], "App ready");
+        assert_eq!(open.len(), 3);
+
+        let shot = lines("/v1/screenshot", page.as_str()).await;
+        assert_eq!(shot[2], json!({"stage": "drawing"}));
+        let result = &shot[3]["result"];
+        assert_eq!(result["screenshot"]["width"], 1280);
+        assert!(result["png_base64"].as_str().unwrap().starts_with("iVBORw0KGgo"));
+
+        let failed = lines("/v1/open", "nope").await;
+        assert_eq!(failed[0]["error"]["code"], "invalid_url");
     }
 
     #[tokio::test]

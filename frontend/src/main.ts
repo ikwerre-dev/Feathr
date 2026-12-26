@@ -1,4 +1,4 @@
-import { api, ApiError, watchBudget, type Budget, type BatchResponse, type Extract, type PageReport, type Step, type StepResult } from "./api";
+import { api, ApiError, watchBudget, type Budget, type BatchResponse, type Extract, type PageReport, type Step, type StepResult, type Stage } from "./api";
 import { h, kb, ms, splitList } from "./dom";
 import { initLive } from "./live";
 
@@ -99,22 +99,40 @@ document.addEventListener(
   true,
 );
 
+const STAGES: Record<Stage, string> = {
+  loading: "Waiting for the site\u2026",
+  running: "Running the page's scripts\u2026",
+  drawing: "Loading images and drawing\u2026",
+};
+
 /** Runs a form's request and shows its result, or what went wrong. */
-async function work(form: HTMLFormElement, out: HTMLElement, note: string, job: (signal: AbortSignal) => Promise<HTMLElement>) {
+async function work(
+  form: HTMLFormElement,
+  out: HTMLElement,
+  note: string,
+  job: (signal: AbortSignal, onStage: (stage: Stage) => void) => Promise<HTMLElement>,
+) {
   const button = form.querySelector<HTMLButtonElement>("button[type=submit]")!;
   const abort = new AbortController();
   running.set(button, abort);
   refreshButtons();
   const clock = h("span", { class: "clock" });
-  out.replaceChildren(h("div", { class: "card muted" }, h("span", { role: "status" }, note), clock));
+  const status = h("span", { role: "status" }, note);
+  let stage: Stage | undefined;
+  out.replaceChildren(h("div", { class: "card muted" }, status, clock));
   let seconds = 0;
   const ticking = setInterval(() => {
     seconds += 1;
-    clock.textContent = ` ${seconds} s${seconds >= 8 ? " · the site is slow to answer" : ""}`;
+    clock.textContent = ` ${seconds} s${seconds >= 8 && (!stage || stage === "loading") ? " · the site is slow to answer" : ""}`;
     if (seconds >= PATIENCE) abort.abort(new ApiError("gave_up", `No answer after ${PATIENCE} seconds. Try again, or try another page.`));
   }, 1000);
   try {
-    out.replaceChildren(await job(abort.signal));
+    out.replaceChildren(
+      await job(abort.signal, (next) => {
+        stage = next;
+        status.textContent = STAGES[next];
+      }),
+    );
   } catch (err) {
     out.replaceChildren(errorCard(err));
     noteLimit(err);
@@ -264,8 +282,8 @@ $<HTMLFormElement>("#open-form").addEventListener("submit", async (event) => {
     js: form.get("js") === "on",
     wait_for: String(form.get("wait_for") ?? "").trim() || undefined,
   };
-  await work(event.target as HTMLFormElement, out, "Opening…", async (signal) =>
-    renderReport(await api.open(String(form.get("url")), lastExtract, signal)),
+  await work(event.target as HTMLFormElement, out, "Opening…", async (signal, onStage) =>
+    renderReport(await api.open(String(form.get("url")), lastExtract, signal, onStage)),
   );
 });
 
@@ -343,7 +361,7 @@ shotForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   const form = new FormData(event.target as HTMLFormElement);
   const out = $<HTMLDivElement>("#shot-result");
-  await work(event.target as HTMLFormElement, out, "Taking the picture…", async (signal) => {
+  await work(event.target as HTMLFormElement, out, "Opening…", async (signal, onStage) => {
     const { image, meta } = await api.screenshot(String(form.get("url")), {
       width: Number(form.get("width")),
       height: Number(form.get("height")),
@@ -353,7 +371,7 @@ shotForm.addEventListener("submit", async (event) => {
       full_page: form.get("full_page") === "on",
       js: form.get("js") === "on",
       wait_for: String(form.get("wait_for") ?? "").trim() || undefined,
-    }, signal);
+    }, signal, onStage);
     if (lastImageUrl) URL.revokeObjectURL(lastImageUrl);
     lastImageUrl = URL.createObjectURL(image);
     const t = meta.timings;

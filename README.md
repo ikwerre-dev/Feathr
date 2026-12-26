@@ -225,6 +225,11 @@ the proxy. `RATE_LIMIT`, `LIVE_PER_DAY` and `CONCURRENCY` change the defaults.
 `/v1/open`, `/v1/batch` and `/v1/screenshot` also take `wait_for`,
 `wait_until` (`load` or `idle`) and `wait_ms`.
 
+With `Accept: application/x-ndjson`, `/v1/open` and `/v1/screenshot` answer one
+JSON object per line: `{"stage": "loading"}`, `running` and `drawing` as the page
+gets there, then `{"result": …}` or `{"error": …}`. The screenshot is in
+`png_base64`.
+
 Errors are JSON with a stable `code` (`invalid_url`, `invalid_selector`,
 `timeout`, `too_large`, `not_a_document`, …).
 
