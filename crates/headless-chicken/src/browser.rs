@@ -18,6 +18,7 @@ use crate::page_cache::PageContent;
 use crate::report::{
     Extract, PageReport, PlanMatch, ScreenshotOptions, ScreenshotResult, ScreenshotTimings, Timings,
 };
+use crate::stop::Leash;
 
 /// Browser-wide settings.
 #[derive(Debug, Clone)]
@@ -67,9 +68,9 @@ pub(crate) struct Inner {
     pub(crate) limiter: Semaphore,
     /// JavaScript is CPU-bound: more engines than cores only adds memory
     /// and contention, so engines are limited to the core count.
-    pub(crate) js_limiter: Semaphore,
+    pub(crate) js_limiter: Arc<Semaphore>,
     /// Same reasoning for layout and painting.
-    pub(crate) render_limiter: Semaphore,
+    pub(crate) render_limiter: Arc<Semaphore>,
     pub(crate) plans: PlanCache<serde_json::Value>,
     pub(crate) plan_similarity: f32,
     pub(crate) javascript: bool,
@@ -153,8 +154,8 @@ impl Browser {
             inner: Arc::new(Inner {
                 fetcher: Fetcher::new(&config.fetch)?,
                 limiter: Semaphore::new(config.max_concurrency.max(1)),
-                js_limiter: Semaphore::new(cores()),
-                render_limiter: Semaphore::new(cores()),
+                js_limiter: Arc::new(Semaphore::new(cores())),
+                render_limiter: Arc::new(Semaphore::new(cores())),
                 plans: PlanCache::new(config.plan_cache_capacity),
                 plan_similarity: config.plan_similarity,
                 javascript: config.javascript,
@@ -303,13 +304,19 @@ impl Browser {
         let mut js_report = None;
         let mut js_time = Duration::ZERO;
         if javascript && headless_chicken_js::has_scripts(&document) {
-            let config = self.js_config();
+            let mut config = self.js_config();
+            // Dropped with this future when nobody waits for the page.
+            let leash = Leash::new();
+            config.stop = Some(leash.stop().flag());
             // Before waiting for an engine slot: scripts download meanwhile.
-            let loader = NetLoader::new(fetcher, Handle::current(), &document, &config);
-            let _js_permit = self.inner.js_limiter.acquire().await.ok();
+            let loader =
+                NetLoader::new(fetcher, Handle::current(), &document, &config, leash.stop());
+            let slot = Arc::clone(&self.inner.js_limiter).acquire_owned().await;
             let js_started = Instant::now();
             let wait = wait.clone();
             let (doc, report) = tokio::task::spawn_blocking(move || {
+                // Kept until the engine is gone, even if the caller left.
+                let _slot = slot;
                 headless_chicken_js::run_page(document, Box::new(loader), &config, &wait)
             })
             .await
@@ -465,13 +472,16 @@ impl Browser {
 
         let base = page.final_url.clone();
         let render = options.render.clone();
+        let leash = Leash::new();
         let fetcher = BatchFetcher {
             preloads: std::sync::Mutex::new(preloads),
             patience: self.inner.js.request_patience,
+            stop: leash.stop(),
         };
 
-        let _permit = self.inner.render_limiter.acquire().await.ok();
+        let slot = Arc::clone(&self.inner.render_limiter).acquire_owned().await;
         let shot = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
             headless_chicken_render::screenshot(&html, Some(&base), &fetcher, &render)
         })
         .await
@@ -580,6 +590,25 @@ mod tests {
         assert_eq!(page.status(), 200);
         assert_eq!(page.document().title().as_deref(), Some("Fixture Article"));
         assert_eq!(page.signature().structure.len(), 32);
+    }
+
+    #[tokio::test]
+    async fn work_ends_when_nobody_waits_for_it() {
+        let server = FixtureServer::start().await;
+        let browser = browser();
+        let slots = browser.inner.js_limiter.available_permits();
+        for path in ["/slow-files", "/busy"] {
+            let url = server.url(path);
+            let page = browser.open(url.as_str());
+            let left = tokio::time::timeout(Duration::from_millis(500), page).await;
+            assert!(left.is_err(), "{path} was too quick");
+            assert!(browser.inner.js_limiter.available_permits() < slots);
+            let started = Instant::now();
+            while browser.inner.js_limiter.available_permits() < slots {
+                assert!(started.elapsed() < Duration::from_secs(1), "{path} goes on");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
     }
 
     #[tokio::test]

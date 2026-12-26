@@ -11,6 +11,8 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 use url::Url;
 
+use crate::stop::Stop;
+
 /// Most downloads started ahead of time for one page.
 const MAX_PRELOADS: usize = 96;
 
@@ -154,6 +156,7 @@ pub(crate) struct NetLoader {
     requests: JoinSet<(u32, Result<PageResponse, String>)>,
     /// Longest wait for one script.
     patience: Duration,
+    stop: Stop,
 }
 
 impl NetLoader {
@@ -163,6 +166,7 @@ impl NetLoader {
         runtime: Handle,
         doc: &Document,
         config: &JsConfig,
+        stop: Stop,
     ) -> Self {
         let mut preloads = Preloads::new(fetcher, runtime);
         let scripts = headless_chicken_js::script_urls(doc);
@@ -171,6 +175,7 @@ impl NetLoader {
             preloads,
             requests: JoinSet::new(),
             patience: config.request_patience,
+            stop,
         }
     }
 }
@@ -182,7 +187,7 @@ impl ResourceLoader for NetLoader {
         let raw = self
             .preloads
             .runtime
-            .block_on(finish_by(task, deadline))?
+            .block_on(finish_by(task, deadline, &mut self.stop))?
             .into_text();
         Ok((raw.status, raw.body))
     }
@@ -220,8 +225,13 @@ impl ResourceLoader for NetLoader {
         let requests = &mut self.requests;
         self.preloads
             .runtime
-            .block_on(async { tokio::time::timeout(timeout, requests.join_next()).await })
-            .ok()??
+            .block_on(async {
+                tokio::select! {
+                    done = requests.join_next() => done,
+                    () = tokio::time::sleep(timeout) => None,
+                    () = self.stop.wait() => None,
+                }
+            })?
             .ok()
     }
 
@@ -232,19 +242,23 @@ impl ResourceLoader for NetLoader {
     }
 }
 
-/// Waits for a download, and drops it when it is not done by `deadline`.
+/// Waits for a download, and drops it when it is not done by `deadline` or
+/// nobody needs it any more.
 async fn finish_by(
     mut task: JoinHandle<Result<RawResponse, FetchError>>,
     deadline: Instant,
+    stop: &mut Stop,
 ) -> Result<RawResponse, String> {
-    match tokio::time::timeout_at(deadline, &mut task).await {
-        Ok(Ok(result)) => result.map_err(|err| err.to_string()),
-        Ok(Err(err)) => Err(err.to_string()),
-        Err(_) => {
-            task.abort();
-            Err("no answer in time".to_owned())
-        }
-    }
+    let reason = tokio::select! {
+        done = &mut task => return match done {
+            Ok(result) => result.map_err(|err| err.to_string()),
+            Err(err) => Err(err.to_string()),
+        },
+        () = tokio::time::sleep_until(deadline) => "no answer in time",
+        () = stop.wait() => "cancelled",
+    };
+    task.abort();
+    Err(reason.to_owned())
 }
 
 /// Loads screenshot subresources concurrently from the rendering thread.
@@ -252,19 +266,25 @@ pub(crate) struct BatchFetcher {
     pub(crate) preloads: std::sync::Mutex<Preloads>,
     /// Longest wait for one batch; a picture is drawn without the rest.
     pub(crate) patience: Duration,
+    pub(crate) stop: Stop,
 }
 
 impl headless_chicken_render::ResourceFetcher for BatchFetcher {
+    fn cancelled(&self) -> bool {
+        self.stop.is_set()
+    }
+
     fn fetch(&self, urls: &[Url]) -> Vec<Result<Vec<u8>, String>> {
         let Ok(mut preloads) = self.preloads.lock() else {
             return urls.iter().map(|_| Err("not loaded".to_owned())).collect();
         };
         let tasks: Vec<_> = urls.iter().map(|url| preloads.take(url)).collect();
         let deadline = Instant::now() + self.patience;
+        let mut stop = self.stop.clone();
         preloads.runtime.block_on(async {
             let mut results = Vec::with_capacity(tasks.len());
             for task in tasks {
-                results.push(match finish_by(task, deadline).await {
+                results.push(match finish_by(task, deadline, &mut stop).await {
                     Ok(r) if r.status < 400 => Ok(r.body),
                     Ok(r) => Err(format!("HTTP {}", r.status)),
                     Err(err) => Err(err),

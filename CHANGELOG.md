@@ -131,6 +131,9 @@ All notable changes to this project are documented here. The format follows
   `BigInt`s could run far past it, because QuickJS counts steps rather than
   time. It now comes from `vendor/rquickjs-sys`, a copy that counts long work
   as many steps.
+- Pages stop running and rendering when nobody waits for them any more, for
+  example because a client disconnected. They used to go on to the end, on top
+  of the limit for pages running at once.
 - One request that never got an answer held a page for up to 30 seconds. Pages
   now wait 10 seconds for the next answer (`JsConfig::request_patience`), and
   so do scripts and what a screenshot draws. `wait_for` still waits longer.
