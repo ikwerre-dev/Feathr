@@ -709,7 +709,10 @@ mod tests {
             .screenshot(url.as_str(), &Default::default())
             .await
             .unwrap();
-        browser.open(server.url("/article").as_str()).await.unwrap();
+        browser
+            .open(server.url("/cache/etag").as_str())
+            .await
+            .unwrap();
         let stages: Vec<_> = stages.try_iter().collect();
         assert_eq!(
             stages,
