@@ -408,10 +408,10 @@
       return c[c.length - 1] ?? null;
     },
     querySelector(sel) {
-      return wrap(F.query(this.__h, String(sel), true)[0] ?? 0);
+      return wrap(F.query(this.__h, selectorOf(sel), true)[0] ?? 0);
     },
     querySelectorAll(sel) {
-      return nodeList(F.query(this.__h, String(sel), false).map(wrap));
+      return nodeList(F.query(this.__h, selectorOf(sel), false).map(wrap));
     },
     getElementsByTagName(tag) {
       return nodeList(F.query(this.__h, tag === "*" ? "*" : String(tag), false).map(wrap));
@@ -785,7 +785,7 @@
       return n;
     }
     matches(sel) {
-      return F.matches(this.__h, String(sel));
+      return F.matches(this.__h, selectorOf(sel));
     }
     webkitMatchesSelector(sel) {
       return this.matches(sel);
@@ -1004,6 +1004,18 @@
   // showed it; `__headless_chicken_syncForms` copies them into attributes.
   let dirtyControls = null;
   const touch = (el) => (dirtyControls ??= new Set()).add(el);
+  const isTick = (el) => /^(checkbox|radio)$/i.test(el.getAttribute("type") ?? "");
+  const showTick = (el) => {
+    if (el.hasAttribute("checked") !== el.checked) el.toggleAttribute("checked", el.checked);
+  };
+  // The selector engine reads `:checked` from the attribute.
+  function selectorOf(sel) {
+    const css = String(sel);
+    if (dirtyControls && /:checked/i.test(css)) {
+      for (const el of dirtyControls) if (isTick(el)) showTick(el);
+    }
+    return css;
+  }
   class HTMLInputElement extends HTMLElement {
     get value() {
       return values.has(this) ? values.get(this) : (this.getAttribute("value") ?? "");
@@ -1420,6 +1432,9 @@
     close() {}
     execCommand() {
       return false;
+    }
+    get fonts() {
+      return chunk("webapis").fonts;
     }
     get implementation() {
       return {
@@ -2377,9 +2392,8 @@
     for (const el of dirtyControls) {
       if (el.localName === "textarea") {
         if (el.textContent !== el.value) el.textContent = el.value;
-      } else if (/^(checkbox|radio)$/i.test(el.getAttribute("type") ?? "")) {
-        if (el.hasAttribute("checked") !== el.checked) el.toggleAttribute("checked", el.checked);
-      } else if (el.value === "") el.removeAttribute("value"); // shows the placeholder
+      } else if (isTick(el)) showTick(el);
+      else if (el.value === "") el.removeAttribute("value"); // shows the placeholder
       else if (el.getAttribute("value") !== el.value) el.setAttribute("value", el.value);
     }
     dirtyControls = null;

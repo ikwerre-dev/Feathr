@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use cssparser::ToCss;
+use cssparser::{ParseError, ToCss, match_ignore_ascii_case};
 use html5ever::{LocalName, Namespace, local_name, ns};
 use precomputed_hash::PrecomputedHash;
 use selectors::attr::{AttrSelectorOperation, CaseSensitivity, NamespaceConstraint};
@@ -67,6 +67,23 @@ impl<'i> parser::Parser<'i> for Parser {
     fn parse_has(&self) -> bool {
         true
     }
+
+    fn parse_non_ts_pseudo_class(
+        &self,
+        name: &str,
+    ) -> Result<NonTSPseudoClass, ParseError<Self::Error>> {
+        Ok(match_ignore_ascii_case! { &name,
+            "checked" => NonTSPseudoClass::Checked,
+            "disabled" => NonTSPseudoClass::Disabled,
+            "enabled" => NonTSPseudoClass::Enabled,
+            "link" | "any-link" => NonTSPseudoClass::Link,
+            "hover" | "active" | "focus" | "focus-within" | "focus-visible"
+            | "visited" | "target" => NonTSPseudoClass::Never,
+            _ => return Err(ParseError::custom(
+                SelectorParseErrorKind::UnsupportedPseudoClassOrElement,
+            )),
+        })
+    }
 }
 
 /// Selector implementation without pseudo-classes that need styling state.
@@ -129,7 +146,15 @@ impl PrecomputedHash for CssLocalName {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum NonTSPseudoClass {}
+pub(crate) enum NonTSPseudoClass {
+    /// A ticked box or a chosen option, as far as the attributes tell.
+    Checked,
+    Disabled,
+    Enabled,
+    Link,
+    /// Depends on the pointer, the focus or the address: never matches.
+    Never,
+}
 
 impl parser::NonTSPseudoClass for NonTSPseudoClass {
     fn is_active_or_hover(&self) -> bool {
@@ -179,6 +204,31 @@ impl<'a> El<'a> {
 
     fn element(&self) -> Option<&'a crate::tree::Element> {
         self.tree.element(self.id)
+    }
+
+    fn is_control(&self) -> bool {
+        self.element().is_some_and(|el| {
+            matches!(
+                el.local(),
+                "button" | "input" | "select" | "textarea" | "option" | "optgroup" | "fieldset"
+            )
+        })
+    }
+
+    /// Whether a control or a fieldset around it is disabled.
+    fn is_disabled(&self) -> bool {
+        let mut current = Some(*self);
+        while let Some(at) = current {
+            if (at.id == self.id || at.element().is_some_and(|el| el.local() == "fieldset"))
+                && at
+                    .element()
+                    .is_some_and(|el| at.tree.attr_named(el, &local_name!("disabled")).is_some())
+            {
+                return true;
+            }
+            current = El::wrap(at.tree, at.tree.parent(at.id));
+        }
+        false
     }
 
     fn sibling_element(&self, mut next: impl FnMut(NodeId) -> Option<NodeId>) -> Option<Self> {
@@ -288,10 +338,26 @@ impl SelectorsElement for El<'_> {
 
     fn match_non_ts_pseudo_class(
         &self,
-        _pc: &NonTSPseudoClass,
+        pc: &NonTSPseudoClass,
         _context: &mut MatchingContext<'_, Simple>,
     ) -> bool {
-        false
+        let Some(el) = self.element() else {
+            return false;
+        };
+        let has = |name| self.tree.attr_named(el, &name).is_some();
+        match pc {
+            NonTSPseudoClass::Checked => match el.local() {
+                "input" => has(local_name!("checked")),
+                "option" => has(local_name!("selected")),
+                _ => false,
+            },
+            NonTSPseudoClass::Disabled => self.is_control() && self.is_disabled(),
+            NonTSPseudoClass::Enabled => self.is_control() && !self.is_disabled(),
+            NonTSPseudoClass::Link => {
+                matches!(el.local(), "a" | "area") && has(local_name!("href"))
+            }
+            NonTSPseudoClass::Never => false,
+        }
     }
 
     fn match_pseudo_element(

@@ -1489,3 +1489,21 @@ fn custom_elements_live_with_the_page() {
     );
     assert!(lines[11].contains("oops"), "{}", lines[11]);
 }
+
+#[test]
+fn selectors_see_state_and_fonts_are_ready() {
+    let lines = lines_of(
+        r#"<input type=checkbox id=a><input type=checkbox id=b checked><script>
+        const ids = (css) => [...document.querySelectorAll(css)].map((el) => el.id).join();
+        console.log(ids(":checked"));
+        a.checked = true; b.checked = false;
+        console.log(ids("input:checked"), a.matches(":checked"), ids(":target") === "");
+        document.fonts.ready.then((f) => console.log(f === document.fonts, f.check("1em x")));
+    </script>"#
+            .replace("a.checked", "document.getElementById('a').checked")
+            .replace("b.checked", "document.getElementById('b').checked")
+            .replace("a.matches", "document.getElementById('a').matches")
+            .as_str(),
+    );
+    assert_eq!(lines, ["b", "a true true", "true true"]);
+}

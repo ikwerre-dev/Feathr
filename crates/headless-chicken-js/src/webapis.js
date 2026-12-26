@@ -974,6 +974,21 @@ __headless_chicken_withInternals((I) => {
     drawing[k] = function () {};
   }
 
+  // Fonts are loaded when the page is drawn, after its scripts.
+  const fonts = Object.assign(new EventTarget(), {
+    status: "loaded",
+    size: 0,
+    check: () => true,
+    load: () => Promise.resolve([]),
+    add: () => fonts,
+    delete: () => false,
+    has: () => false,
+    clear() {},
+    forEach() {},
+    [Symbol.iterator]: () => [][Symbol.iterator](),
+  });
+  fonts.ready = Promise.resolve(fonts);
+
   // ----------------------------------------------------- custom elements
   // Until a page defines one, none of this costs anything: `watch` then
   // replaces the native functions that move nodes around.
@@ -1121,7 +1136,7 @@ __headless_chicken_withInternals((I) => {
   };
 
   I.provide("webapis", {
-    makeCustom, elements,
+    makeCustom, elements, fonts,
     ErrorEvent, PromiseRejectionEvent, MessageEvent, ProgressEvent, PopStateEvent, HashChangeEvent, PageTransitionEvent, StorageEvent,
     TransitionEvent, AnimationEvent, SubmitEvent, WheelEvent, DragEvent, ClipboardEvent, CloseEvent, CompositionEvent,
     NodeList, HTMLCollection, NamedNodeMap, DOMTokenList, DOMStringMap, Attr, DocumentType, ShadowRoot, Range, Selection, HTMLUnknownElement,

@@ -7,6 +7,9 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Selectors with `:checked`, `:disabled`, `:enabled`, `:link`, `:hover`,
+  `:focus`, `:target` and the like, which used to be errors, and
+  `document.fonts`.
 - Custom elements: `customElements.define`, with their constructor and the
   connected, disconnected and attribute callbacks. What they put in a shadow
   root is still not shown.
