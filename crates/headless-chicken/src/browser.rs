@@ -78,6 +78,21 @@ pub(crate) struct Inner {
     pub(crate) pages: crate::page_cache::PageCache,
 }
 
+/// What a browser is doing with a page, for progress displays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Stage {
+    /// Waiting for a free slot, then for the site to send the page.
+    Loading,
+    /// Running the page's scripts, and loading what they ask for.
+    Running,
+    /// Loading images and styles, and drawing.
+    Drawing,
+}
+
+type Watcher = Arc<dyn Fn(Stage) + Send + Sync>;
+
 /// A headless browser. Cheap to clone; clones share connections, the
 /// concurrency limit and the plan cache.
 #[derive(Clone)]
@@ -85,6 +100,8 @@ pub struct Browser {
     pub(crate) inner: Arc<Inner>,
     /// The screen pages see.
     view: Viewport,
+    /// Told about every new stage.
+    watcher: Option<Watcher>,
 }
 
 impl std::fmt::Debug for Browser {
@@ -150,6 +167,7 @@ impl Browser {
         let js = config.js;
         Ok(Self {
             view: js.viewport,
+            watcher: None,
             inner: Arc::new(Inner {
                 fetcher: Fetcher::new(&config.fetch)?,
                 limiter: Semaphore::new(config.max_concurrency.max(1)),
@@ -210,12 +228,28 @@ impl Browser {
         let (width, height) = render.layout_size();
         Self {
             inner: Arc::clone(&self.inner),
+            watcher: self.watcher.clone(),
             view: Viewport {
                 width,
                 height,
                 pixel_ratio: render.pixel_ratio(),
                 mobile: render.mobile,
             },
+        }
+    }
+
+    /// The same browser, calling `watcher` whenever a page gets to a new
+    /// [`Stage`]. Not every page goes through all of them.
+    #[must_use]
+    pub fn with_progress(&self, watcher: impl Fn(Stage) + Send + Sync + 'static) -> Self {
+        let mut browser = self.clone();
+        browser.watcher = Some(Arc::new(watcher));
+        browser
+    }
+
+    fn enter(&self, stage: Stage) {
+        if let Some(watcher) = &self.watcher {
+            watcher(stage);
         }
     }
 
@@ -265,6 +299,7 @@ impl Browser {
             reason: err.to_string(),
         })?;
 
+        self.enter(Stage::Loading);
         // Held for the whole page (fetch + JS) so concurrency also bounds
         // memory. Closed only if the semaphore is dropped, which cannot
         // happen while `self` is alive.
@@ -303,6 +338,7 @@ impl Browser {
         let mut js_report = None;
         let mut js_time = Duration::ZERO;
         if javascript && headless_chicken_js::has_scripts(&document) {
+            self.enter(Stage::Running);
             let config = self.js_config();
             // Before waiting for an engine slot: scripts download meanwhile.
             let loader = NetLoader::new(fetcher, Handle::current(), &document, config.max_loads);
@@ -463,6 +499,7 @@ impl Browser {
             }
         }
 
+        self.enter(Stage::Drawing);
         let base = page.final_url.clone();
         let render = options.render.clone();
         let fetcher = BatchFetcher {
@@ -579,6 +616,32 @@ mod tests {
         assert_eq!(page.status(), 200);
         assert_eq!(page.document().title().as_deref(), Some("Fixture Article"));
         assert_eq!(page.signature().structure.len(), 32);
+    }
+
+    #[tokio::test]
+    async fn watchers_hear_about_every_stage() {
+        let server = FixtureServer::start().await;
+        let (sender, stages) = std::sync::mpsc::channel();
+        let browser = browser().with_progress(move |stage| sender.send(stage).unwrap());
+        let url = server.url("/app");
+        browser
+            .screenshot(url.as_str(), &Default::default())
+            .await
+            .unwrap();
+        browser
+            .open(server.url("/cache/etag").as_str())
+            .await
+            .unwrap();
+        let stages: Vec<_> = stages.try_iter().collect();
+        assert_eq!(
+            stages,
+            [
+                Stage::Loading,
+                Stage::Running,
+                Stage::Drawing,
+                Stage::Loading
+            ]
+        );
     }
 
     #[tokio::test]

@@ -26,7 +26,7 @@ mod screenshot_cache;
 mod session;
 mod stream;
 
-pub use browser::{Browser, BrowserConfig, Page};
+pub use browser::{Browser, BrowserConfig, Page, Stage};
 pub use headless_chicken_render::{RenderError, RenderOptions};
 pub use report::{
     Extract, PageReport, PlanMatch, ScreenshotOptions, ScreenshotResult, ScreenshotTimings, Timings,
