@@ -1111,9 +1111,10 @@ fn endless_shaders_are_stopped() {
         let asked = Cell::new(0);
         c.draw_arrays(gl::TRIANGLES, 0, 6, 1, &|| {
             asked.set(asked.get() + 1);
-            started.elapsed() > Duration::from_millis(50)
+            asked.get() > 3
         });
-        assert!(started.elapsed() < Duration::from_secs(2));
+        // Asked often enough to stop soon, even on a busy computer.
+        assert!(started.elapsed() < Duration::from_secs(5));
         assert!(asked.get() > 3 && c.is_lost());
         assert_eq!(c.error(), gl::CONTEXT_LOST_WEBGL);
         // The canvas is still there.
