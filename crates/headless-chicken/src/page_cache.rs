@@ -11,6 +11,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use headless_chicken_dom::Document;
 use headless_chicken_js::JsReport;
@@ -26,11 +27,14 @@ pub(crate) struct PageContent {
     pub(crate) js: Option<JsReport>,
 }
 
-/// Rough in-memory size of a parsed page relative to its HTML.
-const DOM_OVERHEAD: usize = 6;
+struct Entry {
+    content: PageContent,
+    bytes: usize,
+    used: Instant,
+}
 
 struct Inner {
-    entries: HashMap<[u8; 32], (PageContent, usize)>,
+    entries: HashMap<[u8; 32], Entry>,
     order: VecDeque<[u8; 32]>,
     bytes: usize,
 }
@@ -85,16 +89,16 @@ impl PageCache {
     }
 
     pub(crate) fn get(&self, key: &[u8; 32]) -> Option<PageContent> {
-        self.inner
-            .lock()
-            .ok()?
-            .entries
-            .get(key)
-            .map(|(c, _)| c.clone())
+        let mut inner = self.inner.lock().ok()?;
+        let entry = inner.entries.get_mut(key)?;
+        entry.used = Instant::now();
+        Some(entry.content.clone())
     }
 
-    pub(crate) fn insert(&self, key: [u8; 32], content: PageContent, html_bytes: usize) {
-        let weight = html_bytes.saturating_mul(DOM_OVERHEAD).max(1024);
+    pub(crate) fn insert(&self, key: [u8; 32], content: PageContent) {
+        // Not the size of the HTML: scripts can make a long page out of a
+        // short file.
+        let weight = content.document.memory_used().max(1024);
         if !self.enabled() || weight > self.max_bytes / 4 {
             return;
         }
@@ -105,19 +109,74 @@ impl PageCache {
             return;
         }
         inner.bytes += weight;
-        inner.entries.insert(key, (content, weight));
+        let entry = Entry {
+            content,
+            bytes: weight,
+            used: Instant::now(),
+        };
+        inner.entries.insert(key, entry);
         inner.order.push_back(key);
         while inner.bytes > self.max_bytes {
             let Some(oldest) = inner.order.pop_front() else {
                 break;
             };
-            if let Some((_, w)) = inner.entries.remove(&oldest) {
-                inner.bytes -= w;
+            if let Some(old) = inner.entries.remove(&oldest) {
+                inner.bytes -= old.bytes;
             }
         }
     }
 
+    /// Drops what nobody asked for in that long.
+    pub(crate) fn forget_unused(&self, age: Duration) {
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        let inner = &mut *guard;
+        inner.entries.retain(|_, e| e.used.elapsed() < age);
+        inner.order.retain(|key| inner.entries.contains_key(key));
+        inner.bytes = inner.entries.values().map(|e| e.bytes).sum();
+        inner.entries.shrink_to_fit();
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.inner.lock().map(|i| i.entries.len()).unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page(text: &str) -> PageContent {
+        let document = Document::parse(&format!("<p>{text}</p>"), None);
+        PageContent {
+            signature: Signature::of(&document),
+            document,
+            js: None,
+        }
+    }
+
+    #[test]
+    fn pages_count_with_their_real_size() {
+        let cache = PageCache::new(1 << 20);
+        for n in 0..100 {
+            cache.insert([n; 32], page(&"x".repeat(100_000)));
+        }
+        assert!((5..=10).contains(&cache.len()));
+        assert!(cache.get(&[0; 32]).is_none());
+        assert!(cache.get(&[99; 32]).is_some());
+    }
+
+    #[test]
+    fn forgetting_keeps_the_budget_right() {
+        let cache = PageCache::new(1 << 20);
+        for n in 0..20 {
+            cache.insert([n; 32], page(&"x".repeat(100_000)));
+            cache.forget_unused(Duration::ZERO);
+            assert_eq!(cache.len(), 0);
+        }
+        cache.insert([0; 32], page("back"));
+        cache.forget_unused(Duration::from_secs(60));
+        assert_eq!(cache.len(), 1);
     }
 }

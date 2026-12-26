@@ -83,6 +83,7 @@ pub(crate) struct Entry {
     pub(crate) etag: Option<String>,
     pub(crate) last_modified: Option<String>,
     fresh_until: Option<Instant>,
+    used: Instant,
 }
 
 impl Entry {
@@ -115,7 +116,21 @@ impl HttpCache {
     }
 
     pub(crate) fn get(&self, key: &str) -> Option<Entry> {
-        self.inner.lock().ok()?.entries.get(key).cloned()
+        let mut inner = self.inner.lock().ok()?;
+        let entry = inner.entries.get_mut(key)?;
+        entry.used = Instant::now();
+        Some(entry.clone())
+    }
+
+    /// Drops what nobody asked for in that long.
+    pub(crate) fn forget_unused(&self, age: Duration) {
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        let inner = &mut *guard;
+        inner.entries.retain(|_, e| e.used.elapsed() < age);
+        inner.order.retain(|key| inner.entries.contains_key(key));
+        inner.bytes = inner.entries.values().map(|e| e.body.len()).sum();
     }
 
     /// Stores a `200` response if its headers allow it.
@@ -141,6 +156,7 @@ impl HttpCache {
             etag: meta.etag.clone(),
             last_modified: meta.last_modified.clone(),
             fresh_until,
+            used: Instant::now(),
         };
         let Ok(mut inner) = self.inner.lock() else {
             return;

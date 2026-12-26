@@ -515,6 +515,8 @@ fn lay_out(
     let mut pixels = limits::MAX_IMAGE_PIXELS;
     let mut embedded_files = 0usize;
     let (mut laid_out, mut layout_time) = (false, Duration::ZERO);
+    // Whether the layout is missing something that arrived since.
+    let mut outdated = true;
     for _ in 0..MAX_RESOURCE_ROUNDS {
         if fetcher.cancelled() {
             return Err(RenderError::Cancelled);
@@ -527,11 +529,13 @@ fn lay_out(
             doc.resolve_at_time_origin();
             layout_time += started.elapsed();
             laid_out = true;
+            outdated = false;
             batch = provider.take();
         }
         if batch.is_empty() {
             break;
         }
+        outdated = true;
         let (inline, batch): (Vec<_>, Vec<_>) = batch
             .into_iter()
             .partition(|(request, _)| request.url.scheme() == "data");
@@ -567,6 +571,7 @@ fn lay_out(
     // Anything still queued past the round limit will never arrive.
     for (request, handler) in provider.take() {
         failed += 1;
+        outdated = true;
         handler.error(request.url.to_string(), "too many nested resources".into());
     }
     doc.handle_messages();
@@ -576,7 +581,10 @@ fn lay_out(
         return Err(RenderError::Cancelled);
     }
     let layout_started = Instant::now();
-    doc.resolve_at_time_origin();
+    // Going over a long page again takes a quarter more memory.
+    if outdated {
+        doc.resolve_at_time_origin();
+    }
     if doc.is_animating() {
         doc.resolve_frame(Timestamp::from_duration(SETTLED));
     }

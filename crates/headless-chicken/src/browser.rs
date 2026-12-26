@@ -205,6 +205,15 @@ impl Browser {
         self.inner.fetcher.cached_responses()
     }
 
+    /// Drops pages, files and screenshots from the caches that were not used
+    /// for `age`. A program that keeps a browser for long can call this now
+    /// and then, so that a quiet browser does not hold on to memory.
+    pub fn forget_unused(&self, age: Duration) {
+        self.inner.pages.forget_unused(age);
+        self.inner.screenshots.forget_unused(age);
+        self.inner.fetcher.forget_unused(age);
+    }
+
     /// Number of screenshots currently in the result cache.
     pub fn screenshot_cache_len(&self) -> usize {
         self.inner.screenshots.len()
@@ -431,9 +440,7 @@ impl Browser {
         if let Some(key) = cache_key
             && deterministic
         {
-            self.inner
-                .pages
-                .insert(key, content.clone(), response.bytes);
+            self.inner.pages.insert(key, content.clone());
         }
         Ok(Page {
             url: url.to_owned(),
@@ -480,6 +487,8 @@ impl Browser {
             .await?;
         self.enter(Stage::Drawing);
         let html = crate::loader::render_html(&page.content.document);
+        let title = page.content.document.title();
+        let content = page.content;
         let base = page.final_url.clone();
         let options = request.render.clone();
         let leash = Leash::new();
@@ -491,15 +500,18 @@ impl Browser {
         let slot = Arc::clone(&self.inner.render_limiter).acquire_owned().await;
         let made = tokio::task::spawn_blocking(move || {
             let _slot = slot;
+            // Freed here, on the kind of thread that made it, so that drawing a
+            // long page can use the memory.
+            drop(content);
             headless_chicken_render::pdf(&html, Some(&base), &fetcher, &options)
         })
         .await
         .unwrap_or_else(|err| std::panic::resume_unwind(err.into_panic()))?;
         Ok(PdfResult {
-            url: page.url.clone(),
+            url: page.url,
             final_url: page.final_url.to_string(),
             status: page.status,
-            title: page.content.document.title(),
+            title,
             pages: made.pages,
             resources_loaded: made.resources_loaded,
             resources_failed: made.resources_failed,
@@ -607,6 +619,8 @@ impl Browser {
         }
 
         self.enter(Stage::Drawing);
+        let title = page.content.document.title();
+        let content = page.content;
         let base = page.final_url.clone();
         let render = options.render.clone();
         let leash = Leash::new();
@@ -619,16 +633,19 @@ impl Browser {
         let slot = Arc::clone(&self.inner.render_limiter).acquire_owned().await;
         let shot = tokio::task::spawn_blocking(move || {
             let _slot = slot;
+            // Freed here, on the kind of thread that made it, so that drawing a
+            // long page can use the memory.
+            drop(content);
             headless_chicken_render::screenshot(&html, Some(&base), &fetcher, &render)
         })
         .await
         .unwrap_or_else(|err| std::panic::resume_unwind(err.into_panic()))?;
 
         let result = ScreenshotResult {
-            url: page.url.clone(),
+            url: page.url,
             final_url: page.final_url.to_string(),
             status: page.status,
-            title: page.content.document.title(),
+            title,
             width: shot.width,
             height: shot.height,
             resources_loaded: shot.resources_loaded,
@@ -1106,6 +1123,24 @@ mod tests {
             "cached DOM includes script output"
         );
         assert_eq!(first.signature, second.signature);
+        assert_eq!(b.page_cache_len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unused_pages_are_forgotten() {
+        let server = FixtureServer::start().await;
+        let b = browser();
+        let open = async || {
+            b.report(server.url("/inline-js").as_str(), &Extract::default())
+                .await
+                .unwrap()
+        };
+        open().await;
+        b.forget_unused(Duration::from_secs(60));
+        assert!(open().await.cached);
+        b.forget_unused(Duration::ZERO);
+        assert_eq!((b.page_cache_len(), b.http_cache_len()), (0, 0));
+        assert!(!open().await.cached);
         assert_eq!(b.page_cache_len(), 1);
     }
 

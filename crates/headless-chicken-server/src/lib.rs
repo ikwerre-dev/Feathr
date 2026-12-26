@@ -227,16 +227,32 @@ pub async fn serve(
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(addr = %listener.local_addr()?, "headless-chicken API listening");
     let proxied = options.trust_proxy || options.client_ip_header.is_some();
+    let caches = browser.clone();
     let mut app = router_with(browser, options);
     if listener.local_addr()?.ip().is_loopback() && !proxied {
         app = app.layer(from_fn(guard::local_host));
     }
     let app = app.layer(from_fn(slow::peer));
-    axum::serve(
+    let server = axum::serve(
         slow::Listener(listener),
         app.into_make_service_with_connect_info::<slow::Peer>(),
-    )
-    .await
+    );
+    tokio::select! {
+        result = async { server.await } => result,
+        () = tidy(&caches) => Ok(()),
+    }
+}
+
+/// How long cached pages are kept after their last use.
+const CACHE_AGE: Duration = Duration::from_secs(10 * 60);
+
+/// Empties the caches of a quiet server bit by bit. Never ends.
+async fn tidy(browser: &Browser) {
+    let mut minute = tokio::time::interval(Duration::from_secs(60));
+    loop {
+        minute.tick().await;
+        browser.forget_unused(CACHE_AGE);
+    }
 }
 
 /// Request body for `/v1/open`.

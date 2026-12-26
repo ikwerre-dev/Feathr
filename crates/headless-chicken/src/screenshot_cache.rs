@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::report::ScreenshotResult;
 
@@ -25,8 +26,8 @@ pub(crate) struct ScreenshotCache {
 }
 
 struct Inner {
-    /// Cache key → (insertion sequence, value).
-    entries: HashMap<String, (u64, Arc<ScreenshotResult>)>,
+    /// Cache key → (insertion sequence, value, last use).
+    entries: HashMap<String, (u64, Arc<ScreenshotResult>, Instant)>,
     seq: u64,
     bytes: usize,
 }
@@ -56,8 +57,18 @@ impl ScreenshotCache {
         if self.capacity == 0 {
             return None;
         }
-        let guard = self.inner.lock().ok()?;
-        guard.entries.get(key).map(|(_, v)| Arc::clone(v))
+        let mut guard = self.inner.lock().ok()?;
+        let (_, value, used) = guard.entries.get_mut(key)?;
+        *used = Instant::now();
+        Some(Arc::clone(value))
+    }
+
+    /// Drops what nobody asked for in that long.
+    pub(crate) fn forget_unused(&self, age: Duration) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.entries.retain(|_, (_, _, used)| used.elapsed() < age);
+            inner.bytes = inner.entries.values().map(|(_, v, _)| v.png.len()).sum();
+        }
     }
 
     pub(crate) fn insert(&self, key: String, value: Arc<ScreenshotResult>) {
@@ -70,7 +81,7 @@ impl ScreenshotCache {
         guard.seq = guard.seq.wrapping_add(1);
         let seq = guard.seq;
         guard.bytes += value.png.len();
-        if let Some((_, old)) = guard.entries.insert(key, (seq, value)) {
+        if let Some((_, old, _)) = guard.entries.insert(key, (seq, value, Instant::now())) {
             guard.bytes -= old.png.len();
         }
         while guard.entries.len() > self.capacity || guard.bytes > self.max_bytes {
@@ -80,12 +91,12 @@ impl ScreenshotCache {
             let Some(oldest_key) = guard
                 .entries
                 .iter()
-                .min_by_key(|(_, (seq, _))| *seq)
+                .min_by_key(|(_, (seq, _, _))| *seq)
                 .map(|(k, _)| k.clone())
             else {
                 break;
             };
-            if let Some((_, old)) = guard.entries.remove(&oldest_key) {
+            if let Some((_, old, _)) = guard.entries.remove(&oldest_key) {
                 guard.bytes -= old.png.len();
             }
         }

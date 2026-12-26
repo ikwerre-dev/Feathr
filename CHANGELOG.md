@@ -130,6 +130,12 @@ All notable changes to this project are documented here. The format follows
   busy computer no longer cuts pages off. A run still ends after three times
   the limit on the clock.
 - Long pages are laid out on several threads.
+- Screenshots of long pages take about a quarter less memory: the page is laid
+  out once if nothing arrived since, its text is freed before drawing, and
+  short texts no longer reserve room for four lines (`vendor/parley`).
+- Cached pages count with their real size, so pages that scripts build from
+  little HTML no longer go over the 32 MB limit. `serve` drops what nobody
+  asked for in 10 minutes; programs can call `Browser::forget_unused`.
 - Pages with scripts are about a quarter faster: the browser's own JavaScript
   is compiled when the program is built, the interpreter no longer checks for
   tracing before every instruction, brackets in scripts are not read several
