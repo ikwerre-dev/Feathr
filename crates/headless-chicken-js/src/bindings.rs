@@ -460,7 +460,7 @@ pub(crate) fn install<'js>(
             headers: pairs,
             body,
             credentials,
-            image: false,
+            purpose: crate::Purpose::Fetch,
         })
     });
     let contexts = crate::gl::install(ctx, &api, stop)?;
@@ -475,6 +475,9 @@ pub(crate) fn install<'js>(
     });
     native!("loadImage", s, move |url: String| -> u32 {
         s.borrow_mut().start_image(&url)
+    });
+    native!("loadLink", s, move |url: String, style: bool| -> u32 {
+        s.borrow_mut().start_link(&url, style)
     });
     native!("color", s, move |css: String| -> Option<Vec<u8>> {
         let mut st = s.borrow_mut();

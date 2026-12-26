@@ -467,7 +467,7 @@
       }
     }
   }
-  // Set while frames wait to be put into the page.
+  // Set while frames or links wait to be put into the page.
   let frames = 0;
   // Set once there are documents besides the page.
   let detached = false;
@@ -571,15 +571,19 @@
   // ------------------------------------------------------------- elements
   const attrCache = new WeakMap();
 
-  function classList(el) {
-    const read = () => (el.getAttribute("class") ?? "").split(/\s+/).filter(Boolean);
-    const write = (list) => el.setAttribute("class", list.join(" "));
+  // The words of an attribute. `known` are those `supports` says yes to.
+  function tokenList(el, name, known) {
+    const read = () => (el.getAttribute(name) ?? "").split(/\s+/).filter(Boolean);
+    const write = (list) => el.setAttribute(name, list.join(" "));
     return {
       get length() {
         return read().length;
       },
       get value() {
-        return el.getAttribute("class") ?? "";
+        return el.getAttribute(name) ?? "";
+      },
+      set value(text) {
+        el.setAttribute(name, text);
       },
       item: (i) => read()[i] ?? null,
       contains: (c) => read().includes(c),
@@ -604,11 +608,29 @@
         write(l);
         return true;
       },
+      supports: (token) => {
+        if (!known) throw new TypeError(`${name} has no list of supported tokens`);
+        return known.includes(String(token).toLowerCase());
+      },
       forEach: (fn) => read().forEach(fn),
       [Symbol.iterator]: () => read()[Symbol.iterator](),
-      toString: () => el.getAttribute("class") ?? "",
+      toString: () => el.getAttribute(name) ?? "",
     };
   }
+
+  // Adds a property with the words of an attribute to a kind of element.
+  const reflectTokens = (C, prop, name, known) => {
+    Object.defineProperty(C.prototype, prop, {
+      get() {
+        return cached(this, prop, (el) => tokenList(el, name, known));
+      },
+      set(text) {
+        this.setAttribute(name, text);
+      },
+      enumerable: true,
+      configurable: true,
+    });
+  };
 
   function parseStyle(text) {
     const out = new Map();
@@ -781,7 +803,7 @@
       this.setAttribute("class", v);
     }
     get classList() {
-      return cached(this, "classList", classList);
+      return cached(this, "classList", (el) => tokenList(el, "class"));
     }
     get style() {
       return cached(this, "style", styleObject);
@@ -1093,6 +1115,7 @@
   class HTMLAnchorElement extends HTMLElement {}
   reflectUrl(HTMLAnchorElement, ["href"]);
   reflect(HTMLAnchorElement, ["target", "rel", "download", "hreflang", "type"]);
+  reflectTokens(HTMLAnchorElement, "relList", "rel", ["noopener", "noreferrer", "opener"]);
   for (const part of ["protocol", "host", "hostname", "port", "pathname", "search", "hash", "origin"]) {
     Object.defineProperty(HTMLAnchorElement.prototype, part, {
       get() {
@@ -1153,18 +1176,23 @@
   const heeded = (img) => {
     if (img.hasAttribute("src") || img.hasAttribute("srcset")) chunk("canvas").consider(img);
   };
-  for (const type of ["load", "error"]) {
-    Object.defineProperty(HTMLImageElement.prototype, "on" + type, {
-      get() {
-        return this["_on" + type] ?? inlineHandler(this, type);
-      },
-      set(fn) {
-        Object.defineProperty(this, "_on" + type, { value: fn, configurable: true });
-        if (fn) heeded(this);
-      },
-      configurable: true,
-    });
-  }
+  // Calls `heard` when a script sets `onload` or `onerror`.
+  const hearing = (C, heard) => {
+    for (const type of ["load", "error"]) {
+      Object.defineProperty(C.prototype, "on" + type, {
+        get() {
+          const own = this["_on" + type];
+          return own === undefined ? inlineHandler(this, type) : own;
+        },
+        set(fn) {
+          Object.defineProperty(this, "_on" + type, { value: fn, configurable: true });
+          if (fn) heard(this);
+        },
+        configurable: true,
+      });
+    }
+  };
+  hearing(HTMLImageElement, heeded);
   reflectUrl(HTMLImageElement, ["src"]);
   reflect(HTMLImageElement, ["alt", "srcset", "sizes", "loading", "crossOrigin", "decoding", "fetchPriority"]);
   // As wide and high as shown, or as asked for if it is not shown.
@@ -1180,9 +1208,27 @@
       configurable: true,
     });
   }
-  class HTMLLinkElement extends HTMLElement {}
+  class HTMLLinkElement extends HTMLElement {
+    setAttribute(name, value) {
+      super.setAttribute(name, value);
+      if (/^(href|rel|onload|onerror)$/i.test(name)) awaited(this);
+    }
+    addEventListener(type, ...rest) {
+      super.addEventListener(type, ...rest);
+      if (type === "load" || type === "error") awaited(this);
+    }
+  }
+  // Has a link looked at once it is in the page, if a script waits for it.
+  const awaited = (link) => {
+    if (listens(link, "load") || listens(link, "error")) frames = chunk("elements").checkFrames(link);
+  };
+  hearing(HTMLLinkElement, awaited);
   reflectUrl(HTMLLinkElement, ["href"]);
   reflect(HTMLLinkElement, ["rel", "type", "as", "media", "hreflang"]);
+  // As in Chromium. A page that hears no often downloads the files itself.
+  reflectTokens(HTMLLinkElement, "relList", "rel", [
+    "alternate", "canonical", "dns-prefetch", "icon", "manifest", "modulepreload", "next", "preconnect", "prefetch", "preload", "stylesheet",
+  ]);
   class HTMLMetaElement extends HTMLElement {}
   reflect(HTMLMetaElement, ["name", "content", "charset"]);
 
@@ -2599,6 +2645,7 @@
       });
     }
   };
+  globalThis.__headless_chicken_arrived = (id, worked) => chunk("elements").arrived(id, worked);
   globalThis.__headless_chicken_pictured = (id, made) => chunk("canvas").pictured(id, made);
   // Bytes for a worker have to be of its own kind.
   const ownBytes = (v) => (host && typeof v === "object" && v ? new Uint8Array(v) : v);
@@ -2650,6 +2697,7 @@
   };
   globalThis.__headless_chicken_lifecycle = () => {
     for (const h of F.query(document.__h, "img[onload]", false)) heeded(wrap(h));
+    for (const h of F.query(document.__h, "link[onload]", false)) awaited(wrap(h));
     readyState = "interactive";
     document.dispatchEvent(new Event("readystatechange"));
     document.dispatchEvent(new Event("DOMContentLoaded", { bubbles: true }));

@@ -140,8 +140,22 @@ pub struct PageRequest {
     pub body: Option<Vec<u8>>,
     /// Which cookies go along.
     pub credentials: Credentials,
-    /// Whether this is an image to show, which may come from any site.
-    pub image: bool,
+    /// What the file is for.
+    pub purpose: Purpose,
+}
+
+/// What a page wants a file for. Scripts can only read what they fetch; the
+/// others may come from any site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    /// A script asked for it.
+    Fetch,
+    /// An image to show.
+    Image,
+    /// A stylesheet of a link.
+    Stylesheet,
+    /// Another file of a link.
+    Link,
 }
 
 /// Which cookies a [`PageRequest`] carries.
@@ -608,7 +622,9 @@ pub(crate) struct State {
     named: std::collections::HashSet<String>,
     /// Requests for images.
     images: Vec<u32>,
-    /// Images the page may still load.
+    /// Requests for files of links.
+    link_files: Vec<u32>,
+    /// Images and files of links the page may still load.
     pub(crate) images_left: usize,
     /// Conditions scripts asked about; the answers never change.
     supported: HashMap<String, bool>,
@@ -697,6 +713,7 @@ impl State {
             realms_wanted: 0,
             named: std::collections::HashSet::new(),
             images: Vec::new(),
+            link_files: Vec::new(),
             images_left: MAX_IMAGES,
             supported: HashMap::new(),
         }
@@ -797,8 +814,27 @@ impl State {
     /// Starts loading an image. The page hears of it through
     /// `__headless_chicken_pictured`.
     pub(crate) fn start_image(&mut self, raw: &str) -> u32 {
+        let id = self.start_file(raw, Purpose::Image);
+        self.images.push(id);
+        id
+    }
+
+    /// Starts loading the file of a link. The page only hears whether that
+    /// worked, through `__headless_chicken_arrived`.
+    pub(crate) fn start_link(&mut self, raw: &str, style: bool) -> u32 {
+        let purpose = if style {
+            Purpose::Stylesheet
+        } else {
+            Purpose::Link
+        };
+        let id = self.start_file(raw, purpose);
+        self.link_files.push(id);
+        id
+    }
+
+    fn start_file(&mut self, raw: &str, purpose: Purpose) -> u32 {
         let url = self.resolve(raw);
-        // Images must not use up what scripts need.
+        // These must not use up what scripts need.
         let loads = std::mem::replace(&mut self.loads_left, self.images_left);
         let id = self.start_fetch(url, raw, |url| PageRequest {
             url,
@@ -806,10 +842,9 @@ impl State {
             headers: Vec::new(),
             body: None,
             credentials: Credentials::SameOrigin,
-            image: true,
+            purpose,
         });
         self.images_left = std::mem::replace(&mut self.loads_left, loads);
-        self.images.push(id);
         id
     }
 
@@ -1942,6 +1977,11 @@ fn hand_over(ctx: &rquickjs::Ctx<'_>, state: &Rc<RefCell<State>>, id: u32, event
             drop(st);
             let picture = picture.map(|(id, width, height)| vec![id, width, height]);
             call_hook(ctx, state, "__headless_chicken_pictured", (id, picture));
+        }
+        PageEvent::Answer(result) if state.borrow().link_files.contains(&id) => {
+            state.borrow_mut().link_files.retain(|&file| file != id);
+            let arrived = result.is_ok_and(|answer| answer.status < 400);
+            call_hook(ctx, state, "__headless_chicken_arrived", (id, arrived));
         }
         PageEvent::Answer(result) => {
             let answer = result.unwrap_or_default();
