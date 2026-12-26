@@ -640,6 +640,13 @@ impl Fetcher {
         self.cache.as_ref().map_or(0, |c| c.len())
     }
 
+    /// Drops responses from the HTTP cache that were not used for `age`.
+    pub fn forget_unused(&self, age: Duration) {
+        if let Some(cache) = &self.cache {
+            cache.forget_unused(age);
+        }
+    }
+
     async fn fetch(
         &self,
         url: &Url,
