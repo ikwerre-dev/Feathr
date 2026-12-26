@@ -815,7 +815,10 @@ mod tests {
             .unwrap();
         assert_eq!(report.matches["h1"][0].text, "Headless Chicken fixture");
         let markdown = report.markdown.unwrap();
-        assert!(markdown.contains("# Headless Chicken fixture"), "{markdown}");
+        assert!(
+            markdown.contains("# Headless Chicken fixture"),
+            "{markdown}"
+        );
         assert!(report.html.unwrap().contains("<h1"));
         assert!(report.metadata.is_some() && report.tables.is_some());
         assert_eq!(report.matches["p.lead"][0].text, "Light as a feather.");

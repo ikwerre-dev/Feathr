@@ -21,8 +21,8 @@ before(async () => {
   browser = await launch();
 });
 after(async () => {
-  await browser.close();
   site.close();
+  await browser?.close();
 });
 
 test("reads pages", async () => {

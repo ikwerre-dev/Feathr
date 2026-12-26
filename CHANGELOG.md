@@ -7,6 +7,15 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Pages as PDF: `headless-chicken pdf`, `POST /v1/pdf` and `Browser::pdf`, and
+  `page.pdf()` of Puppeteer and Playwright. Text stays text, links work, and
+  headings make an outline.
+- Pages as data: `html`, `markdown`, `tables` and `metadata` in extracts, with
+  the commands `html`, `markdown`, `text`, `links` and `eval`.
+- JPEG screenshots (`format`, `quality`, or a file name ending in `.jpg`).
+- Proxies: `--proxy` and `--no-proxy`, for HTTP, HTTPS and SOCKS5.
+- `headless-chicken serve --token`: answer only requests with the token.
+- Clients for TypeScript and Python in `sdk/`.
 - Puppeteer and Playwright scripts can connect: `headless-chicken cdp` serves
   the Chrome DevTools Protocol on localhost, refuses requests from web pages
   and can ask for a token. See [docs/CDP.md](docs/CDP.md).

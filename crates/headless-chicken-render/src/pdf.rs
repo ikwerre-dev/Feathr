@@ -85,6 +85,9 @@ impl Paper {
 pub struct PdfOptions {
     /// The paper size.
     pub paper: Paper,
+    /// Width and height of other paper in millimetres, instead of `paper`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<[f64; 2]>,
     /// Paper on its long side.
     pub landscape: bool,
     /// Empty space around the page, in millimetres.
@@ -102,6 +105,7 @@ impl Default for PdfOptions {
     fn default() -> Self {
         Self {
             paper: Paper::A4,
+            size: None,
             landscape: false,
             margin: 10.0,
             width: None,
@@ -125,7 +129,13 @@ pub(crate) struct Sheet {
 
 impl PdfOptions {
     pub(crate) fn sheet(&self) -> Sheet {
-        let (mut w, mut h) = self.paper.points();
+        let (mut w, mut h) = match self.size {
+            Some([w, h]) if w.is_finite() && h.is_finite() => {
+                let points = |mm: f64| mm.clamp(20.0, 5_000.0) * 72.0 / 25.4;
+                (points(w), points(h))
+            }
+            _ => self.paper.points(),
+        };
         if self.landscape {
             (w, h) = (h, w);
         }
@@ -548,6 +558,9 @@ enum Layer {
     },
 }
 
+/// A font file, a face in it, a glyph and its size.
+type GlyphKey = (u64, u32, u32, u32);
+
 #[derive(Default)]
 struct Writer {
     objects: Vec<Vec<u8>>,
@@ -558,7 +571,7 @@ struct Writer {
     font_order: Vec<FontKey>,
     font_count: usize,
     pictures: HashMap<u64, Option<usize>>,
-    emoji: HashMap<(u64, u32, u32, u32), Option<(usize, Rect)>>,
+    emoji: HashMap<GlyphKey, Option<(usize, Rect)>>,
     states: HashMap<String, usize>,
     rasters: usize,
     fonts_used: String,
@@ -584,10 +597,10 @@ impl Writer {
 
     fn stream(&mut self, extra: &str, data: &[u8]) -> usize {
         let mut packed = ZlibEncoder::new(Vec::new(), Compression::new(5));
-        let packed = match packed.write_all(data).and_then(|()| packed.finish()) {
-            Ok(packed) => packed,
-            Err(_) => Vec::new(),
-        };
+        let packed = packed
+            .write_all(data)
+            .and_then(|()| packed.finish())
+            .unwrap_or_default();
         self.raw_stream(&format!("{extra}/Filter/FlateDecode"), &packed)
     }
 
@@ -614,7 +627,7 @@ impl Writer {
         let count = places.len() + 1;
         let mut end = format!("xref\n0 {count}\n0000000000 65535 f \n");
         for place in places {
-            let _ = write!(end, "{place:010} 00000 n \n");
+            let _ = writeln!(end, "{place:010} 00000 n ");
         }
         let _ = write!(
             end,

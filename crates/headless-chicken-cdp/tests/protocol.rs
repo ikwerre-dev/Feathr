@@ -297,13 +297,39 @@ async fn mistakes_are_answered_like_chrome_does() {
         .raw(&session, "Page.navigate", json!({ "url": 5 }))
         .await;
     assert_eq!(bad["error"]["code"], -32602);
-    let pdf = client.raw(&session, "Page.printToPDF", json!({})).await;
-    assert!(
-        pdf["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("not supported")
-    );
+    let zone = json!({ "timezoneId": "Europe/Oslo" });
+    let zone = client
+        .raw(&session, "Emulation.setTimezoneOverride", zone)
+        .await;
+    let why = zone["error"]["message"].as_str().unwrap();
+    assert!(why.contains("not supported"), "{why}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pages_are_printed() {
+    let addr = start(CdpOptions::default()).await;
+    let mut client = Client::connect(&browser_url(addr)).await;
+    let (_, session) = client.page().await;
+    let whole = client.raw(&session, "Page.printToPDF", json!({})).await;
+    let data = whole["result"]["data"].as_str().unwrap();
+    assert!(data.starts_with("JVBERi0"));
+    let how = json!({ "transferMode": "ReturnAsStream" });
+    let made = client.raw(&session, "Page.printToPDF", how).await;
+    let handle = made["result"]["stream"].as_str().unwrap();
+    let part = json!({ "handle": handle, "size": 3 });
+    let part = client.raw(&session, "IO.read", part).await;
+    assert_eq!(part["result"]["data"], "JVBE");
+    assert_eq!(part["result"]["eof"], false);
+    let rest = json!({ "handle": handle });
+    client.raw(&session, "IO.read", rest.clone()).await;
+    let end = client.raw(&session, "IO.read", rest.clone()).await;
+    assert_eq!(end["result"]["eof"], true);
+    client.raw(&session, "IO.close", rest.clone()).await;
+    let gone = client.raw(&session, "IO.read", rest).await;
+    assert_eq!(gone["error"]["code"], -32000);
+    let huge = json!({ "scale": 900 });
+    let huge = client.raw(&session, "Page.printToPDF", huge).await;
+    assert_eq!(huge["error"]["code"], -32602);
 }
 
 #[tokio::test(flavor = "multi_thread")]

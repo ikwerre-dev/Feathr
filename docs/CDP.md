@@ -67,13 +67,15 @@ so a script can connect again.
 - Clicks, hovering, the wheel, typing, keys, `fill`, `select`, `check`, file
   inputs, dialogs.
 - Screenshots of the view, an element, a clip or the full page.
+- PDF of the page, with paper size, scale and landscape. The widest margin is
+  used on all sides; headers, footers and page ranges are left out.
 - Request and response events with bodies, interception of requests
   (continue, fulfill, abort), basic authentication, extra headers, offline.
 - View size, user agent, language, and colour scheme in `matchMedia`.
 
 ## What differs from Chrome
 
-These answer with an error that says so: PDF, video and screencasts, another
+These answer with an error that says so: video and screencasts, another
 time zone, geolocation, turning JavaScript off, ignoring certificate errors, a
 proxy for one context, interception of responses, and navigating a child frame.
 A command the server does not know is answered with `'X' wasn't found`.

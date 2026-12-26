@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use headless_chicken::{
-    Area, FileKind, FileRequest, Inspector, RawResponse, Tab, TabOptions, Viewport,
+    Area, FileKind, FileRequest, Inspector, PdfOptions, RawResponse, Tab, TabOptions, Viewport,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -92,6 +92,9 @@ enum Step {
 
 /// Who gets the answer of a command: session and id.
 type Client = (u64, i64);
+
+/// Most bytes of a printed document in one answer.
+const MOST_STREAMED: u64 = 1024 * 1024;
 
 struct Pending {
     loader: String,
@@ -226,6 +229,13 @@ impl Inspector for Ear {
     }
 }
 
+/// A printed document a client is reading.
+struct Stream {
+    id: u64,
+    file: Vec<u8>,
+    at: usize,
+}
+
 struct Script {
     id: String,
     source: String,
@@ -250,6 +260,7 @@ struct Page {
     current: usize,
     last_entry: u64,
     scripts: Vec<Script>,
+    stream: Option<Stream>,
     last_script: u64,
     bindings: Vec<(String, Option<String>)>,
     /// What `Emulation.apply` in `inspector.js` takes.
@@ -318,6 +329,7 @@ pub(crate) fn run(
         current: 0,
         last_entry: 0,
         scripts: Vec::new(),
+        stream: None,
         last_script: 0,
         bindings: Vec::new(),
         emulation: serde_json::Map::new(),
@@ -1060,7 +1072,12 @@ impl Page {
                 done
             }
             "Page.captureScreenshot" => self.capture(&params).map(Some),
-            "Page.printToPDF" => Err(CdpError::Unsupported("Printing to PDF")),
+            "Page.printToPDF" => self.print(&params).map(Some),
+            "IO.read" => self.read_stream(&params).map(Some),
+            "IO.close" => {
+                self.stream = None;
+                done
+            }
             "Page.startScreencast" => Err(CdpError::Unsupported("Recording the screen")),
             "DOM.setFileInputFiles" => {
                 let files = self.files(&params)?;
@@ -1197,6 +1214,70 @@ impl Page {
             .picture(&self.options, area, kind, quality)
             .map_err(|err| CdpError::failed(format!("Unable to capture screenshot: {err}")))?;
         Ok(json!({ "data": BASE64_STANDARD.encode(file) }))
+    }
+
+    fn print(&mut self, params: &Value) -> Result<Value, CdpError> {
+        if params["transferMode"] == "ReturnAsStream" {
+            let file = self.printed(params)?;
+            // Only the last one is kept, for clients that never close it.
+            let id = self.stream.as_ref().map_or(1, |stream| stream.id + 1);
+            self.stream = Some(Stream { id, file, at: 0 });
+            return Ok(json!({ "data": "", "stream": id.to_string() }));
+        }
+        Ok(json!({ "data": BASE64_STANDARD.encode(self.printed(params)?) }))
+    }
+
+    /// The page as a PDF document. Chrome's sizes are inches.
+    fn printed(&mut self, params: &Value) -> Result<Vec<u8>, CdpError> {
+        let number = |name: &str, or: f64| {
+            let value = params[name].as_f64().unwrap_or(or);
+            if value.is_finite() && value >= 0.0 {
+                Ok(value)
+            } else {
+                Err(CdpError::InvalidParams(format!("{name} is not valid")))
+            }
+        };
+        let (width, height) = (number("paperWidth", 8.5)?, number("paperHeight", 11.0)?);
+        let landscape = params["landscape"] == true;
+        let scale = number("scale", 1.0)?;
+        if !(0.1..=2.0).contains(&scale) || width == 0.0 || height == 0.0 {
+            return Err(CdpError::InvalidParams("the size is not valid".into()));
+        }
+        // There is one margin for all sides: the widest asked for.
+        let mut margin = 0.0_f64;
+        for side in ["marginTop", "marginBottom", "marginLeft", "marginRight"] {
+            margin = margin.max(number(side, 0.4)?);
+        }
+        let across = if landscape { height } else { width };
+        let view = ((across - 2.0 * margin) * 96.0 / scale).round();
+        let paper = PdfOptions {
+            size: Some([width * 25.4, height * 25.4]),
+            landscape,
+            margin: margin * 25.4,
+            width: Some(view.max(0.0) as u32),
+            ..PdfOptions::default()
+        };
+        self.tab
+            .pdf(&self.options, &paper)
+            .map_err(|err| CdpError::failed(format!("Printing failed: {err}")))
+    }
+
+    /// Hands out the next part of a printed document.
+    fn read_stream(&mut self, params: &Value) -> Result<Value, CdpError> {
+        let id = text(params, "handle")?;
+        let stream = self.stream.as_mut().filter(|s| s.id.to_string() == id);
+        let stream = stream.ok_or_else(|| CdpError::failed("Invalid stream handle"))?;
+        let most = params["size"].as_u64().unwrap_or(MOST_STREAMED);
+        let most = most.clamp(1, MOST_STREAMED) as usize;
+        let end = stream.file.len().min(stream.at + most);
+        let part = &stream.file[stream.at..end];
+        let answer = json!({
+            "base64Encoded": true,
+            "data": BASE64_STANDARD.encode(part),
+            "eof": part.is_empty(),
+        });
+        stream.at = end;
+        Ok(answer)
     }
 
     /// Reads files for an upload.

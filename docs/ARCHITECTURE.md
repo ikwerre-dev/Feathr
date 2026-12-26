@@ -71,7 +71,8 @@ Execution order follows the browser model: classic scripts in document order
 `load`, then timers. Timers use a **virtual clock**: the next due timer runs
 immediately and the clock jumps forward, so pages that wait settle without
 waiting. Microtasks are drained after every task. Limits: heap, stack,
-wall-clock budget (an interrupt handler stops runaway loops), timer count,
+a budget of processor time (an interrupt handler stops runaway loops; on a busy
+computer a page gets up to three times that on the clock), timer count,
 virtual horizon and number of loads.
 
 Downloads overlap: the scripts a page names start loading together before
@@ -148,6 +149,11 @@ through a queue that Headless Chicken drains in concurrent batches, resolves sty
 layout, and paints with Vello's multithreaded CPU rasterizer. Rows are
 converted to RGB on a white canvas and streamed into a fast PNG encoder.
 
+A PDF comes from the same layout. Instead of being rasterized, the drawing
+commands are recorded and written as PDF ones: glyphs become fonts whose
+characters map back to text, and only blurs and colour emoji are pictures. Page
+breaks are moved up to the nearest gap between lines and boxes.
+
 Fonts are read from known font files on disk instead of the OS font APIs, so
 the binary links no platform frameworks and startup stays fast. Fallback
 fonts for other scripts (Arabic, CJK, Hebrew, Thai, …) load only when the
@@ -203,6 +209,7 @@ with that plan attached, so the agent can skip discovery.
 | **0.2** ✅ | JavaScript: QuickJS runtime, DOM bindings, virtual-time event loop, `fetch` |
 | **0.3** ✅ | Rendering: style → layout → paint (Stylo, Taffy, Vello) and full-page screenshots |
 | **0.4** ✅ | Interaction: click, type, forms, navigation history, cookies, sessions, MCP |
-| 0.5 | Import maps, more Web APIs, broader image format support |
+| **0.5** ✅ | Import maps, more Web APIs, JPEG and PDF |
 | **0.6** ✅ | CDP compatibility layer so existing Puppeteer/Playwright scripts can connect |
-| 0.7 | Official SDKs (TypeScript, Python) over the native API |
+| **0.7** ✅ | Official SDKs (TypeScript, Python) over the native API |
+| 0.8 | AVIF images, packages on npm and PyPI, Windows |

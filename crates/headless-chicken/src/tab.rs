@@ -11,7 +11,7 @@ use std::time::Duration;
 use headless_chicken_dom::Document;
 use headless_chicken_js::{Inspector, JsPage, Navigation, Viewport};
 use headless_chicken_net::{CookieJar, Fetcher, RawResponse, Visit};
-use headless_chicken_render::{Painter, RenderOptions};
+use headless_chicken_render::{Painter, PdfOptions, RenderOptions};
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
 use url::Url;
@@ -264,6 +264,7 @@ impl Tab {
         let Some((page, url)) = &mut self.page else {
             return Err(bad("no page is open"));
         };
+        let url = url.clone();
         let numbers = [area.x, area.y, area.width, area.height, area.scale];
         if !numbers.iter().all(|n| n.is_finite()) || area.width <= 0.0 || area.height <= 0.0 {
             return Err(bad("the area of the picture is empty"));
@@ -276,17 +277,8 @@ impl Tab {
         if area.width.max(area.height) * ratio > MAX_SIDE || bottom * ratio > MAX_SIDE {
             return Err(bad("the picture would be too large"));
         }
-        page.show_forms();
-        let html = crate::loader::render_html(&page.document().flattened());
-        let line = Line::watched(
-            self.browser.tab_fetcher(options, true)?,
-            options.traffic.clone(),
-        );
-        let fetcher = BatchFetcher {
-            preloads: std::sync::Mutex::new(Preloads::new(line, self.runtime.clone())),
-            patience: PATIENCE,
-            stop: self.stop.clone(),
-        };
+        let html = shown(page);
+        let fetcher = self.files(options)?;
         let render = RenderOptions {
             width: view_width,
             height: view_height,
@@ -297,7 +289,7 @@ impl Tab {
         };
         let limiter = Arc::clone(&self.browser.inner.render_limiter);
         let _permit = self.runtime.block_on(limiter.acquire()).ok();
-        let shot = headless_chicken_render::screenshot(&html, Some(url), &fetcher, &render)?;
+        let shot = headless_chicken_render::screenshot(&html, Some(&url), &fetcher, &render)?;
         let device = |n: f64| (n * ratio).round();
         let (x, y) = (device(area.x) as i32, device(area.y) as i32);
         let (width, height) = (
@@ -311,6 +303,38 @@ impl Tab {
         crop(shot.png, (x, y, width, height), kind, quality)
             .ok_or_else(|| bad("the picture could not be made"))
     }
+
+    /// Puts the page on paper as a PDF document.
+    pub fn pdf(&mut self, options: &TabOptions, paper: &PdfOptions) -> Result<Vec<u8>, Error> {
+        let Some((page, url)) = &mut self.page else {
+            return Err(Error::InvalidRequest("no page is open".to_owned()));
+        };
+        let url = url.clone();
+        let html = shown(page);
+        let fetcher = self.files(options)?;
+        let limiter = Arc::clone(&self.browser.inner.render_limiter);
+        let _permit = self.runtime.block_on(limiter.acquire()).ok();
+        Ok(headless_chicken_render::pdf(&html, Some(&url), &fetcher, paper)?.bytes)
+    }
+
+    /// Loads what drawing the page needs.
+    fn files(&self, options: &TabOptions) -> Result<BatchFetcher, Error> {
+        let line = Line::watched(
+            self.browser.tab_fetcher(options, true)?,
+            options.traffic.clone(),
+        );
+        Ok(BatchFetcher {
+            preloads: std::sync::Mutex::new(Preloads::new(line, self.runtime.clone())),
+            patience: PATIENCE,
+            stop: self.stop.clone(),
+        })
+    }
+}
+
+/// The page as it looks now, for drawing.
+fn shown(page: &mut JsPage) -> String {
+    page.show_forms();
+    crate::loader::render_html(&page.document().flattened())
 }
 
 /// Cuts a part out of a picture. What lies outside of it is white.

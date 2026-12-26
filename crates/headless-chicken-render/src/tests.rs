@@ -515,7 +515,14 @@ fn pdf_draws_everything_pages_have() {
 fn pdf_length_is_limited() {
     let html = "<div style='height:9000000px'></div>";
     assert_eq!(as_pdf(html, &PdfOptions::default()).pages, 300);
+    let slip = PdfOptions {
+        size: Some([25.4, 50.8]),
+        ..PdfOptions::default()
+    };
+    let slip = unpacked(&as_pdf("x", &slip).bytes);
+    assert!(slip.contains("/MediaBox[0 0 72 144]"), "{slip}");
     let odd = PdfOptions {
+        size: Some([0.0, 1e300]),
         margin: f64::MAX,
         width: Some(0),
         ..PdfOptions::default()
