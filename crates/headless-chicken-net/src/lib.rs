@@ -97,6 +97,9 @@ pub enum FetchError {
     /// [`FetchConfig::block_private`] is set.
     #[error("this address is on a private network, which is off limits here")]
     PrivateAddress,
+    /// The port belongs to another kind of service, such as email.
+    #[error("port {0} is not used by websites and is off limits, as in any browser")]
+    BlockedPort(u16),
     /// The request did not finish within the configured timeout.
     #[error("request timed out")]
     Timeout,
@@ -528,6 +531,9 @@ impl Fetcher {
             if !matches!(current.scheme(), "http" | "https") {
                 return Err(FetchError::UnsupportedScheme(current.scheme().to_owned()));
             }
+            if let Some(port) = guard::bad_port(&current) {
+                return Err(FetchError::BlockedPort(port));
+            }
             if self.config.block_private && guard::names_private_address(&current) {
                 return Err(FetchError::PrivateAddress);
             }
@@ -539,7 +545,9 @@ impl Fetcher {
                     .header(CONTENT_LENGTH, body.len()),
                 None => Request::get(current.as_str()),
             };
-            if let Some(cookie) = navigation.jar.and_then(|jar| jar.header_for(&current)) {
+            if let Some(cookie) = navigation.jar.and_then(|jar| {
+                jar.header_for_navigation(&current, navigation.referrer, form.is_some())
+            }) {
                 builder = builder.header(COOKIE, cookie);
             }
             if let Some(from) = navigation.referrer {
@@ -817,6 +825,15 @@ mod tests {
             assert!(matches!(err, FetchError::PrivateAddress), "{host}: {err}");
         }
         assert!(fetcher().get(&server.url("/article")).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn ports_of_other_services_are_refused() {
+        for port in [22, 25, 6667] {
+            let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
+            let err = fetcher().get(&url).await.unwrap_err();
+            assert!(matches!(err, FetchError::BlockedPort(p) if p == port));
+        }
     }
 
     #[tokio::test]

@@ -1,10 +1,11 @@
 //! A small cookie jar for browsing sessions (RFC 6265, the parts that
 //! matter for logins and preferences).
 //!
-//! Supported: host-only and `Domain` cookies, `Path`, `Secure`, `Max-Age`
-//! and `Expires` (a past date or `Max-Age=0` deletes). Not supported:
-//! the public-suffix list (a `Domain` must contain a dot and match the
-//! host) and `SameSite` (every request here is a top-level navigation).
+//! Supported: host-only and `Domain` cookies (not for public suffixes such as
+//! `co.uk`), `Path`, `Secure`, `SameSite`, the `__Secure-` and `__Host-`
+//! prefixes, `Max-Age` and `Expires` (a past date or `Max-Age=0` deletes).
+//! Every request here is a top-level navigation. Cookies without `SameSite`
+//! are sent with all of them, as in Firefox and Safari.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
@@ -16,6 +17,17 @@ pub const MAX_COOKIES: usize = 300;
 /// Largest accepted `name=value` pair, in bytes.
 pub const MAX_COOKIE_BYTES: usize = 4096;
 
+/// Which navigations started by other websites a cookie goes along with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SameSite {
+    /// All of them.
+    None,
+    /// Links, but not forms that `POST`.
+    Lax,
+    /// None of them.
+    Strict,
+}
+
 #[derive(Debug, Clone)]
 struct Cookie {
     name: String,
@@ -24,6 +36,7 @@ struct Cookie {
     host_only: bool,
     path: String,
     secure: bool,
+    same_site: SameSite,
     expires: Option<SystemTime>,
 }
 
@@ -41,7 +54,7 @@ impl Cookie {
         };
         domain_ok
             && path_match(url.path(), &self.path)
-            && (!self.secure || url.scheme() == "https")
+            && (!self.secure || is_secure(url))
             && self.expires.is_none_or(|at| at > now)
     }
 }
@@ -77,10 +90,31 @@ impl CookieJar {
 
     /// The `Cookie` header to send to `url`, if any cookie applies.
     pub fn header_for(&self, url: &Url) -> Option<String> {
+        self.header_for_navigation(url, None, false)
+    }
+
+    /// Like [`header_for`](Self::header_for), for a navigation started by
+    /// the page `from`. Another website may not use every cookie, least of
+    /// all to `post` a form.
+    pub fn header_for_navigation(
+        &self,
+        url: &Url,
+        from: Option<&Url>,
+        post: bool,
+    ) -> Option<String> {
+        let cross_site = from.is_some_and(|from| site(from) != site(url));
+        let allowed = |c: &Cookie| match c.same_site {
+            SameSite::None => true,
+            SameSite::Lax => !cross_site || !post,
+            SameSite::Strict => !cross_site,
+        };
         let now = SystemTime::now();
         let mut cookies = self.lock();
         cookies.retain(|c| c.expires.is_none_or(|at| at > now));
-        let mut matching: Vec<&Cookie> = cookies.iter().filter(|c| c.matches(url, now)).collect();
+        let mut matching: Vec<&Cookie> = cookies
+            .iter()
+            .filter(|c| c.matches(url, now) && allowed(c))
+            .collect();
         if matching.is_empty() {
             return None;
         }
@@ -102,6 +136,17 @@ impl CookieJar {
             return;
         };
         let mut cookies = self.lock();
+        // An unencrypted page cannot replace what an encrypted one stored.
+        if !is_secure(url)
+            && cookies.iter().any(|c| {
+                c.secure
+                    && c.name == cookie.name
+                    && (domain_match(&c.domain, &cookie.domain)
+                        || domain_match(&cookie.domain, &c.domain))
+            })
+        {
+            return;
+        }
         cookies.retain(|c| {
             !(c.name == cookie.name && c.domain == cookie.domain && c.path == cookie.path)
         });
@@ -134,10 +179,12 @@ fn parse(url: &Url, header: &str) -> Option<Cookie> {
         host_only: true,
         path: default_path(url),
         secure: false,
+        same_site: SameSite::None,
         expires: None,
     };
     let mut max_age = None;
     let mut expires = None;
+    let mut asked_for_none = false;
     for attr in parts {
         let (key, val) = attr.split_once('=').unwrap_or((attr, ""));
         let val = val.trim();
@@ -150,19 +197,45 @@ fn parse(url: &Url, header: &str) -> Option<Cookie> {
                         if domain != host {
                             return None;
                         }
-                    } else if !domain.contains('.') || !domain_match(&host, &domain) {
+                    } else if !domain_match(&host, &domain) {
                         return None;
                     }
+                    // Nobody owns a suffix like `co.uk`, unless it is itself
+                    // the website.
+                    let public = !is_ip && psl::suffix_str(&domain) == Some(domain.as_str());
+                    if public && domain != host {
+                        return None;
+                    }
+                    cookie.host_only = is_ip || public;
                     cookie.domain = domain;
-                    cookie.host_only = is_ip;
                 }
             }
             "path" if val.starts_with('/') => cookie.path = val.to_owned(),
             "secure" => cookie.secure = true,
+            "samesite" => {
+                asked_for_none = val.eq_ignore_ascii_case("none");
+                cookie.same_site = match val.to_ascii_lowercase().as_str() {
+                    "strict" => SameSite::Strict,
+                    "lax" => SameSite::Lax,
+                    _ => SameSite::None,
+                };
+            }
             "max-age" => max_age = val.parse::<i64>().ok(),
             "expires" => expires = httpdate::parse_http_date(val).ok(),
             _ => {}
         }
+    }
+    if cookie.secure && !is_secure(url) || asked_for_none && !cookie.secure {
+        return None;
+    }
+    let named = |prefix: &str| {
+        let start = cookie.name.get(..prefix.len());
+        start.is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+    };
+    if named("__Secure-") && !cookie.secure
+        || named("__Host-") && !(cookie.secure && cookie.host_only && cookie.path == "/")
+    {
+        return None;
     }
     cookie.expires = match max_age {
         Some(secs) if secs <= 0 => Some(SystemTime::UNIX_EPOCH),
@@ -172,6 +245,25 @@ fn parse(url: &Url, header: &str) -> Option<Cookie> {
         None => expires,
     };
     Some(cookie)
+}
+
+/// Whether nobody on the way can read or change what is sent.
+fn is_secure(url: &Url) -> bool {
+    url.scheme() == "https"
+        || match url.host() {
+            Some(url::Host::Domain(name)) => name == "localhost" || name.ends_with(".localhost"),
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        }
+}
+
+/// The website a URL belongs to: `shop.co.uk` for `www.shop.co.uk`.
+fn site(url: &Url) -> Option<&str> {
+    match url.host()? {
+        url::Host::Domain(name) => Some(psl::domain_str(name).unwrap_or(name)),
+        _ => url.host_str(),
+    }
 }
 
 fn domain_match(host: &str, domain: &str) -> bool {
@@ -293,5 +385,63 @@ mod tests {
             Some("exact=1")
         );
         assert_eq!(jar.header_for(&url("http://127.0.0.2/")), None);
+    }
+
+    #[test]
+    fn public_suffixes_cannot_hold_cookies() {
+        let jar = CookieJar::new();
+        jar.store(&url("https://a.co.uk/"), "x=1; Domain=co.uk");
+        jar.store(&url("https://a.github.io/"), "x=1; Domain=github.io");
+        assert!(jar.is_empty());
+        jar.store(&url("https://www.a.co.uk/"), "x=1; Domain=a.co.uk");
+        assert!(jar.header_for(&url("https://b.a.co.uk/")).is_some());
+        assert_eq!(jar.header_for(&url("https://b.co.uk/")), None);
+    }
+
+    #[test]
+    fn same_site_cookies_stay_out_of_other_sites_requests() {
+        let jar = CookieJar::new();
+        let shop = url("https://shop.test/");
+        jar.store(&shop, "s=1; SameSite=Strict");
+        jar.store(&shop, "l=1; SameSite=Lax");
+        jar.store(&shop, "n=1; SameSite=None; Secure");
+        jar.store(&shop, "u=1");
+        jar.store(&shop, "bad=1; SameSite=None");
+        let sent = |from: Option<&str>, post| {
+            let from = from.map(url);
+            jar.header_for_navigation(&shop, from.as_ref(), post)
+        };
+        let all = Some("s=1; l=1; n=1; u=1".to_owned());
+        assert_eq!(sent(None, false), all);
+        assert_eq!(sent(Some("https://www.shop.test/cart"), true), all);
+        let link = sent(Some("https://other.test/"), false);
+        assert_eq!(link.as_deref(), Some("l=1; n=1; u=1"));
+        let form = sent(Some("https://other.test/"), true);
+        assert_eq!(form.as_deref(), Some("n=1; u=1"));
+    }
+
+    #[test]
+    fn secure_cookies_and_prefixes_are_protected() {
+        let jar = CookieJar::new();
+        let (safe, open) = (url("https://s.test/"), url("http://s.test/"));
+        for refused in [
+            "a=1; Secure",
+            "__Secure-a=1",
+            "__Host-a=1; Path=/",
+            "__secure-a=1",
+        ] {
+            jar.store(&open, refused);
+        }
+        jar.store(&safe, "__Host-a=1; Secure; Path=/; Domain=s.test");
+        jar.store(&safe, "__Host-a=1; Secure; Path=/deep");
+        assert!(jar.is_empty());
+        jar.store(&safe, "__Host-a=1; Secure; Path=/");
+        jar.store(&safe, "sid=real; Secure");
+        jar.store(&open, "sid=fake");
+        jar.store(&open, "sid=fake; Domain=s.test");
+        let sent = jar.header_for(&safe);
+        assert_eq!(sent.as_deref(), Some("__Host-a=1; sid=real"));
+        jar.store(&url("http://localhost:3000/"), "dev=1; Secure");
+        assert!(jar.header_for(&url("http://localhost:3000/")).is_some());
     }
 }
