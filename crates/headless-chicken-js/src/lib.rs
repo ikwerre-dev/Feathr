@@ -37,8 +37,6 @@ use rquickjs::{
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-const PRELUDE: &str = include_str!("prelude.js");
-
 /// Script `type` values that are executed as classic scripts.
 const CLASSIC_TYPES: &[&str] = &[
     "",
@@ -1018,6 +1016,32 @@ pub fn run_page(
     match JsPage::load(doc, loader, config, wait) {
         Ok(page) => page.finish(),
         Err(failed) => *failed,
+    }
+}
+
+/// Like [`run_page`], but hands over the result before it takes the
+/// interpreter apart, which can take as long as a small page's scripts.
+pub fn run_page_then(
+    doc: Document,
+    loader: Box<dyn ResourceLoader>,
+    config: &JsConfig,
+    wait: &Wait,
+    done: impl FnOnce(Document, JsReport),
+) {
+    match JsPage::load(doc, loader, config, wait) {
+        Ok(page) => {
+            let (doc, report) = {
+                let mut state = page.state.borrow_mut();
+                let mut report = std::mem::take(&mut state.report);
+                report.elapsed_ms = ms(state.started.elapsed());
+                (
+                    std::mem::replace(&mut state.doc, Document::parse("", None)),
+                    report,
+                )
+            };
+            done(doc, report);
+        }
+        Err(failed) => done(failed.0, failed.1),
     }
 }
 

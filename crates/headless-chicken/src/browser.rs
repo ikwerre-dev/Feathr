@@ -387,13 +387,26 @@ impl Browser {
             let slot = Arc::clone(&self.inner.js_limiter).acquire_owned().await;
             let js_started = Instant::now();
             let wait = wait.clone();
-            let (doc, report) = tokio::task::spawn_blocking(move || {
+            let (tell, told) = tokio::sync::oneshot::channel();
+            let work = tokio::task::spawn_blocking(move || {
                 // Kept until the engine is gone, even if the caller left.
                 let _slot = slot;
-                headless_chicken_js::run_page(document, Box::new(loader), &config, &wait)
-            })
-            .await
-            .unwrap_or_else(|err| std::panic::resume_unwind(err.into_panic()));
+                let done = |doc, report| drop(tell.send((doc, report)));
+                headless_chicken_js::run_page_then(
+                    document,
+                    Box::new(loader),
+                    &config,
+                    &wait,
+                    done,
+                );
+            });
+            let (doc, report) = match told.await {
+                Ok(result) => result,
+                Err(_) => match work.await {
+                    Err(err) => std::panic::resume_unwind(err.into_panic()),
+                    Ok(()) => unreachable!("a page always gives a result"),
+                },
+            };
             document = doc;
             js_report = Some(report);
             js_time = js_started.elapsed();

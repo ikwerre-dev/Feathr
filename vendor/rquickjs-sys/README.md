@@ -4,7 +4,8 @@ A copy of [`rquickjs-sys`](https://github.com/DelSkayn/rquickjs) 0.15.0 and the
 [QuickJS-ng](https://github.com/quickjs-ng/quickjs) sources in it, both under
 the MIT license. Upstream asks the interrupt handler whether to stop once every
 10,000 steps, however long a step takes. Here work that depends on the size of
-its input counts as many steps, so a page cannot outlast its time budget.
+its input counts as many steps, so a page cannot outlast its time budget. The
+parser looks ahead less, and tracing is left out of the interpreter.
 
 Every change is marked `headless-chicken` in the source. Files for WebAssembly,
 tests, documentation and rarer platforms are left out.

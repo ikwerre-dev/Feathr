@@ -2152,3 +2152,38 @@ fn webassembly_has_the_javascript_interface() {
         ]
     );
 }
+
+/// The parser decides with a quick look what a bracket starts; these are the
+/// cases where a look is not enough.
+#[test]
+fn brackets_are_understood() {
+    let (_, report) = run(r##"<script>
+        const out = [];
+        const ok = (...v) => out.push(v.join());
+        let a, b, c, o = {};
+        ok(((a, b) => a + b)(1, 2), ((a = (1, 2), { b, c: [d = "})"] } = { b: 3, c: [] }) => a + b + d)());
+        ok(((/* ) */ a) => a)(4), ((a, // )
+            b) => b)(1, 5), ((a) /* ) */ => a)(6), ((a, b)));
+        ok((a), (a, b, 9), (a = 1, a == 1), (a) / 2);
+        [a, b] = [1, 2]; ok(a, b);
+        ({ a, b: [b], ...c } = { a: "x}=", b: ["`"], d: 4 }); ok(a, b, c.d);
+        ({ a: o["]"], b: o[`}`] } /* } */ = { a: 1, b: 2 }); ok(o["]"], o["}"]);
+        ({ a = /[}\]]=/.source } = {}); ok(a);
+        [o.x = 4 / 2, ...o.y] = [, 3, 4]; ok(o.x, o.y);
+        ok({ a: "}" }.a, [1, 2, [3, { z: "\"]" }]][2][1].z, [1] == 1, { } === {}, [[1, 2], [3]] .length);
+        for (const { x, y: [z] = [5] } of [{ x: 1 }]) ok(x, z);
+        for ([a, b] of [[1, 2]]) ok(a, b);
+        function defaults(a, b = () => a, { c } = { c: 3 }) { var a = 5; return [a, b(), c] }
+        ok(defaults(1));
+        const f = async (x, y) => { await 0; return x + y }, g = async(1, 2);
+        function async(x, y) { return x * y }
+        ok(g, (function (a, b) { return a - b })(3, 1), ((π, $_) => π + $_)(1, 2), ((\u0061) => a)(8));
+        var h = (x) => ({ x }), i = (x) => { x }; ok(h(1).x, i(1));
+        f(1, 2).then((v) => { ok(v); console.log(out.join(";")); });
+        </script>"##);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(
+        report.console[0].text,
+        r#"3,5});4,5,6,;,9,true,0.5;1,2;x}=,`,4;1,2;[}\]]=;2,3,4;},"],true,false,2;1,5;1,2;5,1,3;2,2,3,8;1,;3"#
+    );
+}

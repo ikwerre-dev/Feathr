@@ -111,6 +111,12 @@ All notable changes to this project are documented here. The format follows
   `matchMedia` answers width, height, orientation, pointer and hover queries.
 
 ### Changed
+- Pages with scripts are about a quarter faster: the browser's own JavaScript
+  is compiled when the program is built, the interpreter no longer checks for
+  tracing before every instruction, brackets in scripts are not read several
+  times, and reports are ready before the interpreter is taken apart.
+- Endless animations get fewer frames the longer they run, so pages with one
+  finish instead of using up their time.
 - Modules that a module imports are downloaded together instead of one after
   the other, and a page may load 256 scripts and `fetch` answers, up from 64.
 - Requests to an HTTP/2 host share one connection from the start. Before, each

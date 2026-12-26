@@ -341,6 +341,9 @@ fn main() -> Result<()> {
                 .build()?;
             let browser = browser(&net, 1, false)?;
             let report = rt.block_on(browser.report(&url, &extract.into()))?;
+            // The page's interpreter may still be taken apart; the end of
+            // the program does that faster.
+            rt.shutdown_background();
             let mut out = io::stdout().lock();
             if compact {
                 serde_json::to_writer(&mut out, &report)?;
@@ -365,6 +368,7 @@ fn main() -> Result<()> {
             let results = rt.block_on(
                 browser(&net, concurrency, false)?.report_many(urls.clone(), extract.into()),
             );
+            rt.shutdown_background();
             let mut out = io::BufWriter::new(io::stdout().lock());
             let mut failed = 0usize;
             for (url, result) in urls.iter().zip(results) {
@@ -409,6 +413,7 @@ fn main() -> Result<()> {
                 wait: wait.into(),
             };
             let shot = rt.block_on(browser.screenshot(&url, &options))?;
+            rt.shutdown_background();
             std::fs::write(&output, &shot.png)
                 .with_context(|| format!("writing {}", output.display()))?;
             let mut out = io::stdout().lock();

@@ -81,9 +81,9 @@
 #define __extension__
 #endif
 
-#ifndef NDEBUG
-#define ENABLE_DUMPS
-#endif
+/* headless-chicken: not together with assertions, as it reads a flag before
+   every instruction */
+//#define ENABLE_DUMPS
 
 //#define FORCE_GC_AT_MALLOC  /* test the GC by forcing it before each object allocation */
 
@@ -25578,6 +25578,100 @@ static int js_parse_skip_parens_token(JSParseState *s, int *pbits, bool no_line_
     return tok;
 }
 
+/* headless-chicken: whether the '(' that is the current token may start the
+   parameters of an arrow function. Reads a few characters, where looking for
+   the ')' reads everything in between, again for every level of nesting. */
+static bool js_may_start_arrow(JSParseState *s)
+{
+    const uint8_t *p = s->buf_ptr;
+    int c;
+
+    for(;;) {
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
+            p++;
+        c = *p;
+        if (c == '{' || c == '[' || c == '.' || c == ')' || c == '\\' || c >= 0x80)
+            return true;
+        if (c == '/')
+            return p[1] == '*' || p[1] == '/';
+        if (!lre_js_is_ident_first(c))
+            return false;
+        while (*p < 0x80 && lre_js_is_ident_next(*p))
+            p++;
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
+            p++;
+        c = *p;
+        if (c == '=')
+            return p[1] != '=' && p[1] != '>';
+        if (c == '/')
+            return p[1] == '*' || p[1] == '/';
+        if (c == ')' || c == '\\' || c >= 0x80)
+            return true;
+        if (c != ',')
+            return false;
+        p++;
+    }
+}
+
+/* headless-chicken: whether an '=' may follow the bracket that closes the
+   current '{' or '[', which makes it a pattern and not a literal. Counts
+   brackets without making tokens; says yes where that is not enough. */
+static bool js_may_be_pattern(JSParseState *s)
+{
+    const uint8_t *p = s->buf_ptr;
+    const uint8_t *end = s->buf_end;
+    int depth = 1, quote;
+
+    while (p < end) {
+        switch(*p++) {
+        case '{':
+        case '[':
+        case '(':
+            depth++;
+            break;
+        case '}':
+        case ']':
+        case ')':
+            if (--depth > 0)
+                break;
+            while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
+                p++;
+            if (*p == '=')
+                return p[1] != '=';
+            return *p == '/' || *p >= 0x80;
+        case '"':
+        case '\'':
+            quote = p[-1];
+            while (p < end && *p != quote) {
+                if (*p == '\\')
+                    p++;
+                p++;
+            }
+            p++;
+            break;
+        case '`':
+        case '/': /* a comment, a regular expression or a division */
+            return true;
+        case '-':
+            if (*p == '-' && (p[1] == '>' || p[-2] == '!'))
+                return true; /* a comment as in HTML */
+            break;
+        }
+    }
+    return true;
+}
+
+/* headless-chicken: whether the parameters that start at the current '(' are
+   more than names. */
+static bool js_may_have_initializers(JSParseState *s)
+{
+    const uint8_t *p = s->buf_ptr;
+
+    while (*p < 0x80 && (lre_js_is_ident_next(*p) || *p == ',' || *p == ' ' || *p == '\n'))
+        p++;
+    return *p != ')';
+}
+
 static void set_object_name(JSParseState *s, JSAtom name)
 {
     JSFunctionDef *fd = s->cur_func;
@@ -27630,7 +27724,8 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
     case '[':
         {
             int skip_bits;
-            if (js_parse_skip_parens_token(s, &skip_bits, false) == '=') {
+            if (js_may_be_pattern(s) && /* headless-chicken */
+                js_parse_skip_parens_token(s, &skip_bits, false) == '=') {
                 if (js_parse_destructuring_element(s, 0, false, false, skip_bits & SKIP_HAS_ELLIPSIS, true, false) < 0)
                     return -1;
             } else {
@@ -28745,6 +28840,7 @@ static __exception int js_parse_assign_expr2(JSParseState *s, int parse_flags)
         }
         return 0;
     } else if (s->token.val == '(' &&
+               js_may_start_arrow(s) && /* headless-chicken */
                js_parse_skip_parens_token(s, NULL, true) == TOK_ARROW) {
         return js_parse_function_decl(s, JS_PARSE_FUNC_ARROW,
                                       JS_FUNC_NORMAL, JS_ATOM_NULL,
@@ -38122,7 +38218,9 @@ static __exception int js_parse_function_decl2(JSParseState *s,
             int skip_bits;
             /* if there is an '=' inside the parameter list, we
                consider there is a parameter expression inside */
-            js_parse_skip_parens_token(s, &skip_bits, false);
+            skip_bits = 0;
+            if (js_may_have_initializers(s)) /* headless-chicken */
+                js_parse_skip_parens_token(s, &skip_bits, false);
             if (skip_bits & SKIP_HAS_ASSIGNMENT)
                 fd->has_parameter_expressions = true;
             if (next_token(s))

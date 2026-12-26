@@ -21,5 +21,8 @@ thiserror.workspace = true
 url.workspace = true
 wasmparser.workspace = true
 
+[build-dependencies]
+rquickjs.workspace = true
+
 [lints]
 workspace = true

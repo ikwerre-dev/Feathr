@@ -61,7 +61,8 @@ report ── selectors / links / text + plan-cache lookup ──► PageReport
 Each page gets its own QuickJS runtime and context. A ~50 KB prelude builds
 browser globals (`document`, element classes, events, timers, `fetch`, `URL`,
 storage) on top of ~30 native functions that read and write the arena DOM by
-integer handle. The prelude is compiled to bytecode once per process.
+integer handle. The build script compiles
+the prelude to bytecode.
 
 Execution order follows the browser model: classic scripts in document order
 (external ones loaded through the fetcher), then `DOMContentLoaded` and
@@ -87,8 +88,7 @@ often well before the page is idle.
 
 Code most pages never run lives outside the prelude, in files such as
 `automation.js` (clicks, typing, form submission), `webapis.js` (`FormData`,
-`AbortController`, …), `canvas.js` and `wasm.js`. Each is compiled to bytecode once per process and
-loaded into a page only when the page first needs it, because loading
+`AbortController`, …), `canvas.js` and `wasm.js`. Each is loaded into a page only when the page first needs it, because loading
 bytecode costs time in proportion to its size.
 
 Layout is asked for, not kept: the first script that measures an element
@@ -164,9 +164,9 @@ All caches evict oldest-first when over budget.
 ## `unsafe`
 
 `unsafe` is denied workspace-wide. The single exception is
-`headless-chicken-js/src/prelude_cache.rs`, which loads prelude bytecode that the same
-process compiled from the embedded prelude (about 2 ms saved per JavaScript
-page). Bytecode from any other source must never be loaded.
+`headless-chicken-js/src/prelude_cache.rs`, which loads bytecode that the build script
+compiled from the prelude in this repository, so no page or program start
+parses it. Bytecode from any other source must never be loaded.
 
 ## Page signatures
 

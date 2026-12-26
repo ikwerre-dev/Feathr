@@ -1926,7 +1926,35 @@
     timers.set(id, { due: vnow + ms, fn, args, every: repeat ? Math.max(1, ms) : 0, seq: id });
     return id;
   }
+  // Time until the next frame, which all callbacks asked for before it share.
+  // Nobody watches an animation that goes on and on, so it gets fewer frames
+  // per second of page time the longer it runs, and hardly any once drawing
+  // has taken a good part of the time a page may use.
+  let frameAt = -1;
+  let frameCount = 0;
+  let framesUntil = 0;
+  let frameCost = 0;
+  function nextFrame() {
+    if (frameAt <= vnow) {
+      frameCount++;
+      frameAt = vnow + (frameCost > 500 ? 2000 : frameCost > 250 ? 500 : frameCount > 80 ? 250 : frameCount > 40 ? 50 : 16);
+    }
+    return frameAt - vnow;
+  }
+  function runFrame(fn) {
+    const start = realNow();
+    try {
+      fn(performance.now());
+    } finally {
+      frameCost += realNow() - start;
+    }
+  }
   globalThis.__headless_chicken_runNextTimer = (horizon) => {
+    if (horizon > 0 && horizon !== framesUntil) {
+      framesUntil = horizon;
+      frameCount = 0;
+      frameCost = 0;
+    }
     let bestId = 0;
     let best = null;
     for (const [id, t] of timers) {
@@ -2364,7 +2392,7 @@
     clearInterval: (id) => clearTimer(id),
     clearImmediate: (id) => clearTimer(id),
     setImmediate: (fn, ...args) => addTimer(fn, 0, args, false),
-    requestAnimationFrame: (fn) => addTimer(() => fn(performance.now()), 16, [], false),
+    requestAnimationFrame: (fn) => addTimer(() => runFrame(fn), nextFrame(), [], false),
     cancelAnimationFrame: (id) => clearTimer(id),
     requestIdleCallback: (fn) => addTimer(() => fn({ didTimeout: false, timeRemaining: () => 50 }), 1, [], false),
     cancelIdleCallback: (id) => clearTimer(id),
