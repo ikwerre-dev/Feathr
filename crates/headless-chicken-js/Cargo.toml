@@ -11,6 +11,7 @@ authors.workspace = true
 [dependencies]
 data-url.workspace = true
 headless-chicken-dom.workspace = true
+headless-chicken-gl.workspace = true
 jiff.workspace = true
 rquickjs.workspace = true
 serde.workspace = true

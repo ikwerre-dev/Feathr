@@ -1152,6 +1152,7 @@ version = "0.1.0"
 dependencies = [
  "data-url",
  "headless-chicken-dom",
+ "headless-chicken-gl",
  "jiff",
  "rquickjs",
  "serde",
