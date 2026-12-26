@@ -522,7 +522,7 @@ fn main() -> Result<()> {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
-            rt.block_on(headless_chicken_server::serve(
+            let serve_result = rt.block_on(headless_chicken_server::serve(
                 addr,
                 browser(&net, concurrency, true)?,
                 headless_chicken_server::ServerOptions {
@@ -532,8 +532,10 @@ fn main() -> Result<()> {
                     client_ip_header,
                     web_dir,
                 },
-            ))
-            .with_context(|| format!("serving on {addr}"))?;
+            ));
+            // Do not wait on leftover blocking tasks after a timed-out or forced shutdown.
+            rt.shutdown_background();
+            serve_result.with_context(|| format!("serving on {addr}"))?;
         }
     }
     Ok(())
