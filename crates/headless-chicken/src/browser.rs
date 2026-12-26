@@ -399,6 +399,7 @@ impl Browser {
             js_time = js_started.elapsed();
         }
 
+        let document = document.into_flattened();
         let sign_started = Instant::now();
         let signature = Signature::of(&document);
         parse_time += sign_started.elapsed();

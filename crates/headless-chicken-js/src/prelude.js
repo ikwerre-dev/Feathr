@@ -222,30 +222,79 @@
     }
     dispatchEvent(event) {
       event.target = this;
-      const path = [this];
+      let path = [this];
+      // With shadow trees, whom each node on the path takes for the target.
+      let targets = null;
       if (this instanceof Node) {
-        let p = this.parentNode;
-        while (p) {
-          path.push(p);
-          p = p.parentNode;
+        if (shadows) [path, targets] = shadowPath(this, event);
+        else {
+          let p = this.parentNode;
+          while (p) {
+            path.push(p);
+            p = p.parentNode;
+          }
         }
         if (path[path.length - 1] instanceof Document && event.type !== "load") path.push(window);
       }
       event._path = path;
       event.eventPhase = 1;
-      for (let i = path.length - 1; i > 0 && !event._stop; i--) invoke(path[i], event, true);
+      for (let i = path.length - 1; i > 0 && !event._stop; i--) {
+        if (targets) aim(event, path[i], targets[i]);
+        invoke(path[i], event, true);
+      }
+      if (targets) aim(event, this, this);
       event.eventPhase = 2;
       if (!event._stop) invoke(this, event, true);
       if (!event._stop) invoke(this, event, false);
       if (event.bubbles) {
         event.eventPhase = 3;
-        for (let i = 1; i < path.length && !event._stop; i++) invoke(path[i], event, false);
+        for (let i = 1; i < path.length && !event._stop; i++) {
+          if (targets) aim(event, path[i], targets[i]);
+          invoke(path[i], event, false);
+        }
       }
       event._stop = event._stopNow = false;
       event.eventPhase = 0;
       event.currentTarget = null;
+      if (targets) event.target = targets.at(-1);
       return !event.defaultPrevented;
     }
+  }
+
+  // Set once the page has a shadow tree.
+  let shadows = false;
+  function shadowPath(from, event) {
+    const { slotOf } = chunk("elements");
+    const [path, targets] = [[], []];
+    let target = from;
+    let node = from;
+    while (node) {
+      path.push(node);
+      targets.push(target);
+      const host = F.shadowHost(node.__h);
+      if (host) {
+        if (!event.composed) break;
+        // Outside, the host stands for all there is in its shadow tree.
+        if (target.getRootNode() === node) target = wrap(host);
+        node = wrap(host);
+      } else node = slotOf(node) ?? node.parentNode;
+    }
+    targets.push(target);
+    return [path, targets];
+  }
+  // `node` must not learn of an element in a shadow tree it is not in.
+  function aim(event, node, target) {
+    event.target = target;
+    event.eventPhase = target === node ? 2 : event.eventPhase === 2 ? 3 : event.eventPhase;
+  }
+  // `el`, or the host that stands for it, if it is in the tree of `root`.
+  function within(el, root) {
+    while (el) {
+      const own = el.getRootNode();
+      if (own === root) return el;
+      el = own ? wrap(F.shadowHost(own.__h)) : null;
+    }
+    return null;
   }
 
   let consoleLines = 0;
@@ -262,7 +311,7 @@
     let n = wrappers.get(h);
     if (n) return n;
     const kind = F.kind(h);
-    let C = Node;
+    let C = kind === 11 ? DocumentFragment : Node;
     if (kind === 1) {
       const tag = F.tag(h);
       C = tag === FRAGMENT_TAG ? DocumentFragment : (ELEMENT_CLASSES[tag] ?? HTMLElement);
@@ -313,9 +362,7 @@
       return wrap(F.near(this.__h, 3));
     }
     get isConnected() {
-      let n = this;
-      while (n.parentNode) n = n.parentNode;
-      return n instanceof Document;
+      return F.connected(this.__h) || (detached && this.getRootNode() instanceof DetachedDocument);
     }
     get textContent() {
       return F.text(this.__h);
@@ -338,17 +385,20 @@
     }
     insertBefore(child, ref) {
       if (child instanceof DocumentFragment) {
+        if (F.shadowHost(child.__h)) throw new DOMException("A shadow root cannot be moved", "HierarchyRequestError");
         for (const c of child.childNodes) this.insertBefore(c, ref);
         return child;
       }
       if (!F.insert(this.__h, handle(child), ref ? handle(ref) : 0)) {
-        throw new Error("HierarchyRequestError: the node cannot be inserted here");
+        throw new DOMException("The node cannot be inserted here", "HierarchyRequestError");
       }
+      if (shadows) chunk("elements").slotsMayChange(this.__h);
+      if (frames) frames = chunk("elements").checkFrames();
       return child;
     }
     removeChild(child) {
-      if (child.parentNode !== this) throw new Error("NotFoundError: not a child of this node");
-      F.detach(child.__h);
+      if (child.parentNode !== this) throw new DOMException("The node is not a child of this node", "NotFoundError");
+      child.remove();
       return child;
     }
     replaceChild(newChild, oldChild) {
@@ -380,13 +430,38 @@
     isSameNode(other) {
       return this === other;
     }
-    getRootNode() {
+    getRootNode(options) {
       let n = this;
-      while (n.parentNode) n = n.parentNode;
-      return n;
+      for (;;) {
+        while (n.parentNode) n = n.parentNode;
+        const host = options?.composed && F.shadowHost(n.__h);
+        if (!host) return n;
+        n = wrap(host);
+      }
     }
-    normalize() {}
+    get assignedSlot() {
+      return shadows ? chunk("elements").slotOf(this, true) : null;
+    }
+    normalize() {
+      const todo = [this];
+      while (todo.length) {
+        let last = null;
+        for (const child of todo.pop().childNodes) {
+          if (child.nodeType !== 3) {
+            last = null;
+            todo.push(child);
+          } else if (last || !child.data) {
+            if (last) last.data += child.data;
+            child.remove();
+          } else last = child;
+        }
+      }
+    }
   }
+  // Set while frames wait to be put into the page.
+  let frames = 0;
+  // Set once there are documents besides the page.
+  let detached = false;
   for (const [k, v] of Object.entries({ ELEMENT_NODE: 1, TEXT_NODE: 3, COMMENT_NODE: 8, DOCUMENT_NODE: 9, DOCUMENT_FRAGMENT_NODE: 11, DOCUMENT_POSITION_DISCONNECTED: 1, DOCUMENT_POSITION_PRECEDING: 2, DOCUMENT_POSITION_FOLLOWING: 4, DOCUMENT_POSITION_CONTAINS: 8, DOCUMENT_POSITION_CONTAINED_BY: 16 })) {
     Node[k] = v;
     Node.prototype[k] = v;
@@ -462,7 +537,9 @@
       return this.data.length;
     }
     remove() {
+      const parent = shadows && F.parent(this.__h);
       F.detach(this.__h);
+      if (parent) chunk("elements").slotsMayChange(parent);
     }
   }
   class Text extends CharacterData {
@@ -881,8 +958,8 @@
       const from = activeElement;
       if (from) leaveFocus(from, this);
       activeElement = this;
-      this.dispatchEvent(new FocusEvent("focus", { relatedTarget: from }));
-      this.dispatchEvent(new FocusEvent("focusin", { bubbles: true, relatedTarget: from }));
+      this.dispatchEvent(new FocusEvent("focus", { composed: true, relatedTarget: from }));
+      this.dispatchEvent(new FocusEvent("focusin", { bubbles: true, composed: true, relatedTarget: from }));
     }
     blur() {
       if (activeElement === this) leaveFocus(this, null);
@@ -890,9 +967,25 @@
     click() {
       automation().activate(this);
     }
-    attachShadow() {
-      const root = document.createElement("div");
-      return root;
+    attachShadow(init) {
+      shadows = true;
+      return chunk("elements").attachShadow(this, init);
+    }
+    get shadowRoot() {
+      return F.shadowRoot(this.__h) ? chunk("elements").shadowRoot(this) : null;
+    }
+    get slot() {
+      return this.getAttribute("slot") ?? "";
+    }
+    set slot(name) {
+      this.setAttribute("slot", name);
+      if (shadows && this.parentNode) chunk("elements").slotsMayChange(this.parentNode.__h);
+    }
+    setHTMLUnsafe(html) {
+      this.innerHTML = html;
+    }
+    getHTML() {
+      return this.innerHTML;
     }
     animate(frames, options) {
       return new (chunk("webapis").Animation)(this, frames, options);
@@ -914,6 +1007,23 @@
     }
     set hidden(v) {
       this.toggleAttribute("hidden", !!v);
+    }
+    get popover() {
+      const kind = this.getAttribute("popover");
+      return kind === null || /^(auto|hint|manual)$/.test(kind) ? kind : kind === "" ? "auto" : "manual";
+    }
+    set popover(v) {
+      if (v == null) this.removeAttribute("popover");
+      else this.setAttribute("popover", v);
+    }
+    showPopover() {
+      chunk("elements").popover.show(this);
+    }
+    hidePopover() {
+      chunk("elements").popover.hide(this);
+    }
+    togglePopover(force) {
+      return chunk("elements").popover.toggle(this, force);
     }
     get tabIndex() {
       return Number(this.getAttribute("tabindex") ?? -1);
@@ -1179,11 +1289,50 @@
   reflect(HTMLFormElement, ["action", "method", "name", "target", "enctype"]);
   class HTMLTemplateElement extends HTMLElement {
     get content() {
-      const frag = document.createDocumentFragment();
-      for (const c of this.childNodes) frag.appendChild(c.cloneNode(true));
-      return frag;
+      return wrap(F.templateContent(this.__h));
     }
   }
+  class HTMLDialogElement extends HTMLElement {
+    show() {
+      chunk("elements").dialog.show(this, false);
+    }
+    showModal() {
+      chunk("elements").dialog.show(this, true);
+    }
+    close(value) {
+      chunk("elements").dialog.close(this, value);
+    }
+    requestClose(value) {
+      if (this.open && this.dispatchEvent(new Event("cancel", { cancelable: true }))) this.close(value);
+    }
+    get returnValue() {
+      return chunk("elements").dialog.value(this);
+    }
+    set returnValue(v) {
+      chunk("elements").dialog.setValue(this, v);
+    }
+  }
+  reflectBool(HTMLDialogElement, ["open"]);
+  class HTMLDetailsElement extends HTMLElement {
+    get open() {
+      return this.hasAttribute("open");
+    }
+    set open(v) {
+      if (this.open === !!v) return;
+      this.toggleAttribute("open", !!v);
+      chunk("elements").opened(this, !!v);
+    }
+  }
+  reflect(HTMLDetailsElement, ["name"]);
+  class HTMLSlotElement extends HTMLElement {
+    assignedNodes(options) {
+      return chunk("elements").assigned(this, options);
+    }
+    assignedElements(options) {
+      return this.assignedNodes(options).filter((n) => n instanceof Element);
+    }
+  }
+  reflect(HTMLSlotElement, ["name"]);
   class HTMLStyleElement extends HTMLElement {
     get sheet() {
       return cached(this, "sheet", (el) => new (chunk("webapis").CSSStyleSheet)({}, el));
@@ -1192,13 +1341,26 @@
   reflect(HTMLStyleElement, ["media", "type"]);
   class HTMLIFrameElement extends HTMLElement {
     get contentWindow() {
-      return null;
+      return this.isConnected ? chunk("elements").frame(this).window : null;
     }
     get contentDocument() {
-      return null;
+      if (!this.isConnected) return null;
+      const { document, foreign } = chunk("elements").frame(this);
+      return foreign ? null : document;
+    }
+    setAttribute(name, value) {
+      super.setAttribute(name, value);
+      if (/^src(doc)?$/i.test(name)) frames = chunk("elements").checkFrames(this);
+    }
+    get src() {
+      const raw = this.getAttribute("src");
+      return raw === null ? "" : (F.resolve(raw, null) ?? raw);
+    }
+    set src(v) {
+      this.setAttribute("src", v);
     }
   }
-  reflectUrl(HTMLIFrameElement, ["src"]);
+  reflect(HTMLIFrameElement, ["srcdoc", "name", "width", "height", "allow", "loading"]);
   class HTMLCanvasElement extends HTMLElement {
     getContext(type) {
       return type === "2d" ? cached(this, "canvas2d", chunk("webapis").canvas2d) : null;
@@ -1241,6 +1403,9 @@
     form: HTMLFormElement,
     template: HTMLTemplateElement,
     iframe: HTMLIFrameElement,
+    dialog: HTMLDialogElement,
+    details: HTMLDetailsElement,
+    slot: HTMLSlotElement,
     style: HTMLStyleElement,
     canvas: HTMLCanvasElement,
     video: HTMLMediaElement,
@@ -1272,8 +1437,8 @@
   function leaveFocus(el, relatedTarget) {
     activeElement = null;
     if (!el.isConnected) return;
-    el.dispatchEvent(new FocusEvent("blur", { relatedTarget }));
-    el.dispatchEvent(new FocusEvent("focusout", { bubbles: true, relatedTarget }));
+    el.dispatchEvent(new FocusEvent("blur", { composed: true, relatedTarget }));
+    el.dispatchEvent(new FocusEvent("focusout", { bubbles: true, composed: true, relatedTarget }));
   }
   let readyState = "loading";
   let currentScript = null;
@@ -1322,7 +1487,7 @@
       return this.documentElement;
     }
     get activeElement() {
-      return activeElement ?? this.body;
+      return within(activeElement, this) ?? this.body;
     }
     get defaultView() {
       return window;
@@ -1462,7 +1627,7 @@
     get implementation() {
       return {
         hasFeature: () => true,
-        createHTMLDocument: (title) => detachedDocument(title === undefined ? "" : `<title>${String(title).replace(/&/g, "&amp;").replace(/</g, "&lt;")}</title>`, ""),
+        createHTMLDocument: (title) => detachedDocument(`<!doctype html>${title === undefined ? "" : `<title>${String(title).replace(/&/g, "&amp;").replace(/</g, "&lt;")}</title>`}`),
       };
     }
   }
@@ -1490,18 +1655,12 @@
       return 9;
     }
   }
-  function detachedDocument(head, body) {
-    const h = F.create(FRAGMENT_TAG);
+  function detachedDocument(html) {
+    detached = true;
+    const h = F.parseDocument(html);
     const doc = Object.create(DetachedDocument.prototype);
     Object.defineProperty(doc, "__h", { value: h });
     wrappers.set(h, doc);
-    const html = document.createElement("html");
-    for (const [tag, inner] of [["head", head], ["body", body]]) {
-      const el = document.createElement(tag);
-      if (inner) el.innerHTML = inner;
-      html.appendChild(el);
-    }
-    doc.appendChild(html);
     return doc;
   }
 
@@ -1858,6 +2017,8 @@
     Document,
     wrappers,
     detachedDocument,
+    DocumentFragment,
+    within,
     nodeList,
     EventTarget,
     reportError,
@@ -1870,6 +2031,7 @@
     setNav: (nav) => (pendingNav = nav),
     setDocHref: (href) => (docHref = href),
     automation: () => automation(),
+    needsElements: () => !!loaded.elements,
     provide: (name, api) => {
       loaded[name] = api;
       for (const [k, real] of Object.entries(api)) {
@@ -2187,6 +2349,9 @@
     HTMLFormElement,
     HTMLTemplateElement,
     HTMLIFrameElement,
+    HTMLDialogElement,
+    HTMLDetailsElement,
+    HTMLSlotElement,
     HTMLStyleElement,
     HTMLCanvasElement,
     HTMLMediaElement,
@@ -2221,16 +2386,27 @@
     }
   };
   lazyNames("view", "MutationObserver ResizeObserver");
+  lazyNames("elements", "ShadowRoot");
   lazyNames("net", "Headers Request Response XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload WebSocket EventSource");
   lazyNames(
     "webapis",
       "ErrorEvent PromiseRejectionEvent MessageEvent ProgressEvent PopStateEvent HashChangeEvent PageTransitionEvent StorageEvent TransitionEvent AnimationEvent SubmitEvent WheelEvent DragEvent ClipboardEvent CloseEvent CompositionEvent " +
-      "NodeList HTMLCollection NamedNodeMap DOMTokenList DOMStringMap Attr DocumentType ShadowRoot Range Selection NodeFilter TreeWalker NodeIterator DOMParser XMLSerializer " +
+      "NodeList HTMLCollection NamedNodeMap DOMTokenList DOMStringMap Attr DocumentType Range Selection NodeFilter TreeWalker NodeIterator DOMParser XMLSerializer " +
       "CSSStyleDeclaration StyleSheet CSSStyleSheet StyleSheetList CSSRule SVGAnimatedString Path2D CanvasRenderingContext2D HTMLUnknownElement IntersectionObserverEntry Navigator Location Screen Performance " +
       // Elements without a class of their own.
-      "HTMLAreaElement HTMLBRElement HTMLDetailsElement HTMLDialogElement HTMLEmbedElement HTMLFieldSetElement HTMLHeadingElement HTMLHRElement HTMLLabelElement HTMLLIElement HTMLObjectElement HTMLOListElement HTMLOptGroupElement HTMLParagraphElement HTMLPictureElement HTMLPreElement HTMLProgressElement HTMLQuoteElement HTMLSlotElement HTMLSourceElement HTMLTableElement HTMLTableCellElement HTMLTableRowElement HTMLTableSectionElement HTMLTitleElement HTMLTrackElement HTMLUListElement",
+      "HTMLAreaElement HTMLBRElement HTMLEmbedElement HTMLFieldSetElement HTMLHeadingElement HTMLHRElement HTMLLabelElement HTMLLIElement HTMLObjectElement HTMLOListElement HTMLOptGroupElement HTMLParagraphElement HTMLPictureElement HTMLPreElement HTMLProgressElement HTMLQuoteElement HTMLSourceElement HTMLTableElement HTMLTableCellElement HTMLTableRowElement HTMLTableSectionElement HTMLTitleElement HTMLTrackElement HTMLUListElement",
   );
-  document.adoptedStyleSheets = [];
+  Object.defineProperty(document, "adoptedStyleSheets", {
+    get: () => {
+      const { adopt, adopted } = chunk("elements");
+      return adopted(document) ?? (adopt(document, []), adopted(document));
+    },
+    set: (sheets) => {
+      // Most pages that set it set it to nothing.
+      if (loaded.elements || sheets.length) chunk("elements").adopt(document, sheets);
+    },
+    configurable: true,
+  });
   globalThis.onerror = null;
   globalThis.onload = null;
 

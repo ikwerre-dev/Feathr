@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use anyrender::ImageRenderer;
 use anyrender_vello_cpu::VelloCpuImageRenderer;
-use blitz_dom::{DocumentConfig, Point};
+use blitz_dom::{DocumentConfig, Point, UserAgentStylesheet};
 use blitz_html::HtmlDocument;
 use blitz_traits::net::{NetHandler, NetProvider, Request};
 use blitz_traits::shell::{ColorScheme, Viewport};
@@ -347,6 +347,10 @@ fn draw(
         },
     );
 
+    if html.contains("data-modal") || html.contains("data-popover-open") {
+        doc.add_user_agent_stylesheet(UserAgentStylesheet::parse(TOP_LAYER));
+    }
+
     // Load subresources in rounds: stylesheets can import more stylesheets
     // and fonts, so keep going until nothing new is requested.
     let resources_started = Instant::now();
@@ -592,6 +596,16 @@ fn sticks_to_screen(doc: &blitz_dom::BaseDocument) -> bool {
 fn ms(d: std::time::Duration) -> f64 {
     (d.as_secs_f64() * 1e6).round() / 1e3
 }
+
+/// How open modal dialogs and popovers look. Scripts mark them with
+/// attributes, as the engine has no layer above the page.
+const TOP_LAYER: &str = "\
+    dialog[data-modal]{position:fixed;overflow:auto;z-index:2147483647;\
+    inset-block:0;max-width:calc(100% - 6px - 2em);max-height:calc(100% - 6px - 2em);\
+    box-shadow:0 0 0 100vmax rgba(0,0,0,.1)}\
+    [popover][data-popover-open]:not(dialog[open]){display:block!important;position:fixed;\
+    inset:0;width:fit-content;height:fit-content;margin:auto;border:solid;padding:.25em;\
+    overflow:auto;color:CanvasText;background-color:Canvas;z-index:2147483647}";
 
 #[cfg(test)]
 mod tests;

@@ -6,6 +6,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use headless_chicken_dom::{NodeId, NodeKind};
 use jiff::{Timestamp, tz::TimeZone};
 use rquickjs::{Ctx, Exception, Function, Object, Result, TypedArray};
 use url::Url;
@@ -61,9 +62,11 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, state: Shared) -> Result<()> {
     });
     native!("parent", s, move |h: u32| -> u32 {
         let mut st = s.borrow_mut();
-        match st.node(h).and_then(|id| st.doc.parent(id)) {
-            Some(p) => st.handle(p),
-            None => 0,
+        let Some(id) = st.node(h) else { return 0 };
+        match st.doc.parent(id) {
+            // The contents of a template are a tree of their own.
+            Some(p) if !is_fragment(&st, id) => st.handle(p),
+            _ => 0,
         }
     });
     native!("children", s, move |h: u32| -> Vec<u32> {
@@ -71,7 +74,8 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, state: Shared) -> Result<()> {
         let Some(id) = st.node(h) else {
             return Vec::new();
         };
-        let kids = st.doc.children(id);
+        let mut kids = st.doc.children(id);
+        kids.retain(|&k| !is_fragment(&st, k));
         kids.into_iter().map(|k| st.handle(k)).collect()
     });
     // 0: first child, 1: last child, 2: next sibling, 3: previous sibling.
@@ -170,10 +174,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, state: Shared) -> Result<()> {
         let r = st.node(reference);
         let ok = st.doc.insert_before(p, c, r);
         // Scripts inserted into the live document run after the current one.
-        if ok
-            && st.doc.tag_name(c) == Some("script")
-            && st.doc.is_inclusive_descendant(c, st.doc.document_id())
-        {
+        if ok && st.doc.tag_name(c) == Some("script") && st.doc.is_connected(c) {
             st.queue_script(c);
         }
         ok
@@ -198,6 +199,70 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, state: Shared) -> Result<()> {
                 None => 0,
             },
         )
+    });
+    native!("parseDocument", s, move |ctx: Ctx<'js>,
+                                      html: String|
+          -> Result<u32> {
+        let mut st = s.borrow_mut();
+        check_room(&ctx, &st, html.len())?;
+        let id = st.doc.parse_beside(&html);
+        Ok(st.handle(id))
+    });
+    native!("connected", s, move |h: u32| -> bool {
+        let st = s.borrow();
+        st.node(h).is_some_and(|id| st.doc.is_connected(id))
+    });
+    native!("customIn", s, move |h: u32| -> Vec<u32> {
+        let mut st = s.borrow_mut();
+        let Some(id) = st.node(h) else {
+            return Vec::new();
+        };
+        let found = st.doc.custom_elements(id);
+        found.into_iter().map(|id| st.handle(id)).collect()
+    });
+    native!("templateContent", s, move |h: u32| -> u32 {
+        let mut st = s.borrow_mut();
+        let Some(id) = st.node(h) else { return 0 };
+        let contents = st.doc.template_contents(id);
+        st.handle(contents)
+    });
+    native!("attachShadow", s, move |host: u32, root: u32| -> bool {
+        let mut st = s.borrow_mut();
+        match (st.node(host), st.node(root)) {
+            (Some(host), Some(root)) => st.doc.attach_shadow(host, root),
+            _ => false,
+        }
+    });
+    native!("shadowRoot", s, move |h: u32| -> u32 {
+        let mut st = s.borrow_mut();
+        match st.node(h).and_then(|id| st.doc.shadow_root(id)) {
+            Some(root) => st.handle(root),
+            None => 0,
+        }
+    });
+    native!("shadowHost", s, move |h: u32| -> u32 {
+        let mut st = s.borrow_mut();
+        match st.node(h).and_then(|id| st.doc.shadow_host(id)) {
+            Some(host) => st.handle(host),
+            None => 0,
+        }
+    });
+    native!("assigned", s, move |h: u32| -> Vec<u32> {
+        let mut st = s.borrow_mut();
+        let nodes = st.node(h).map(|id| st.doc.assigned_nodes(id));
+        let nodes = nodes.unwrap_or_default();
+        nodes.into_iter().map(|id| st.handle(id)).collect()
+    });
+    native!("adoptStyles", s, move |ctx: Ctx<'js>,
+                                    h: u32,
+                                    css: String|
+          -> Result<()> {
+        let mut st = s.borrow_mut();
+        check_room(&ctx, &st, css.len())?;
+        if let Some(id) = st.node(h) {
+            st.doc.adopt_styles(id, &css);
+        }
+        Ok(())
     });
     native!("innerHTML", s, move |h: u32| -> String {
         let st = s.borrow();
@@ -471,4 +536,8 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, state: Shared) -> Result<()> {
 
     ctx.globals().set("__headless_chicken", api)?;
     Ok(())
+}
+
+fn is_fragment(st: &State, id: NodeId) -> bool {
+    st.doc.node_kind(id) == Some(NodeKind::Fragment)
 }

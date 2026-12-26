@@ -1643,3 +1643,154 @@ fn mutation_observers_hear_about_changes() {
          characterData,#text,,2,0,0|childList,UL,,,0,1"
     );
 }
+
+fn logs(report: &JsReport) -> Vec<&str> {
+    report.console.iter().map(|m| m.text.as_str()).collect()
+}
+
+#[test]
+fn shadow_trees_are_apart_from_the_page() {
+    let (doc, report) = run(r##"<body><x-card id=card><i slot=t>T</i>body</x-card>
+        <div id=declared><template shadowrootmode=open><u>d</u></template></div><script>
+      const log = (...a) => console.log(a.join());
+      const seen = [];
+      customElements.define("x-in", class extends HTMLElement {
+        connectedCallback() { seen.push("in"); }
+        disconnectedCallback() { seen.push("out"); }
+      });
+      const card = document.querySelector("#card");
+      const root = card.attachShadow({ mode: "open" });
+      root.innerHTML = "<h2><slot name=t></slot></h2><p><slot>none</slot></p><button id=b><x-in></x-in></button>";
+      log(root === card.shadowRoot, root instanceof ShadowRoot, root.host === card, card.children.length);
+      log(document.querySelector("h2"), root.querySelector("h2").localName, root.getElementById("b").isConnected);
+      const [title, rest] = root.querySelectorAll("slot");
+      log(title.assignedNodes()[0].localName, rest.assignedNodes()[0].data, card.querySelector("i").assignedSlot === title);
+      const b = root.getElementById("b");
+      log(b.getRootNode() === root, b.getRootNode({ composed: true }) === document);
+      card.addEventListener("click", (e) => log("card", e.target.id, e.eventPhase, e.composedPath().length > 5));
+      document.addEventListener("click", (e) => log("page", e.target.id));
+      root.addEventListener("click", (e) => log("root", e.target.id));
+      b.click();
+      b.addEventListener("own", () => log("own"));
+      card.addEventListener("own", () => log("never"));
+      b.dispatchEvent(new Event("own", { bubbles: true }));
+      try { card.attachShadow({ mode: "open" }); } catch (e) { log(e.name); }
+      const d = document.querySelector("#declared");
+      log(d.children.length, d.shadowRoot.firstChild.textContent);
+      const closed = document.createElement("div");
+      closed.attachShadow({ mode: "closed" });
+      log(closed.shadowRoot);
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync("p{color:red}");
+      root.adoptedStyleSheets = [sheet];
+      title.addEventListener("slotchange", () => log("changed", title.assignedNodes().length));
+      card.querySelector("i").remove();
+      card.remove();
+      document.body.append(card);
+      log(seen);
+    </script>"##);
+    assert_eq!(
+        logs(&report),
+        [
+            "true,true,true,1",
+            ",h2,true",
+            "i,body,true",
+            "true,true",
+            "root,b",
+            "card,card,2,true",
+            "page,card",
+            "own",
+            "NotSupportedError",
+            "0,d",
+            "",
+            "in,out,in",
+            "changed,0",
+        ],
+        "{:?}",
+        report.errors
+    );
+    let flat = doc.flattened().to_html();
+    assert!(
+        flat.contains("<p><slot>body</slot></p>") && flat.contains("{p{color:red}}"),
+        "{flat}"
+    );
+}
+
+#[test]
+fn dialogs_popovers_and_details_open_and_close() {
+    let (_, report) = run(
+        r##"<body><dialog id=d><form method=dialog><button value=yes>ok</button></form></dialog>
+        <div popover id=p>pop</div><button id=pb popovertarget=p></button>
+        <details id=t><summary id=s>S</summary>x</details><script>
+      const log = (...a) => console.log(a.join());
+      const at = (id) => document.getElementById(id);
+      const d = at("d");
+      d.addEventListener("close", () => log("close", d.returnValue, d.open));
+      d.showModal();
+      log(d.open, document.activeElement.value);
+      try { d.show(); } catch (e) { log(e.name); }
+      d.querySelector("button").click();
+      at("p").addEventListener("toggle", (e) => log("pop", e.newState));
+      at("pb").click();
+      at("t").addEventListener("toggle", (e) => log("details", e.newState, at("t").open));
+      at("s").click();
+      const x = document.createElement("template");
+      x.innerHTML = "<td>1</td>";
+      log(x.content === x.content, x.content.firstChild.nodeName, x.childNodes.length, x.innerHTML);
+      const copy = document.importNode(x.content, true);
+      document.body.append(copy);
+      log(document.body.lastChild.nodeName);
+    </script>"##,
+    );
+    assert_eq!(
+        logs(&report),
+        [
+            "true,yes",
+            "InvalidStateError",
+            "true,TD,0,<td>1</td>",
+            "TD",
+            "close,yes,false",
+            "pop,open",
+            "details,open,true",
+            "pop,closed"
+        ],
+        "{:?}",
+        report.errors
+    );
+}
+
+#[test]
+fn frames_have_documents() {
+    let (_, report) = run(r##"<body><script>
+      const f = document.createElement("iframe");
+      console.log(f.contentDocument);
+      f.srcdoc = "<title>T</title><p>in</p>";
+      f.onload = () => {
+        const doc = f.contentDocument;
+        console.log(doc.title, doc.body.textContent, f.contentWindow.document === doc, doc.defaultView === f.contentWindow);
+        console.log(f.contentWindow.parent === window, f.contentWindow.Array === Array, f.contentWindow.nothing);
+      };
+      document.body.append(f);
+      const blank = document.createElement("iframe");
+      document.body.append(blank);
+      blank.contentDocument.write("<b>written</b>");
+      console.log(blank.contentDocument.querySelector("b").textContent);
+      const none = document.createElement("div");
+      none.innerHTML = "a";
+      none.append("b", "");
+      none.normalize();
+      console.log(none.childNodes.length, none.textContent);
+    </script>"##);
+    assert_eq!(
+        logs(&report),
+        [
+            "null",
+            "written",
+            "1 ab",
+            "T in true true",
+            "true true undefined"
+        ],
+        "{:?}",
+        report.errors
+    );
+}

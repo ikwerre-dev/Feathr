@@ -10,6 +10,7 @@ use html5ever::local_name;
 
 use crate::Document;
 use crate::serialize::Limits;
+use crate::shadow::marked;
 use crate::tree::{Data, Element, NodeId, Tree};
 
 /// One step that brings a copy of a document up to date. Steps have to be
@@ -141,8 +142,17 @@ impl Tree {
     }
 
     pub(crate) fn children_changed(&mut self, id: NodeId) {
-        if let Some(watch) = &mut self.watch {
-            watch.mark(id, CHILDREN);
+        let Some(watch) = &mut self.watch else { return };
+        watch.mark(id, CHILDREN);
+        if self.shadows.is_some() {
+            // Children of a host show in its slots, those of a shadow root
+            // in its host.
+            self.slots_changed(id);
+            if self.parent(id).is_none()
+                && let Some(host) = self.host_of(id)
+            {
+                self.children_changed(host);
+            }
         }
     }
 
@@ -153,14 +163,18 @@ impl Tree {
         };
         if watch.has(id, COPIED) {
             watch.removed.push(id);
-            let mut left = vec![id];
-            while let Some(id) = left.pop() {
-                if watch.forget(id) {
-                    left.extend(self.drawn_children(id));
-                }
-            }
+            self.forget(&mut watch, id);
         }
         self.watch = Some(watch);
+    }
+
+    fn forget(&self, watch: &mut Watch, id: NodeId) {
+        let mut left = vec![id];
+        while let Some(id) = left.pop() {
+            if watch.forget(id) {
+                left.extend(self.drawn_children(id));
+            }
+        }
     }
 
     /// The children of a node that are laid out.
@@ -179,20 +193,14 @@ impl Tree {
         if self.element(id).is_some_and(silent) {
             return Vec::new();
         }
-        self.children(id)
+        self.shown_children(id)
+            .into_iter()
             .filter(|&child| matches!(self.data(child), Some(Data::Element(_) | Data::Text(_))))
             .collect()
     }
 
-    fn attributes(&self, el: &Element) -> Vec<(String, String)> {
-        el.attrs
-            .iter()
-            .map(|a| (a.name.local.to_string(), self.str(&a.value).to_owned()))
-            .collect()
-    }
-
     fn depth(&self, id: NodeId) -> usize {
-        std::iter::successors(Some(id), |&id| self.parent(id)).count()
+        self.ancestry(id).count()
     }
 
     /// The change that makes `id`, or updates it if `made`.
@@ -200,16 +208,19 @@ impl Tree {
         Some(match self.data(id)? {
             Data::Text(text) => Change::Text {
                 id,
-                text: self.str(text).to_owned(),
+                text: self
+                    .parent(id)
+                    .and_then(|parent| self.scoped_css(parent))
+                    .unwrap_or_else(|| self.str(text).to_owned()),
             },
             Data::Element(el) if made => Change::Attributes {
                 id,
-                attributes: self.attributes(el),
+                attributes: marked(self, id, el),
             },
             Data::Element(el) => Change::Element {
                 id,
                 name: el.local().to_owned(),
-                attributes: self.attributes(el),
+                attributes: marked(self, id, el),
             },
             _ => return None,
         })
@@ -245,7 +256,17 @@ impl Tree {
         let mut todo = vec![(parent, self.depth(parent))];
         while let Some((parent, depth)) = todo.pop() {
             let mut children = Vec::new();
-            for child in self.drawn_children(parent) {
+            let drawn = self.drawn_children(parent);
+            if self.shadows.is_some() && self.is_slot(parent) {
+                // What a slot showed until something was put in it.
+                for old in self.children(parent) {
+                    if watch.has(old, COPIED) && !drawn.contains(&old) {
+                        self.forget(watch, old);
+                        out.push(Change::Remove(old));
+                    }
+                }
+            }
+            for child in drawn {
                 if !watch.has(child, COPIED) {
                     if watch.copied >= watch.limits.nodes || depth >= watch.limits.depth {
                         continue;

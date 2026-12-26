@@ -4,7 +4,7 @@
 // needed, so pages nobody interacts with never pay for it.
 __headless_chicken_withInternals((I) => {
   "use strict";
-  const { wrap, document, window, location, URL, Event, MouseEvent, PointerEvent, KeyboardEvent, InputEvent, reportError, stripHash } = I;
+  const { chunk, wrap, document, window, location, URL, Event, MouseEvent, PointerEvent, KeyboardEvent, InputEvent, reportError, stripHash } = I;
 
   const fire = (el, type) => el.dispatchEvent(new Event(type, { bubbles: true }));
   const inputType = (el) => (el.localName === "input" ? (el.getAttribute("type") ?? "text").toLowerCase() : "");
@@ -70,6 +70,10 @@ __headless_chicken_withInternals((I) => {
       if (!form.dispatchEvent(ev)) return;
     }
     const attr = (n) => submitter?.getAttribute("form" + n) ?? form.getAttribute(n);
+    if ((attr("method") ?? "").toLowerCase() === "dialog") {
+      form.closest("dialog")?.close(submitter?.getAttribute("value") ?? undefined);
+      return;
+    }
     const action = new URL(attr("action") || location.href, location.href);
     const body = formFields(form, submitter);
     if ((attr("method") ?? "").toLowerCase() === "post") I.setNav({ url: action.href, body });
@@ -104,8 +108,8 @@ __headless_chicken_withInternals((I) => {
         others.forEach((r) => setChecked(r, true));
       };
     }
-    const proceed = el.dispatchEvent(new PointerEvent("click", { ...POINTER, detail: 1 }));
-    if (!proceed) {
+    const event = new PointerEvent("click", { ...POINTER, detail: 1 });
+    if (!el.dispatchEvent(event)) {
       undo?.();
       return;
     }
@@ -115,7 +119,12 @@ __headless_chicken_withInternals((I) => {
       return;
     }
     yield;
-    const link = el.closest("a[href], area[href]");
+    const path = event.composedPath();
+    if (I.needsElements() || path.some((n) => n.localName === "summary" || (n.localName === "button" && (n.hasAttribute("popovertarget") || n.hasAttribute("commandfor"))))) {
+      chunk("elements").clicked(path);
+    }
+    // Through slots and out of shadow trees.
+    const link = path.find((n) => n.nodeType === 1 && n.matches("a[href], area[href]"));
     if (link) return followLink(link);
     const button = el.closest("button, input");
     if (button && !isDisabled(button)) {
@@ -156,18 +165,18 @@ __headless_chicken_withInternals((I) => {
     if (clear) {
       if (editable(el)) el.textContent = "";
       else setValue(el, "");
-      el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" }));
+      el.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, inputType: "deleteContentBackward" }));
       yield TURN;
     }
     for (const ch of text) {
       const key = ch === "\n" ? "Enter" : ch;
-      const init = { key, bubbles: true, cancelable: true };
+      const init = { key, bubbles: true, composed: true, cancelable: true };
       if (el.dispatchEvent(new KeyboardEvent("keydown", init)) && el.dispatchEvent(new KeyboardEvent("keypress", init))) {
         if (key === "Enter" && el.localName === "input") yield* implicitSubmit(el);
-        else if (el.dispatchEvent(new InputEvent("beforeinput", { bubbles: true, cancelable: true, data: ch, inputType: "insertText" }))) {
+        else if (el.dispatchEvent(new InputEvent("beforeinput", { bubbles: true, composed: true, cancelable: true, data: ch, inputType: "insertText" }))) {
           if (editable(el)) el.appendChild(document.createTextNode(ch));
           else setValue(el, el.value + ch);
-          el.dispatchEvent(new InputEvent("input", { bubbles: true, data: ch, inputType: "insertText" }));
+          el.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, data: ch, inputType: "insertText" }));
         }
       }
       el.dispatchEvent(new KeyboardEvent("keyup", init));
@@ -176,7 +185,7 @@ __headless_chicken_withInternals((I) => {
     fire(el, "change");
   }
   function* press(el, key) {
-    const init = { key, code: key, bubbles: true, cancelable: true };
+    const init = { key, code: key, bubbles: true, composed: true, cancelable: true };
     const ok = el.dispatchEvent(new KeyboardEvent("keydown", init));
     if (ok && key.length === 1) el.dispatchEvent(new KeyboardEvent("keypress", init));
     yield;
@@ -184,6 +193,7 @@ __headless_chicken_withInternals((I) => {
       if (el.localName === "input") yield* implicitSubmit(el);
       else if (el.localName === "a" || el.localName === "button" || el.getAttribute("role") === "button") yield* activating(el);
     }
+    if (ok && key === "Escape" && I.needsElements()) chunk("elements").escape();
     el.dispatchEvent(new KeyboardEvent("keyup", init));
   }
   function selectOption(el, wanted) {
@@ -194,8 +204,8 @@ __headless_chicken_withInternals((I) => {
     fire(el, "input");
     fire(el, "change");
   }
-  const POINTER = { bubbles: true, cancelable: true, pointerId: 1, pointerType: "mouse", isPrimary: true };
-  const mouse = (el, type, bubbles, buttons = 0) => el.dispatchEvent(new MouseEvent(type, { bubbles, cancelable: bubbles, buttons, detail: buttons }));
+  const POINTER = { bubbles: true, composed: true, cancelable: true, pointerId: 1, pointerType: "mouse", isPrimary: true };
+  const mouse = (el, type, bubbles, buttons = 0) => el.dispatchEvent(new MouseEvent(type, { bubbles, composed: bubbles, cancelable: bubbles, buttons, detail: buttons }));
   const pointer = (el, type, buttons = 0) => el.dispatchEvent(new PointerEvent(type, { ...POINTER, buttons }));
 
   // A press moves the focus to the nearest thing that takes it, or away from

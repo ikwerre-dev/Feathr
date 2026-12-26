@@ -556,6 +556,7 @@ impl Driver {
             } => {
                 let page = self.page()?;
                 let doc = page.js.document();
+                let doc = doc.flattened();
                 let matches = crate::report::select_all(&doc, &selectors)?;
                 Ok(Outcome {
                     result: StepResult {
@@ -569,7 +570,7 @@ impl Driver {
             }
             Step::Snapshot => {
                 let page = self.page()?;
-                let elements = snapshot(&page.js.document());
+                let elements = snapshot(&page.js.document().flattened());
                 Ok(Outcome {
                     result: StepResult {
                         elements: Some(elements),
@@ -582,7 +583,7 @@ impl Driver {
                 let (html, base) = {
                     let page = self.page()?;
                     (
-                        crate::loader::render_html(&page.js.document()),
+                        crate::loader::render_html(&page.js.document().flattened()),
                         page.url.clone(),
                     )
                 };

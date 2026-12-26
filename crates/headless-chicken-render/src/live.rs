@@ -174,7 +174,10 @@ impl Copy {
             font_ctx: Some(fonts::context("")),
             ..Default::default()
         });
-        doc.add_user_agent_stylesheet(UserAgentStylesheet::parse(STILL));
+        doc.add_user_agent_stylesheet(UserAgentStylesheet::parse(&format!(
+            "{}{STILL}",
+            crate::TOP_LAYER
+        )));
         let root = doc.root_node().id;
         Self {
             doc,

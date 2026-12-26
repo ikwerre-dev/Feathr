@@ -625,13 +625,12 @@ __headless_chicken_withInternals((I) => {
   const SVGAnimatedString = nameOnly();
   const Attr = nameOnly((value) => value?.nodeType === 2);
   const HTMLUnknownElement = nameOnly();
-  const ShadowRoot = nameOnly();
   const HEADINGS = /^h[1-6]$/;
   const TAGS = {
-    HTMLAreaElement: "area", HTMLBRElement: "br", HTMLDetailsElement: "details", HTMLDialogElement: "dialog", HTMLEmbedElement: "embed",
+    HTMLAreaElement: "area", HTMLBRElement: "br", HTMLEmbedElement: "embed",
     HTMLFieldSetElement: "fieldset", HTMLHeadingElement: HEADINGS, HTMLHRElement: "hr", HTMLLabelElement: "label", HTMLLIElement: "li",
     HTMLObjectElement: "object", HTMLOListElement: "ol", HTMLOptGroupElement: "optgroup", HTMLParagraphElement: "p", HTMLPictureElement: "picture",
-    HTMLPreElement: "pre", HTMLProgressElement: "progress", HTMLQuoteElement: /^(blockquote|q)$/, HTMLSlotElement: "slot", HTMLSourceElement: "source",
+    HTMLPreElement: "pre", HTMLProgressElement: "progress", HTMLQuoteElement: /^(blockquote|q)$/, HTMLSourceElement: "source",
     HTMLTableElement: "table", HTMLTableCellElement: /^t[dh]$/, HTMLTableRowElement: "tr", HTMLTableSectionElement: /^t(head|body|foot)$/,
     HTMLTitleElement: "title", HTMLTrackElement: "track", HTMLUListElement: "ul",
   };
@@ -829,11 +828,9 @@ __headless_chicken_withInternals((I) => {
     parseFromString(text, type = "text/html") {
       const source = String(text);
       if (/html/.test(type)) {
-        const head = /<head(?:\s[^>]*)?>([^]*?)<\/head>/i.exec(source);
-        const rest = head ? source.slice(head.index + head[0].length) : source;
-        return I.detachedDocument(head?.[1] ?? "", rest.replace(/<!doctype[^>]*>/i, ""));
+        return I.detachedDocument(source);
       }
-      const doc = I.detachedDocument("", "");
+      const doc = I.detachedDocument("");
       const holder = document.createElement("div");
       holder.innerHTML = source.replace(/^\s*<\?xml[^>]*\?>/, "");
       doc.replaceChildren(...holder.childNodes);
@@ -887,6 +884,10 @@ __headless_chicken_withInternals((I) => {
     _read(css) {
       this.cssRules = I.nodeList(splitRules(css).map((rule) => new CSSRule(rule, this)));
       this._nodes = null;
+      this._tell();
+    }
+    _tell() {
+      if (!this.ownerNode && I.needsElements()) I.chunk("elements").sheetChanged(this);
     }
     // One text node per rule, so that adding a rule does not copy the rest.
     _split() {
@@ -908,6 +909,7 @@ __headless_chicken_withInternals((I) => {
         this.ownerNode.insertBefore(node, this._nodes[at] ?? null);
         this._nodes.splice(at, 0, node);
       }
+      this._tell();
       return at;
     }
     deleteRule(index) {
@@ -915,6 +917,7 @@ __headless_chicken_withInternals((I) => {
       this._split();
       this.cssRules.splice(index, 1);
       this._nodes?.splice(index, 1)[0].remove();
+      this._tell();
     }
     addRule(selector, style, index = this.cssRules.length) {
       this.insertRule(`${selector}{${style}}`, index);
@@ -1002,7 +1005,6 @@ __headless_chicken_withInternals((I) => {
   const waiting = new Map(); // `whenDefined` promises
   const upgraded = new Map(); // definition by element handle
   let upgrading = null;
-  let selector = "";
 
   function makeCustom(made, C) {
     const definition = classes.get(C);
@@ -1044,17 +1046,9 @@ __headless_chicken_withInternals((I) => {
       if (value !== null) react(el, "attributeChangedCallback", name, null, value, null);
     }
   }
-  const isLive = (h) => {
-    const page = F.document();
-    while (h && h !== page) h = F.parent(h);
-    return h === page;
-  };
+  const isLive = F.connected;
   // Custom elements at and below `h`, in document order.
-  function customIn(h) {
-    if (F.kind(h) !== 1) return [];
-    const found = F.near(h, 0) ? F.query(h, selector, false) : [];
-    return definitions.has(F.tag(h)) ? [h, ...found] : found;
-  }
+  const customIn = (h) => F.customIn(h).filter((el) => definitions.has(F.tag(el)));
   function arrived(handles) {
     for (const h of handles) {
       upgrade(h);
@@ -1066,7 +1060,7 @@ __headless_chicken_withInternals((I) => {
   }
   function watch() {
     const { insert, detach, setInnerHTML, setText, setAttr, removeAttr } = F;
-    const below = (h) => (F.near(h, 0) && isLive(h) ? F.query(h, selector, false) : []);
+    const below = (h) => (F.near(h, 0) && isLive(h) ? customIn(h).filter((el) => el !== h) : []);
     F.insert = (parent, child, before) => {
       const custom = customIn(child);
       const moved = custom.length && isLive(child) ? custom : [];
@@ -1122,8 +1116,7 @@ __headless_chicken_withInternals((I) => {
       if (!definitions.size) watch();
       definitions.set(name, definition);
       classes.set(C, definition);
-      selector = [...definitions.keys()].join(",");
-      arrived(F.query(F.document(), name, false));
+      arrived(customIn(F.document()).filter((h) => F.tag(h) === name));
       waiting.get(name)?.resolve(C);
       waiting.delete(name);
     },
@@ -1144,7 +1137,7 @@ __headless_chicken_withInternals((I) => {
     makeCustom, elements, fonts,
     ErrorEvent, PromiseRejectionEvent, MessageEvent, ProgressEvent, PopStateEvent, HashChangeEvent, PageTransitionEvent, StorageEvent,
     TransitionEvent, AnimationEvent, SubmitEvent, WheelEvent, DragEvent, ClipboardEvent, CloseEvent, CompositionEvent,
-    NodeList, HTMLCollection, NamedNodeMap, DOMTokenList, DOMStringMap, Attr, DocumentType, ShadowRoot, Range, Selection, HTMLUnknownElement,
+    NodeList, HTMLCollection, NamedNodeMap, DOMTokenList, DOMStringMap, Attr, DocumentType, Range, Selection, HTMLUnknownElement,
     NodeFilter, TreeWalker, NodeIterator, DOMParser, XMLSerializer, doctype,
     CSSStyleDeclaration, StyleSheet, CSSStyleSheet, StyleSheetList, CSSRule, SVGAnimatedString, Path2D, CanvasRenderingContext2D,
     ...byTag, Navigator, Location, Screen, Performance, IntersectionObserverEntry,

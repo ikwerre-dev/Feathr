@@ -16,6 +16,7 @@ mod changes;
 mod mutate;
 mod select;
 mod serialize;
+mod shadow;
 mod sink;
 mod tokenizer;
 mod tree;
@@ -128,6 +129,9 @@ pub enum Visit<'a> {
     },
 }
 
+/// Tag name of elements that stand for a document fragment made by a script.
+pub const FRAGMENT: &str = "headless-chicken-fragment";
+
 /// A parsed HTML document.
 ///
 /// Backed by Headless Chicken's own arena DOM: html5ever builds the tree (so parsing
@@ -145,10 +149,14 @@ impl Document {
     /// Parsing never fails: like every browser, malformed markup is repaired
     /// according to the HTML5 specification.
     pub fn parse(html: &str, base_url: Option<&Url>) -> Self {
-        Self {
+        let mut doc = Self {
             tree: sink::parse_document(html),
             base_url: base_url.cloned(),
+        };
+        if html.contains("shadowrootmode") {
+            doc.attach_declared_shadows();
         }
+        doc
     }
 
     /// Serializes the whole document (including changes made by scripts).

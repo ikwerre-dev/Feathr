@@ -150,6 +150,7 @@ impl Document {
     /// Sets (or adds) an attribute.
     pub fn set_attribute(&mut self, id: NodeId, name: &str, value: &str) {
         let name = name.to_ascii_lowercase();
+        self.slot_changes(id, &name);
         let Some(el) = self.tree.element_mut(id) else {
             return;
         };
@@ -170,9 +171,32 @@ impl Document {
         self.tree.content_changed(id);
     }
 
+    /// An attribute that decides which slot an element shows in changes.
+    fn slot_changes(&mut self, id: NodeId, attribute: &str) {
+        if self.tree.shadows.is_none() || !matches!(attribute, "slot" | "name") {
+            return;
+        }
+        let host = match attribute {
+            "slot" => self.tree.parent(id),
+            _ => self.tree.host_of(id),
+        };
+        if let Some(host) = host.filter(|&host| self.tree.shadow_root(host).is_some()) {
+            let moved = if attribute == "slot" {
+                vec![id]
+            } else {
+                self.tree.assigned(id)
+            };
+            for id in moved {
+                self.tree.leaving(id);
+            }
+            self.tree.slots_changed(host);
+        }
+    }
+
     /// Removes an attribute.
     pub fn remove_attribute(&mut self, id: NodeId, name: &str) {
         let name = name.to_ascii_lowercase();
+        self.slot_changes(id, &name);
         if let Some(el) = self.tree.element_mut(id) {
             el.attrs.retain(|a| *a.name.local != *name);
             self.tree.content_changed(id);
@@ -204,7 +228,7 @@ impl Document {
         if parent == child
             || !self.tree.contains(parent)
             || !self.tree.contains(child)
-            || self.is_inclusive_descendant(parent, child)
+            || self.tree.is_within(parent, child)
         {
             return false;
         }
@@ -228,7 +252,7 @@ impl Document {
         }
         if self.tree.parent(reference) != Some(parent)
             || !self.tree.contains(child)
-            || self.is_inclusive_descendant(parent, child)
+            || self.tree.is_within(parent, child)
         {
             return false;
         }
@@ -277,6 +301,10 @@ impl Document {
         let Some(context) = self.tree.element(id).map(|el| el.name.clone()) else {
             return;
         };
+        let id = match context.local {
+            local_name!("template") => self.template_contents(id),
+            _ => id,
+        };
         self.remove_children(id);
         let context = if context.local == local_name!("") {
             QualName::new(None, ns!(html), local_name!("body"))
@@ -294,6 +322,21 @@ impl Document {
         }
     }
 
+    /// Parses `html` as a document of its own, kept in a detached element
+    /// next to this one.
+    pub fn parse_beside(&mut self, html: &str) -> NodeId {
+        let holder = self.create_element(crate::FRAGMENT);
+        if html.len() <= MAX_DOM_BYTES.saturating_sub(self.tree.bytes()) / 2 {
+            let other = sink::parse_document(html);
+            for child in other.children(NodeId::ROOT).collect::<Vec<_>>() {
+                if let Some(copy) = self.tree.copy_subtree(Some(&other), child) {
+                    self.tree.append(holder, copy);
+                }
+            }
+        }
+        holder
+    }
+
     /// Elements matching a selector inside `root` (or the whole document when
     /// `root` is the document), in document order.
     pub fn query(
@@ -304,7 +347,10 @@ impl Document {
     ) -> Result<Vec<NodeId>, DomError> {
         let selector = parse_selector(css)?;
         let scope = (root != NodeId::ROOT).then_some(root);
-        if scope.is_some() && self.tree.element(root).is_none() {
+        if !matches!(
+            self.tree.data(root),
+            Some(Data::Element(_) | Data::Fragment | Data::Document)
+        ) {
             // Text nodes and other non-elements have no descendants to match.
             return Ok(Vec::new());
         }
@@ -320,7 +366,7 @@ impl Document {
     ) -> Vec<NodeId> {
         let mut caches = SelectorCaches::default();
         let mut found = Vec::new();
-        for (id, _) in self.tree.descendant_elements(root) {
+        for id in self.tree.live_descendants(root) {
             if selector.matches(&self.tree, id, scope, &mut caches) {
                 found.push(id);
                 if first_only {
@@ -339,10 +385,10 @@ impl Document {
 
     /// The first attached element with the given `id` attribute.
     pub fn element_by_id(&self, wanted: &str) -> Option<NodeId> {
-        self.tree
-            .descendant_elements(NodeId::ROOT)
-            .find(|(_, el)| self.tree.attr_named(el, &local_name!("id")) == Some(wanted))
-            .map(|(id, _)| id)
+        self.tree.live_descendants(NodeId::ROOT).find(|&id| {
+            let el = self.tree.element(id);
+            el.and_then(|el| self.tree.attr_named(el, &local_name!("id"))) == Some(wanted)
+        })
     }
 
     /// Every attached element whose tag name is `tag`, in document order.
