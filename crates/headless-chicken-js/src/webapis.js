@@ -3,7 +3,7 @@
 // page uses one.
 __headless_chicken_withInternals((I) => {
   "use strict";
-  const { EventTarget, Event, F } = I;
+  const { EventTarget, Event, F, UIEvent, MouseEvent, Node, document } = I;
 
   class AbortSignal extends EventTarget {
     constructor() {
@@ -145,7 +145,9 @@ __headless_chicken_withInternals((I) => {
     constructor(message = "", name = "Error") {
       super(message);
       Object.defineProperty(this, "name", { value: name, configurable: true });
-      this.code = { NotFoundError: 8, NotSupportedError: 9, InvalidStateError: 11, SyntaxError: 12, NetworkError: 19, AbortError: 20, TimeoutError: 23 }[name] ?? 0;
+      const code = { NotFoundError: 8, NotSupportedError: 9, InvalidStateError: 11, SyntaxError: 12, NetworkError: 19, AbortError: 20, TimeoutError: 23 }[name] ?? 0;
+      // Not assigned: a polyfill may have put a getter on the prototype.
+      Object.defineProperty(this, "code", { value: code, configurable: true });
     }
   }
 
@@ -564,7 +566,347 @@ __headless_chicken_withInternals((I) => {
     }
   }
 
+  // -------------------------------------------------------------- events
+  // Events that only carry a few more fields.
+  function eventClass(Base, fields) {
+    return class extends Base {
+      constructor(type, init = {}) {
+        super(type, init);
+        for (const [k, fallback] of Object.entries(fields)) this[k] = init?.[k] ?? fallback;
+      }
+    };
+  }
+  const ErrorEvent = eventClass(Event, { message: "", filename: "", lineno: 0, colno: 0, error: null });
+  const PromiseRejectionEvent = eventClass(Event, { promise: null, reason: undefined });
+  const MessageEvent = eventClass(Event, { data: null, origin: "", lastEventId: "", source: null, ports: [] });
+  const ProgressEvent = eventClass(Event, { lengthComputable: false, loaded: 0, total: 0 });
+  const PopStateEvent = eventClass(Event, { state: null });
+  const HashChangeEvent = eventClass(Event, { oldURL: "", newURL: "" });
+  const PageTransitionEvent = eventClass(Event, { persisted: false });
+  const StorageEvent = eventClass(Event, { key: null, oldValue: null, newValue: null, url: "", storageArea: null });
+  const TransitionEvent = eventClass(Event, { propertyName: "", elapsedTime: 0, pseudoElement: "" });
+  const AnimationEvent = eventClass(Event, { animationName: "", elapsedTime: 0, pseudoElement: "" });
+  const SubmitEvent = eventClass(Event, { submitter: null });
+  const WheelEvent = eventClass(MouseEvent, { deltaX: 0, deltaY: 0, deltaZ: 0, deltaMode: 0 });
+  const DragEvent = eventClass(MouseEvent, { dataTransfer: null });
+  const ClipboardEvent = eventClass(Event, { clipboardData: null });
+  const CloseEvent = eventClass(Event, { wasClean: false, code: 0, reason: "" });
+  const CompositionEvent = eventClass(UIEvent, { data: "" });
+
+  // --------------------------------------------------------- DOM classes
+  // Only their names and `instanceof` matter here: lists are arrays, and
+  // class lists, styles and attributes are plain objects.
+  const nameOnly = (is) =>
+    class {
+      static [Symbol.hasInstance](value) {
+        return !!is?.(value);
+      }
+    };
+  const isList = (value) => Array.isArray(value) && typeof value.item === "function";
+  const NodeList = nameOnly(isList);
+  const HTMLCollection = nameOnly(isList);
+  for (const C of [NodeList, HTMLCollection]) {
+    C.prototype[Symbol.iterator] = Array.prototype[Symbol.iterator];
+    C.prototype.item = function (i) {
+      return this[i] ?? null;
+    };
+  }
+  for (const k of ["forEach", "keys", "values", "entries"]) NodeList.prototype[k] = Array.prototype[k];
+  const NamedNodeMap = nameOnly();
+  const DOMTokenList = nameOnly();
+  const DOMStringMap = nameOnly();
+  const CSSStyleDeclaration = nameOnly();
+  const Selection = nameOnly();
+  const SVGAnimatedString = nameOnly();
+  const Attr = nameOnly((value) => value?.nodeType === 2);
+  const HTMLUnknownElement = nameOnly();
+  const ShadowRoot = nameOnly();
+  class Range {}
+  class DocumentType extends Node {
+    get nodeType() {
+      return 10;
+    }
+    get nodeName() {
+      return "html";
+    }
+    get parentNode() {
+      return document;
+    }
+  }
+  const doctype = Object.assign(Object.create(DocumentType.prototype), { name: "html", publicId: "", systemId: "" });
+
+  // ------------------------------------------------------------- walking
+  const NodeFilter = {
+    FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3, SHOW_ALL: 0xffffffff, SHOW_ELEMENT: 1, SHOW_ATTRIBUTE: 2, SHOW_TEXT: 4,
+    SHOW_CDATA_SECTION: 8, SHOW_PROCESSING_INSTRUCTION: 64, SHOW_COMMENT: 128, SHOW_DOCUMENT: 256, SHOW_DOCUMENT_TYPE: 512, SHOW_DOCUMENT_FRAGMENT: 1024,
+  };
+  class TreeWalker {
+    constructor(root, whatToShow = 0xffffffff, filter = null) {
+      if (!(root instanceof Node)) throw new TypeError("The root is not a Node");
+      this.root = this.currentNode = root;
+      this.whatToShow = whatToShow >>> 0;
+      this.filter = filter;
+    }
+    _test(node) {
+      if (!((this.whatToShow >>> (node.nodeType - 1)) & 1)) return 3;
+      if (!this.filter) return 1;
+      return typeof this.filter === "function" ? this.filter(node) : this.filter.acceptNode(node);
+    }
+    nextNode() {
+      let node = this.currentNode;
+      let result = 1;
+      for (;;) {
+        let next = result === 2 ? null : node.firstChild;
+        for (let up = node; !next && up && up !== this.root; up = up.parentNode) next = up.nextSibling;
+        if (!next) return null;
+        node = next;
+        result = this._test(node);
+        if (result === 1) return (this.currentNode = node);
+      }
+    }
+    previousNode() {
+      let node = this.currentNode;
+      while (node && node !== this.root) {
+        let before = node.previousSibling;
+        while (before) {
+          node = before;
+          let result = this._test(node);
+          while (result !== 2 && node.lastChild) {
+            node = node.lastChild;
+            result = this._test(node);
+          }
+          if (result === 1) return (this.currentNode = node);
+          before = node.previousSibling;
+        }
+        node = node.parentNode;
+        if (node && this._test(node) === 1) return (this.currentNode = node);
+      }
+      return null;
+    }
+    parentNode() {
+      let node = this.currentNode;
+      while (node && node !== this.root) {
+        node = node.parentNode;
+        if (node && this._test(node) === 1) return (this.currentNode = node);
+      }
+      return null;
+    }
+    // The first accepted node from `node` on, in direction `along`, looking
+    // inside skipped ones, without leaving `top`.
+    _find(node, top, along, into) {
+      while (node) {
+        const result = this._test(node);
+        if (result === 1) return (this.currentNode = node);
+        let next = result === 3 ? node[into] : null;
+        for (let up = node; !next && up && up !== top; up = up.parentNode) next = up[along];
+        if (next === top) return null;
+        node = next;
+      }
+      return null;
+    }
+    firstChild() {
+      return this._find(this.currentNode.firstChild, this.currentNode, "nextSibling", "firstChild");
+    }
+    lastChild() {
+      return this._find(this.currentNode.lastChild, this.currentNode, "previousSibling", "lastChild");
+    }
+    nextSibling() {
+      const at = this.currentNode;
+      return at === this.root ? null : this._find(at.nextSibling, at.parentNode, "nextSibling", "firstChild");
+    }
+    previousSibling() {
+      const at = this.currentNode;
+      return at === this.root ? null : this._find(at.previousSibling, at.parentNode, "previousSibling", "lastChild");
+    }
+  }
+  class NodeIterator {
+    constructor(root, whatToShow, filter) {
+      this._walker = new TreeWalker(root, whatToShow, filter);
+      this.root = this.referenceNode = root;
+      this.pointerBeforeReferenceNode = true;
+    }
+    _go(forward) {
+      const walker = this._walker;
+      // Turning around returns the same node again.
+      if (this.pointerBeforeReferenceNode === forward) {
+        this.pointerBeforeReferenceNode = !forward;
+        walker.currentNode = this.referenceNode;
+        if (walker._test(this.referenceNode) === 1) return this.referenceNode;
+      }
+      const node = forward ? walker.nextNode() : walker.previousNode();
+      if (node) this.referenceNode = node;
+      return node;
+    }
+    nextNode() {
+      return this._go(true);
+    }
+    previousNode() {
+      return this._go(false);
+    }
+    detach() {}
+  }
+
+  class DOMParser {
+    parseFromString(text, type = "text/html") {
+      const source = String(text);
+      if (/html/.test(type)) {
+        const head = /<head(?:\s[^>]*)?>([^]*?)<\/head>/i.exec(source);
+        const rest = head ? source.slice(head.index + head[0].length) : source;
+        return I.detachedDocument(head?.[1] ?? "", rest.replace(/<!doctype[^>]*>/i, ""));
+      }
+      const doc = I.detachedDocument("", "");
+      const holder = document.createElement("div");
+      holder.innerHTML = source.replace(/^\s*<\?xml[^>]*\?>/, "");
+      doc.replaceChildren(...holder.childNodes);
+      return doc;
+    }
+  }
+  class XMLSerializer {
+    serializeToString(node) {
+      return node.outerHTML ?? node.documentElement?.outerHTML ?? node.textContent ?? "";
+    }
+  }
+
+  // -------------------------------------------------------- style sheets
+  class CSSRule {
+    constructor(cssText, sheet) {
+      this.cssText = cssText;
+      this.parentStyleSheet = sheet;
+      this.type = cssText.startsWith("@") ? 0 : 1;
+      this.selectorText = cssText.startsWith("@") ? undefined : cssText.slice(0, cssText.indexOf("{")).trim();
+    }
+  }
+  // The rules at the top level of a style sheet.
+  function splitRules(css) {
+    const rules = [];
+    let depth = 0;
+    let start = 0;
+    for (const { 0: c, index } of css.matchAll(/\/\*[^]*?\*\/|"[^"]*"|'[^']*'|[{};]/g)) {
+      if (c === "{") depth++;
+      else if (c === "}") depth = Math.max(0, depth - 1);
+      else if (c !== ";") continue;
+      if (depth || (c === "{")) continue;
+      const rule = css.slice(start, index + 1).trim();
+      if (rule.length > 1) rules.push(rule);
+      start = index + 1;
+    }
+    return rules;
+  }
+  class StyleSheet {}
+  // The sheet of a `<style>` writes its rules into the element, where the
+  // renderer finds them; libraries add thousands this way.
+  class CSSStyleSheet extends StyleSheet {
+    constructor(options, owner = null) {
+      super();
+      this.ownerNode = owner;
+      this.media = options?.media ?? "";
+      this.disabled = false;
+      this.href = null;
+      this.type = "text/css";
+      this._read(owner?.textContent ?? "");
+    }
+    _read(css) {
+      this.cssRules = I.nodeList(splitRules(css).map((rule) => new CSSRule(rule, this)));
+      this._nodes = null;
+    }
+    // One text node per rule, so that adding a rule does not copy the rest.
+    _split() {
+      if (this._nodes || !this.ownerNode) return;
+      this._nodes = this.cssRules.map((rule) => document.createTextNode(rule.cssText + "\n"));
+      this.ownerNode.replaceChildren(...this._nodes);
+    }
+    get rules() {
+      return this.cssRules;
+    }
+    insertRule(rule, index = 0) {
+      const at = Number(index);
+      if (!(at >= 0 && at <= this.cssRules.length)) throw new DOMException("The index is too large", "IndexSizeError");
+      this._split();
+      const text = String(rule);
+      this.cssRules.splice(at, 0, new CSSRule(text, this));
+      if (this._nodes) {
+        const node = document.createTextNode(text + "\n");
+        this.ownerNode.insertBefore(node, this._nodes[at] ?? null);
+        this._nodes.splice(at, 0, node);
+      }
+      return at;
+    }
+    deleteRule(index) {
+      if (!(index >= 0 && index < this.cssRules.length)) throw new DOMException("The index is too large", "IndexSizeError");
+      this._split();
+      this.cssRules.splice(index, 1);
+      this._nodes?.splice(index, 1)[0].remove();
+    }
+    addRule(selector, style, index = this.cssRules.length) {
+      this.insertRule(`${selector}{${style}}`, index);
+      return -1;
+    }
+    replaceSync(css) {
+      if (this.ownerNode) throw new DOMException("Only constructed style sheets can be replaced", "NotAllowedError");
+      this._read(String(css));
+    }
+    replace(css) {
+      this.replaceSync(css);
+      return Promise.resolve(this);
+    }
+  }
+  const StyleSheetList = nameOnly(isList);
+
+  // -------------------------------------------------------------- canvas
+  // Accepts everything and draws nothing, which is enough for the page
+  // around the picture to work.
+  class CanvasRenderingContext2D {
+    constructor(canvas) {
+      Object.assign(this, {
+        canvas, fillStyle: "#000000", strokeStyle: "#000000", font: "10px sans-serif", textAlign: "start", textBaseline: "alphabetic", lineWidth: 1,
+        globalAlpha: 1, globalCompositeOperation: "source-over", imageSmoothingEnabled: true, shadowBlur: 0, shadowColor: "rgba(0, 0, 0, 0)", filter: "none",
+      });
+    }
+    measureText(text) {
+      const size = parseFloat(/([\d.]+)px/.exec(this.font)?.[1] ?? "10");
+      const width = String(text).length * size * 0.5;
+      return { width, actualBoundingBoxLeft: 0, actualBoundingBoxRight: width, actualBoundingBoxAscent: size * 0.75, actualBoundingBoxDescent: size * 0.25, fontBoundingBoxAscent: size * 0.9, fontBoundingBoxDescent: size * 0.25 };
+    }
+    createImageData(width, height) {
+      const [w, h] = typeof width === "object" ? [width.width, width.height] : [Math.abs(width), Math.abs(height)];
+      return { width: w, height: h, colorSpace: "srgb", data: new Uint8ClampedArray(w * h * 4) };
+    }
+    getImageData(_x, _y, width, height) {
+      return this.createImageData(width, height);
+    }
+    createLinearGradient() {
+      return { addColorStop() {} };
+    }
+    createPattern() {
+      return { setTransform() {} };
+    }
+    getLineDash() {
+      return [];
+    }
+    isPointInPath() {
+      return false;
+    }
+    getContextAttributes() {
+      return { alpha: true };
+    }
+  }
+  const drawing = CanvasRenderingContext2D.prototype;
+  drawing.createRadialGradient = drawing.createConicGradient = drawing.createLinearGradient;
+  drawing.isPointInStroke = drawing.isPointInPath;
+  class Path2D {}
+  const pathMethods = "arc arcTo bezierCurveTo closePath ellipse lineTo moveTo quadraticCurveTo rect roundRect";
+  for (const k of (pathMethods + " addPath").split(" ")) Path2D.prototype[k] = function () {};
+  for (const k of (pathMethods + " beginPath clearRect clip drawImage fill fillRect fillText putImageData reset resetTransform restore rotate save scale setLineDash setTransform stroke strokeRect strokeText transform translate").split(" ")) {
+    drawing[k] = function () {};
+  }
+
   I.provide("webapis", {
+    ErrorEvent, PromiseRejectionEvent, MessageEvent, ProgressEvent, PopStateEvent, HashChangeEvent, PageTransitionEvent, StorageEvent,
+    TransitionEvent, AnimationEvent, SubmitEvent, WheelEvent, DragEvent, ClipboardEvent, CloseEvent, CompositionEvent,
+    NodeList, HTMLCollection, NamedNodeMap, DOMTokenList, DOMStringMap, Attr, DocumentType, ShadowRoot, Range, Selection, HTMLUnknownElement,
+    NodeFilter, TreeWalker, NodeIterator, DOMParser, XMLSerializer, doctype,
+    CSSStyleDeclaration, StyleSheet, CSSStyleSheet, StyleSheetList, CSSRule, SVGAnimatedString, Path2D, CanvasRenderingContext2D,
+    canvas2d: (canvas) => new CanvasRenderingContext2D(canvas),
     AbortController, AbortSignal, FormData, TextEncoder, TextDecoder, DOMException,
     ReadableStream, WritableStream, TransformStream, TextDecoderStream, TextEncoderStream,
     MessageChannel, MessagePort, Blob, File, Animation,

@@ -1261,3 +1261,144 @@ fn removing_a_once_listener_during_dispatch_preserves_other_listeners() {
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(report.console[0].text, "l1,l3,---,l1,l3");
 }
+
+/// Runs a page and returns what it logged, failing on errors.
+fn lines_of(html: &str) -> Vec<String> {
+    let (_, report) = run(html);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    report.console.into_iter().map(|line| line.text).collect()
+}
+
+#[test]
+fn parsing_html_elsewhere_leaves_the_page_alone() {
+    let (doc, report) = run(r##"<body><p id=mine>hi</p><script>
+        // What jQuery does to see whether it can parse HTML on its own.
+        const other = document.implementation.createHTMLDocument("<b>");
+        other.body.innerHTML = "<form></form><form></form>";
+        console.log(other.body.childNodes.length, other.title, other !== document, other.nodeType);
+        const parsed = new DOMParser().parseFromString("<head><title>T</title></head><body><i>x</i></body>", "text/html");
+        console.log(parsed.title, parsed.querySelector("i").textContent, parsed.body.contains(document.body));
+        const xml = new DOMParser().parseFromString("<svg><g></g></svg>", "image/svg+xml");
+        console.log(xml.documentElement.tagName, document.querySelectorAll("form,i,svg").length);
+    </script>"##);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let lines: Vec<_> = report.console.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(lines, ["2 <b> true 9", "T x false", "SVG 0"]);
+    assert!(doc.text().contains("hi"));
+}
+
+#[test]
+fn trees_are_walked_like_in_browsers() {
+    let lines = lines_of(
+        r##"<body><div id=r>a<!--c--><p>b<i>d</i></p><s><b>e</b></s></div><script>
+        const root = document.getElementById("r");
+        const walk = (w, step = "nextNode") => { const out = []; while (w[step]()) out.push(w.currentNode.nodeName + (w.currentNode.data ?? "")); return out.join(" "); };
+        console.log(walk(document.createTreeWalker(root)));
+        console.log(walk(document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_COMMENT)));
+        const noP = (n) => (n.nodeName === "P" ? NodeFilter.FILTER_REJECT : n.nodeName === "S" ? NodeFilter.FILTER_SKIP : NodeFilter.FILTER_ACCEPT);
+        const w = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, { acceptNode: noP });
+        console.log(walk(w), "|", w.firstChild(), w.parentNode() === root);
+        const back = document.createTreeWalker(root, 1);
+        back.currentNode = root.querySelector("b");
+        console.log(walk(back, "previousNode"));
+        const all = document.createTreeWalker(root, 1);
+        console.log(all.firstChild().nodeName, all.nextSibling().nodeName, all.nextSibling(), all.previousSibling().nodeName, all.lastChild().nodeName);
+        const it = document.createNodeIterator(root, 1);
+        console.log(it.nextNode() === root, it.nextNode().nodeName, it.previousNode().nodeName, it.previousNode() === root);
+    </script>"##,
+    );
+    assert_eq!(
+        lines,
+        [
+            "#texta #commentc P #textb I #textd S B #texte",
+            "#commentc P I S B",
+            "B | null true",
+            "S I P DIV",
+            "P S null P I",
+            "true P P true",
+        ]
+    );
+}
+
+#[test]
+fn browser_classes_that_pages_test_for_exist() {
+    let lines = lines_of(
+        r##"<body><script>
+        console.log(document.querySelectorAll("p") instanceof NodeList, [] instanceof NodeList, document.body.className instanceof SVGAnimatedString);
+        console.log(new ErrorEvent("error", { message: "m" }).message, new MessageEvent("message", { data: 1 }).data, new PopStateEvent("x") instanceof Event);
+        console.log(document.doctype instanceof DocumentType, document.doctype.name, typeof Path2D, "serviceWorker" in navigator);
+        console.log(performance.timing.loadEventEnd - performance.timing.navigationStart, navigator.appVersion.split(" ").length > 1);
+        const ctx = document.createElement("canvas").getContext("2d");
+        ctx.fillStyle = "red"; ctx.fillRect(0, 0, 9, 9); ctx.createLinearGradient(0, 0, 1, 1).addColorStop(0, "red");
+        console.log(ctx.measureText("abcd").width, ctx.getImageData(0, 0, 2, 2).data.length, ctx.canvas.localName);
+        class Mine extends ErrorEvent {}
+        console.log(new Mine("x").lineno);
+        const e = document.createEvent("CustomEvent"); e.initCustomEvent("go", true, false, 5);
+        console.log(e.type, e.detail);
+        Object.defineProperty(DOMException.prototype, "code", { get: () => 1, configurable: true });
+        console.log(new DOMException("m", "AbortError").code);
+    </script>"##,
+    );
+    assert_eq!(
+        lines,
+        [
+            "true false false",
+            "m 1 true",
+            "true html function false",
+            "0 true",
+            "20 16 canvas",
+            "0",
+            "go 5",
+            "20",
+        ]
+    );
+}
+
+#[test]
+fn rules_added_by_scripts_reach_the_style_element() {
+    let (doc, report) = run(
+        r##"<head><style id=s>a{color:red} @media x{b{c:d}}</style></head><body><script>
+        const { sheet } = document.getElementById("s");
+        console.log(sheet.cssRules.length, sheet.cssRules[0].selectorText, document.styleSheets[0] === sheet);
+        sheet.insertRule("i{e:f}", 2);
+        sheet.insertRule("u{g:h}");
+        sheet.deleteRule(1);
+        try { sheet.insertRule("x{}", 9); } catch (e) { console.log(e.name); }
+        const own = new CSSStyleSheet(); own.replaceSync("q{r:s} t{u:v}");
+        document.adoptedStyleSheets = [own];
+        console.log(own.cssRules.length);
+    </script>"##,
+    );
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let lines: Vec<_> = report.console.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(lines, ["2 a true", "IndexSizeError", "2"]);
+    let style = doc.elements_by_tag("style")[0];
+    assert_eq!(
+        doc.text_content(style),
+        "u{g:h}\n@media x{b{c:d}}\ni{e:f}\n"
+    );
+}
+
+#[test]
+fn import_maps_name_modules() {
+    let files = [
+        ("https://cdn.test/react.js", "export default 'react'"),
+        (
+            "https://headless-chicken.test/lib/a/b.js",
+            "export default 'b'",
+        ),
+    ];
+    let files = files.map(|(url, source)| (url.to_owned(), source.to_owned()));
+    let (_, report) = run_with(
+        r#"<script type=importmap>{"imports":{"react":"https://cdn.test/react.js","lib/":"/lib/","bad":null}}</script>
+        <script type=module>
+            import r from "react"; import b from "lib/a/b.js";
+            console.log(r, b);
+            import("bad").catch(() => console.log("no"));
+        </script>"#,
+        Box::new(MapLoader(files.into())),
+        &JsConfig::default(),
+    );
+    let lines: Vec<_> = report.console.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(lines, ["react b", "no"], "{:?}", report.errors);
+}

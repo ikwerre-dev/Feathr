@@ -301,24 +301,16 @@
       return F.children(this.__h).map(wrap);
     }
     get firstChild() {
-      return this.childNodes[0] ?? null;
+      return wrap(F.near(this.__h, 0));
     }
     get lastChild() {
-      const c = this.childNodes;
-      return c[c.length - 1] ?? null;
+      return wrap(F.near(this.__h, 1));
     }
     get nextSibling() {
-      const p = this.parentNode;
-      if (!p) return null;
-      const c = p.childNodes;
-      return c[c.indexOf(this) + 1] ?? null;
+      return wrap(F.near(this.__h, 2));
     }
     get previousSibling() {
-      const p = this.parentNode;
-      if (!p) return null;
-      const c = p.childNodes;
-      const i = c.indexOf(this);
-      return i > 0 ? c[i - 1] : null;
+      return wrap(F.near(this.__h, 3));
     }
     get isConnected() {
       let n = this;
@@ -1158,6 +1150,12 @@
       return frag;
     }
   }
+  class HTMLStyleElement extends HTMLElement {
+    get sheet() {
+      return cached(this, "sheet", (el) => new (chunk("webapis").CSSStyleSheet)({}, el));
+    }
+  }
+  reflect(HTMLStyleElement, ["media", "type"]);
   class HTMLIFrameElement extends HTMLElement {
     get contentWindow() {
       return null;
@@ -1168,8 +1166,8 @@
   }
   reflectUrl(HTMLIFrameElement, ["src"]);
   class HTMLCanvasElement extends HTMLElement {
-    getContext() {
-      return null;
+    getContext(type) {
+      return type === "2d" ? cached(this, "canvas2d", chunk("webapis").canvas2d) : null;
     }
     toDataURL() {
       return "data:,";
@@ -1209,6 +1207,7 @@
     form: HTMLFormElement,
     template: HTMLTemplateElement,
     iframe: HTMLIFrameElement,
+    style: HTMLStyleElement,
     canvas: HTMLCanvasElement,
     video: HTMLMediaElement,
     audio: HTMLMediaElement,
@@ -1364,15 +1363,24 @@
     createEvent() {
       const e = new Event("");
       e.initEvent = (type, bubbles, cancelable) => Object.assign(e, { type, bubbles: !!bubbles, cancelable: !!cancelable });
+      e.initCustomEvent = (type, bubbles, cancelable, detail) => (e.initEvent(type, bubbles, cancelable), (e.detail = detail));
+      e.initUIEvent = e.initMouseEvent = e.initCustomEvent;
       return e;
     }
     createRange() {
       return { selectNodeContents() {}, createContextualFragment: (html) => { const d = this.createElement("div"); d.innerHTML = html; const f = this.createDocumentFragment(); for (const c of d.childNodes) f.appendChild(c); return f; } };
     }
-    createTreeWalker(root) {
-      const all = [root, ...root.querySelectorAll("*")];
-      let i = 0;
-      return { currentNode: root, nextNode() { i++; return (this.currentNode = all[i] ?? null); } };
+    createTreeWalker(root, whatToShow, filter) {
+      return new (chunk("webapis").TreeWalker)(root, whatToShow, filter);
+    }
+    createNodeIterator(root, whatToShow, filter) {
+      return new (chunk("webapis").NodeIterator)(root, whatToShow, filter);
+    }
+    get doctype() {
+      return chunk("webapis").doctype;
+    }
+    get styleSheets() {
+      return nodeList(this.querySelectorAll("style").map((el) => el.sheet));
     }
     getElementById(id) {
       return wrap(F.byId(String(id)));
@@ -1405,10 +1413,50 @@
       return false;
     }
     get implementation() {
-      return { hasFeature: () => true, createHTMLDocument: () => document };
+      return {
+        hasFeature: () => true,
+        createHTMLDocument: (title) => detachedDocument(title === undefined ? "" : `<title>${String(title).replace(/&/g, "&amp;").replace(/</g, "&lt;")}</title>`, ""),
+      };
     }
   }
   mixin(Document, ParentNodeMixin);
+
+  // A document of its own, for libraries that parse HTML without touching
+  // the page. Its nodes live beside the page until something inserts them.
+  class DetachedDocument extends Document {
+    get documentElement() {
+      return this.children[0] ?? null;
+    }
+    get head() {
+      return this.querySelector("head");
+    }
+    get body() {
+      return this.querySelector("body");
+    }
+    get activeElement() {
+      return this.body;
+    }
+    get defaultView() {
+      return null;
+    }
+    get nodeType() {
+      return 9;
+    }
+  }
+  function detachedDocument(head, body) {
+    const h = F.create(FRAGMENT_TAG);
+    const doc = Object.create(DetachedDocument.prototype);
+    Object.defineProperty(doc, "__h", { value: h });
+    wrappers.set(h, doc);
+    const html = document.createElement("html");
+    for (const [tag, inner] of [["head", head], ["body", body]]) {
+      const el = document.createElement(tag);
+      if (inner) el.innerHTML = inner;
+      html.appendChild(el);
+    }
+    doc.appendChild(html);
+    return doc;
+  }
 
   const document = wrap(F.document());
 
@@ -1596,6 +1644,17 @@
     getEntriesByName: () => [],
     clearMarks() {},
     clearMeasures() {},
+    clearResourceTimings() {},
+    setResourceTimingBufferSize() {},
+    addEventListener() {},
+    removeEventListener() {},
+    navigation: { type: 0, redirectCount: 0 },
+    // One moment for every step: pages subtract these from each other.
+    get timing() {
+      const at = this.timeOrigin;
+      const steps = "navigationStart fetchStart domainLookupStart domainLookupEnd connectStart connectEnd requestStart responseStart responseEnd domLoading domInteractive domContentLoadedEventStart domContentLoadedEventEnd domComplete loadEventStart loadEventEnd";
+      return Object.fromEntries(steps.split(" ").map((step) => [step, at]));
+    },
   };
 
   // ------------------------------------------------------------- storage
@@ -1895,6 +1954,10 @@
     PointerEvent,
     KeyboardEvent,
     InputEvent,
+    UIEvent,
+    Node,
+    detachedDocument,
+    nodeList,
     EventTarget,
     reportError,
     stripHash,
@@ -2072,7 +2135,18 @@
       maxTouchPoints: phone ? 5 : 0,
       sendBeacon: () => true,
       clipboard: { writeText: () => Promise.resolve(), readText: () => Promise.resolve("") },
-      serviceWorker: undefined,
+      // No `serviceWorker`: pages test for it with `in`.
+      appCodeName: "Mozilla",
+      appName: "Netscape",
+      appVersion: F.userAgent().replace(/^Mozilla\//, ""),
+      product: "Gecko",
+      productSub: "20030107",
+      doNotTrack: null,
+      plugins: [],
+      mimeTypes: [],
+      pdfViewerEnabled: false,
+      javaEnabled: () => false,
+      permissions: { query: () => Promise.resolve({ state: "denied", onchange: null, ...noopListenerTarget }) },
     },
     history: {
       length: 1,
@@ -2202,6 +2276,7 @@
     HTMLFormElement,
     HTMLTemplateElement,
     HTMLIFrameElement,
+    HTMLStyleElement,
     HTMLCanvasElement,
     HTMLMediaElement,
     HTMLVideoElement: HTMLMediaElement,
@@ -2219,6 +2294,20 @@
   for (const [k, v] of Object.entries(globals)) {
     Object.defineProperty(globalThis, k, { value: v, writable: true, configurable: true, enumerable: false });
   }
+  // Classes pages mostly test for or extend. Reading one loads the chunk.
+  for (const name of (
+    "ErrorEvent PromiseRejectionEvent MessageEvent ProgressEvent PopStateEvent HashChangeEvent PageTransitionEvent StorageEvent TransitionEvent AnimationEvent SubmitEvent WheelEvent DragEvent ClipboardEvent CloseEvent CompositionEvent " +
+    "NodeList HTMLCollection NamedNodeMap DOMTokenList DOMStringMap Attr DocumentType ShadowRoot Range Selection NodeFilter TreeWalker NodeIterator DOMParser XMLSerializer " +
+    "CSSStyleDeclaration StyleSheet CSSStyleSheet StyleSheetList CSSRule SVGAnimatedString Path2D CanvasRenderingContext2D HTMLUnknownElement"
+  ).split(" ")) {
+    Object.defineProperty(globalThis, name, {
+      get: () => chunk("webapis")[name],
+      set: (value) => Object.defineProperty(globalThis, name, { value, writable: true, configurable: true }),
+      configurable: true,
+      enumerable: false,
+    });
+  }
+  document.adoptedStyleSheets = [];
   globalThis.onerror = null;
   globalThis.onload = null;
 

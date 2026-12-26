@@ -361,6 +361,8 @@ pub(crate) struct State {
     pub(crate) loads_left: usize,
     pub(crate) pending_scripts: Vec<NodeId>,
     pub(crate) executed: std::collections::HashSet<NodeId>,
+    /// Read when a module first needs it.
+    imports: Option<modules::ImportMap>,
     pub(crate) started: Instant,
     pub(crate) user_agent: String,
     pub(crate) viewport: Viewport,
@@ -419,6 +421,7 @@ impl State {
             loads_left: config.max_loads,
             pending_scripts: Vec::new(),
             executed: std::collections::HashSet::new(),
+            imports: None,
             started: Instant::now(),
             user_agent: config.user_agent.clone(),
             viewport: config.viewport,
@@ -430,6 +433,11 @@ impl State {
             fetched: VecDeque::new(),
             rejections: Rc::new(Cell::new(false)),
         }
+    }
+
+    fn import_map(&mut self) -> &modules::ImportMap {
+        self.imports
+            .get_or_insert_with(|| modules::ImportMap::of(&self.doc))
     }
 
     fn expired(&self) -> bool {

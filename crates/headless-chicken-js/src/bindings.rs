@@ -65,6 +65,20 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, state: Shared) -> Result<()> {
         let kids = st.doc.children(id);
         kids.into_iter().map(|k| st.handle(k)).collect()
     });
+    // 0: first child, 1: last child, 2: next sibling, 3: previous sibling.
+    native!("near", s, move |h: u32, which: u32| -> u32 {
+        let mut st = s.borrow_mut();
+        let Some(id) = st.node(h) else {
+            return 0;
+        };
+        let found = match which {
+            0 => st.doc.first_child(id),
+            1 => st.doc.last_child(id),
+            2 => st.doc.next_sibling(id),
+            _ => st.doc.previous_sibling(id),
+        };
+        found.map_or(0, |id| st.handle(id))
+    });
     native!("text", s, move |h: u32| -> String {
         let st = s.borrow();
         st.node(h)
