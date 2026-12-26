@@ -17,7 +17,7 @@ kilobytes and microseconds, not megabytes and hundreds of milliseconds.**
 ```
 headless-chicken-cli ──► headless-chicken-server ──► headless-chicken ──┬──► headless-chicken-dom
                                                                         ├──► headless-chicken-net
-                                                                        ├──► headless-chicken-js ──► headless-chicken-dom
+                                                                        ├──► headless-chicken-js ──► headless-chicken-dom, headless-chicken-gl
                                                                         ├──► headless-chicken-render
                                                                         └──► headless-chicken-signature ──► headless-chicken-dom
 ```
@@ -26,6 +26,7 @@ headless-chicken-cli ──► headless-chicken-server ──► headless-chicke
 |--------------------|----------------|
 | `headless-chicken-dom`       | Headless Chicken's own arena DOM (flat node array, one shared text buffer), parsed by Headless Chicken's own byte-oriented HTML tokenizer feeding html5ever's spec-compliant tree builder; CSS selectors (Servo `selectors`); serializer; iterative walks. |
 | `headless-chicken-net`       | hyper + rustls client (HTTP/1.1, HTTP/2, gzip/deflate/br) with scheme, redirect, timeout and body-size limits. |
+| `headless-chicken-gl`        | WebGL in software: GLSL compiler, register machine that runs sixteen pixels at a time, rasterizer. No dependencies. |
 | `headless-chicken-js`        | QuickJS sandbox: DOM prelude, native bindings, virtual-time timers, limits. |
 | `headless-chicken-render`    | Blitz (Stylo + Taffy + Parley + Vello CPU) layout and paint to PNG; font loading. |
 | `headless-chicken-signature` | Structural hash, content hash and simhash per page; bounded `PlanCache`. |
