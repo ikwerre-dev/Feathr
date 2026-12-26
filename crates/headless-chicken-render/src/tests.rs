@@ -410,3 +410,138 @@ fn content_that_fades_in_is_drawn() {
     let (w, _, rgb) = decode(&shot.png);
     assert_eq!(pixel(&rgb, w, 50, 20), [255, 0, 0]);
 }
+
+fn as_pdf(html: &str, options: &PdfOptions) -> Pdf {
+    let base = Url::parse("https://headless-chicken.test/a").unwrap();
+    pdf(html, Some(&base), &Offline, options).unwrap()
+}
+
+/// The parts of a document, with what is packed in them unpacked.
+fn unpacked(document: &[u8]) -> String {
+    use std::io::Read;
+    let find = |from: usize, what: &[u8]| {
+        document[from..]
+            .windows(what.len())
+            .position(|w| w == what)
+            .map(|at| from + at)
+    };
+    let (mut out, mut at) = (String::new(), 0);
+    while let Some(start) = find(at, b"stream\n") {
+        out.push_str(&String::from_utf8_lossy(&document[at..start]));
+        out.push('\n');
+        let end = find(start, b"\nendstream").unwrap();
+        let mut plain = Vec::new();
+        let mut packed = flate2::read::ZlibDecoder::new(&document[start + 7..end]);
+        if packed.read_to_end(&mut plain).is_ok() {
+            out.push_str(&String::from_utf8_lossy(&plain));
+        }
+        at = end + 10;
+    }
+    out + &String::from_utf8_lossy(&document[at..])
+}
+
+#[test]
+fn pdf_has_text_links_and_headings() {
+    let html = "<title>Eggs (all)</title><h1>Brown</h1><p>text</p><h2>Big</h2>
+        <a href='/b(1)'>link</a><a href='javascript:x'>no</a>";
+    let made = as_pdf(html, &PdfOptions::default());
+    assert_eq!(made.pages, 1);
+    assert!(made.bytes.starts_with(b"%PDF-1.7\n") && made.bytes.ends_with(b"%%EOF\n"));
+    let parts = unpacked(&made.bytes);
+    // The title and headings as UTF-16.
+    let wide = |text: &str| text.bytes().map(|b| format!("{b:04X}")).collect::<String>();
+    assert!(parts.contains(&format!("/Title <FEFF{}>/Producer", wide("Eggs (all)"))));
+    assert!(parts.contains(&format!("/Title <FEFF{}>/Parent", wide("Brown"))));
+    assert!(parts.contains(&format!("/Title <FEFF{}>/Parent", wide("Big"))));
+    assert!(parts.contains("/URI(https://headless-chicken.test/b%281%29)"));
+    assert_eq!(parts.matches("/Subtype/Link").count(), 1);
+    assert!(parts.contains("/MediaBox[0 0 595.276 841.89]"));
+}
+
+#[test]
+fn pdf_breaks_pages_between_boxes() {
+    let row = "<div style='height:100px;background:red'></div>";
+    let html = format!("<body style='margin:0'>{}", row.repeat(25));
+    let options = PdfOptions {
+        margin: 0.0,
+        ..PdfOptions::default()
+    };
+    // A page has room for 1122 pixels: 11 boxes and a part of the next.
+    let made = as_pdf(&html, &options);
+    assert_eq!(made.pages, 3);
+    let parts = unpacked(&made.bytes);
+    assert!(parts.contains("0 1100 m\n794 1100 l\n794 2200 l\n0 2200 l\n"));
+    // Each box is on one page only: 11, 11 and 3.
+    assert_eq!(parts.matches("\nf\n").count(), 25);
+    let wide = PdfOptions {
+        landscape: true,
+        width: Some(1588),
+        ..options
+    };
+    assert_eq!(as_pdf(&html, &wide).pages, 3);
+}
+
+#[test]
+fn pdf_draws_everything_pages_have() {
+    let html = "<body style='margin:0'><style>div{height:40px;width:90px}</style>
+        <div style='background:linear-gradient(90deg,red,rgba(0,0,255,0))'></div>
+        <div style='background:repeating-linear-gradient(90deg,red 0 5px,blue 5px 10px)'></div>
+        <div style='background:radial-gradient(red,blue)'></div>
+        <div style='background:conic-gradient(red,blue)'></div>
+        <div style='box-shadow:0 0 10px red'></div>
+        <div style='box-shadow:inset 0 0 10px red;border-radius:9px'></div>
+        <div style='opacity:.5;background:red'>a<b>b</b></div>
+        <div style='filter:blur(3px);background:red'></div>
+        <div style='mix-blend-mode:multiply;border:3px dashed blue'></div>
+        <svg width=20 height=20><circle r=9 cx=9 cy=9 stroke=red stroke-width=2 /></svg>";
+    let made = as_pdf(html, &PdfOptions::default());
+    let parts = unpacked(&made.bytes);
+    for part in [
+        "/ShadingType 2",
+        "/ShadingType 3",
+        "/S/Luminosity/G",
+        "/ca 0.5",
+        "/BM/Multiply",
+        "/Subtype/Image",
+    ] {
+        assert!(parts.contains(part), "{part}");
+    }
+    // Every state that is kept is restored.
+    let count = |op: &str| parts.lines().filter(|line| *line == op).count();
+    assert_eq!(count("q"), count("Q"));
+}
+
+#[test]
+fn pdf_length_is_limited() {
+    let html = "<div style='height:9000000px'></div>";
+    assert_eq!(as_pdf(html, &PdfOptions::default()).pages, 300);
+    let odd = PdfOptions {
+        margin: f64::MAX,
+        width: Some(0),
+        ..PdfOptions::default()
+    };
+    assert_eq!(as_pdf("x", &odd).pages, 1);
+}
+
+#[test]
+fn jpegs_are_smaller_pictures() {
+    let options: RenderOptions =
+        serde_json::from_str(r#"{"width":64,"height":64,"format":"jpeg","quality":60}"#).unwrap();
+    let html = "<body style='margin:0;background:#c80000'>";
+    let shot = screenshot(html, None, &Offline, &options).unwrap();
+    let picture = image::load_from_memory_with_format(&shot.png, image::ImageFormat::Jpeg)
+        .unwrap()
+        .to_rgb8();
+    assert_eq!(picture.dimensions(), (64, 64));
+    let [r, g, b] = picture.get_pixel(30, 30).0;
+    assert!(r.abs_diff(200) < 4 && g < 4 && b < 4, "{r} {g} {b}");
+    let huge = RenderOptions {
+        width: 9_000,
+        height: 9_000,
+        ..options
+    };
+    assert!(matches!(
+        screenshot(html, None, &Offline, &huge),
+        Err(RenderError::InvalidSize { .. })
+    ));
+}

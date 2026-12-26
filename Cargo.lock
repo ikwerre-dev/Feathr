@@ -1238,6 +1238,7 @@ dependencies = [
 name = "headless-chicken-net"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "brotli-decompressor",
  "bytes",
  "flate2",
@@ -1275,6 +1276,7 @@ dependencies = [
  "bytes",
  "data-url",
  "euclid",
+ "flate2",
  "headless-chicken-dom",
  "image",
  "kurbo",
@@ -1283,6 +1285,7 @@ dependencies = [
  "png",
  "serde",
  "serde_json",
+ "skrifa",
  "stylo",
  "thiserror",
  "url",
@@ -1454,6 +1457,7 @@ version = "0.1.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94af64f0498600fb68aac31ebe9a148489f3f12b989fc22072be2b82368e268a"
 dependencies = [
+ "base64 0.23.1",
  "bytes",
  "futures-channel",
  "futures-util",
@@ -1461,7 +1465,9 @@ dependencies = [
  "http-body",
  "httparse",
  "hyper",
+ "ipnet",
  "libc",
+ "percent-encoding",
  "pin-project-lite",
  "socket2",
  "sync_wrapper",
@@ -1754,6 +1760,12 @@ dependencies = [
  "equivalent",
  "hashbrown",
 ]
+
+[[package]]
+name = "ipnet"
+version = "2.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 
 [[package]]
 name = "is_terminal_polyfill"

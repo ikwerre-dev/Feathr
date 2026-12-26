@@ -133,11 +133,24 @@ pub enum Step {
         /// Include the visible text.
         #[serde(default)]
         text: bool,
+        /// Include the page's HTML as it is after its scripts ran.
+        #[serde(default)]
+        html: bool,
+        /// Include the page as Markdown.
+        #[serde(default)]
+        markdown: bool,
+        /// Include every table as rows of text.
+        #[serde(default)]
+        tables: bool,
+        /// Include what the page says about itself: description, social media
+        /// cards, icons, structured data.
+        #[serde(default)]
+        metadata: bool,
     },
     /// List the elements a user can interact with, each with a selector
     /// that finds it again. Made for agents deciding what to do next.
     Snapshot,
-    /// Render the page to PNG.
+    /// Render the page to a picture.
     Screenshot {
         /// Size, scale and full-page settings.
         #[serde(flatten)]
@@ -286,6 +299,18 @@ pub struct StepResult {
     /// `extract` text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// The HTML, when requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html: Option<String>,
+    /// The page as Markdown, when requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub markdown: Option<String>,
+    /// The tables, when requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tables: Option<Vec<headless_chicken_dom::Table>>,
+    /// What the page says about itself, when requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<headless_chicken_dom::Metadata>,
     /// `snapshot` elements.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elements: Option<Vec<SnapshotElement>>,
@@ -553,6 +578,10 @@ impl Driver {
                 selectors,
                 links,
                 text,
+                html,
+                markdown,
+                tables,
+                metadata,
             } => {
                 let page = self.page()?;
                 let doc = page.js.document();
@@ -563,6 +592,10 @@ impl Driver {
                         matches: Some(matches),
                         links: links.then(|| doc.links()),
                         text: text.then(|| doc.text()),
+                        html: html.then(|| doc.to_html()),
+                        markdown: markdown.then(|| doc.to_markdown()),
+                        tables: tables.then(|| doc.tables()),
+                        metadata: metadata.then(|| doc.metadata()),
                         ..Default::default()
                     },
                     ..Default::default()

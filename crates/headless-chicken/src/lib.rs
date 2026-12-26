@@ -28,9 +28,10 @@ mod stop;
 mod stream;
 
 pub use browser::{Browser, BrowserConfig, Page, Stage};
-pub use headless_chicken_render::{RenderError, RenderOptions};
+pub use headless_chicken_render::{Format, Paper, PdfOptions, RenderError, RenderOptions};
 pub use report::{
-    Extract, PageReport, PlanMatch, ScreenshotOptions, ScreenshotResult, ScreenshotTimings, Timings,
+    Extract, PageReport, PdfRequest, PdfResult, PlanMatch, ScreenshotOptions, ScreenshotResult,
+    ScreenshotTimings, Timings,
 };
 pub use session::{
     MAX_HOPS, MAX_SNAPSHOT_ELEMENTS, MAX_STEPS, RunReport, Session, ShotInfo, SnapshotElement,
@@ -38,7 +39,9 @@ pub use session::{
 };
 pub use stream::{Frame, PageStream, StreamOptions};
 
-pub use headless_chicken_dom::{Document, DomError, ElementData, Link, NodeId, Visit};
+pub use headless_chicken_dom::{
+    Document, DomError, ElementData, Link, Metadata, NodeId, Table, Visit,
+};
 pub use headless_chicken_js::{ConsoleLine, JsConfig, JsReport, Viewport, Wait, WaitUntil};
 pub use headless_chicken_net::{FetchConfig, FetchError};
 pub use headless_chicken_signature::{CacheHit, PlanCache, Signature};
@@ -87,6 +90,7 @@ impl Error {
             Self::Fetch(FetchError::NotADocument(_)) => "not_a_document",
             Self::Fetch(FetchError::Http(_)) => "fetch_failed",
             Self::Fetch(FetchError::Tls(_)) => "tls_setup_failed",
+            Self::Fetch(FetchError::Proxy(_)) => "invalid_proxy",
             Self::Render(RenderError::InvalidSize { .. }) => "invalid_size",
             Self::Render(RenderError::TooSlow) => "too_slow",
             Self::Render(RenderError::Encode(_) | RenderError::Crashed) => "render_failed",

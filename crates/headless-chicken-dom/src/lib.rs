@@ -13,6 +13,8 @@
 //! ```
 
 mod changes;
+mod extract;
+mod markdown;
 mod mutate;
 mod select;
 mod serialize;
@@ -35,6 +37,7 @@ use crate::select::Selector;
 use crate::tree::{Data, Edge, Element, Tree};
 
 pub use changes::{Change, Geometry};
+pub use extract::{Metadata, Table};
 pub use mutate::NodeKind;
 pub use serialize::Limits;
 pub use tree::NodeId;

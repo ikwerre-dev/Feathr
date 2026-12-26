@@ -12,6 +12,7 @@
 
 mod cache;
 mod cookies;
+mod dial;
 mod gate;
 mod guard;
 mod live;
@@ -29,7 +30,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use http::header::{
     ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, COOKIE,
-    IF_MODIFIED_SINCE, IF_NONE_MATCH, LOCATION, ORIGIN, REFERER, SET_COOKIE, USER_AGENT,
+    IF_MODIFIED_SINCE, IF_NONE_MATCH, LOCATION, ORIGIN, PROXY_AUTHORIZATION, REFERER, SET_COOKIE,
+    USER_AGENT,
 };
 use http::{HeaderValue, Method, Request, StatusCode, Version};
 use http_body_util::{BodyExt, Full};
@@ -39,6 +41,8 @@ use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::{HttpConnector, capture_connection};
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 use url::Url;
+
+use dial::{Dial, Proxy};
 
 /// Default `User-Agent` header.
 pub const DEFAULT_USER_AGENT: &str = concat!("HeadlessChicken/", env!("CARGO_PKG_VERSION"));
@@ -72,8 +76,16 @@ pub struct FetchConfig {
     pub cache_bytes: usize,
     /// Refuse to connect to private, loopback, link-local and other
     /// non-public addresses, by name, by number or through a redirect. For
-    /// servers that open URLs for people outside the network.
+    /// servers that open URLs for people outside the network. Cannot be
+    /// combined with [`FetchConfig::proxy`], which looks up names itself.
     pub block_private: bool,
+    /// Send requests through this proxy: `http://`, `https://` or
+    /// `socks5://`, with `name:password@` if it asks for one. Requests to
+    /// this computer stay direct.
+    pub proxy: Option<String>,
+    /// Hosts, with their subdomains, that are reached without the proxy,
+    /// separated by commas.
+    pub no_proxy: String,
 }
 
 impl Default for FetchConfig {
@@ -86,6 +98,8 @@ impl Default for FetchConfig {
             max_redirects: 10,
             cache_bytes: 32 * 1024 * 1024,
             block_private: false,
+            proxy: None,
+            no_proxy: String::new(),
         }
     }
 }
@@ -125,6 +139,9 @@ pub enum FetchError {
     /// The response is not an HTML (or plain-text) document.
     #[error("response is not a document (content-type `{0}`)")]
     NotADocument(String),
+    /// The proxy cannot be used.
+    #[error("invalid proxy: {0}")]
+    Proxy(String),
     /// The TLS configuration could not be built.
     #[error("TLS setup failed: {0}")]
     Tls(String),
@@ -195,9 +212,10 @@ impl RawResponse {
 /// A reusable, connection-pooling HTTP client. Cheap to clone.
 #[derive(Clone)]
 pub struct Fetcher {
-    client: Client<HttpsConnector<HttpConnector<guard::Resolver>>, Full<Bytes>>,
+    client: Client<HttpsConnector<Dial>, Full<Bytes>>,
     /// For WebSockets, which need HTTP/1.1.
-    connector: HttpsConnector<HttpConnector<guard::Resolver>>,
+    connector: HttpsConnector<Dial>,
+    proxy: Option<Arc<Proxy>>,
     user_agent: HeaderValue,
     config: Arc<FetchConfig>,
     cache: Option<Arc<cache::HttpCache>>,
@@ -262,17 +280,34 @@ impl Fetcher {
         http.enforce_http(false);
         http.set_nodelay(true);
         http.set_connect_timeout(Some(config.connect_timeout));
+        let proxy = match &config.proxy {
+            Some(_) if config.block_private => {
+                return Err(FetchError::Proxy(
+                    "private addresses cannot be blocked behind a proxy".into(),
+                ));
+            }
+            Some(url) => Some(Arc::new(Proxy::new(url, &config.no_proxy)?)),
+            None => None,
+        };
+        let reach = || {
+            let reach = hyper_rustls::HttpsConnectorBuilder::new()
+                .with_tls_config(tls.clone())
+                .https_or_http()
+                .enable_http1()
+                .wrap_connector(http.clone());
+            proxy.clone().map(|proxy| (proxy, reach))
+        };
         let connector = hyper_rustls::HttpsConnectorBuilder::new()
             .with_tls_config(tls.clone())
             .https_or_http()
             .enable_http1()
-            .wrap_connector(http.clone());
+            .wrap_connector(Dial::new(http.clone(), reach(), true));
         let https = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_tls_config(tls)
+            .with_tls_config(tls.clone())
             .https_or_http()
             .enable_http1()
             .enable_http2()
-            .wrap_connector(http);
+            .wrap_connector(Dial::new(http.clone(), reach(), false));
         let client = Client::builder(TokioExecutor::new())
             .pool_idle_timeout(Duration::from_secs(30))
             .timer(TokioTimer::new())
@@ -284,6 +319,7 @@ impl Fetcher {
         Ok(Self {
             client,
             connector,
+            proxy,
             user_agent,
             config: Arc::new(config.clone()),
             cache: (config.cache_bytes > 0)
@@ -683,6 +719,9 @@ impl Fetcher {
             let mut builder = Request::builder()
                 .method(method.clone())
                 .uri(current.as_str());
+            if let Some(pass) = self.proxy.as_ref().and_then(|p| p.authorization(&current)) {
+                builder = builder.header(PROXY_AUTHORIZATION, pass);
+            }
             if let Some(body) = &payload {
                 // An explicit length: over HTTP/2 some servers read an
                 // empty body without one.

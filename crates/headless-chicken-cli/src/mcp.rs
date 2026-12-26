@@ -117,13 +117,17 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "browser_extract",
         action: "extract",
-        description: "Read data: elements matching CSS selectors, all links, and/or the visible text.",
+        description: "Read data from the page: Markdown (best for reading an article), visible text, elements matching CSS selectors, all links, tables, metadata and/or HTML.",
         schema: || {
             object(
                 json!({
                     "selectors": { "type": "array", "items": { "type": "string" } },
                     "links": { "type": "boolean" },
-                    "text": { "type": "boolean" }
+                    "text": { "type": "boolean" },
+                    "markdown": { "type": "boolean" },
+                    "tables": { "type": "boolean" },
+                    "metadata": { "type": "boolean" },
+                    "html": { "type": "boolean" }
                 }),
                 &[],
             )
@@ -132,7 +136,7 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "browser_screenshot",
         action: "screenshot",
-        description: "Render the page to a PNG image.",
+        description: "Render the page to an image.",
         schema: || {
             object(
                 json!({
@@ -141,7 +145,9 @@ const TOOLS: &[Tool] = &[
                     "scale": { "type": "number", "description": "Device pixels per CSS px, 0.25 to 4 (default 1); 2 is sharper" },
                     "zoom": { "type": "number", "description": "Page zoom, 0.25 to 4 (default 1)" },
                     "mobile": { "type": "boolean", "description": "Phone size, 390x844 at scale 2 unless given" },
-                    "full_page": { "type": "boolean", "description": "Capture the whole page" }
+                    "full_page": { "type": "boolean", "description": "Capture the whole page" },
+                    "format": { "enum": ["png", "jpeg"], "description": "Kind of image (default png); jpeg is smaller" },
+                    "quality": { "type": "integer", "description": "JPEG quality, 1 to 100 (default 80)" }
                 }),
                 &[],
             )
@@ -262,7 +268,7 @@ fn render(mut result: StepResult) -> Value {
     if let Some(png) = result.png.take() {
         content.push(json!({
             "type": "image",
-            "mimeType": "image/png",
+            "mimeType": if png.starts_with(&[0xFF, 0xD8]) { "image/jpeg" } else { "image/png" },
             "data": base64::engine::general_purpose::STANDARD.encode(png),
         }));
     }

@@ -9,8 +9,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use headless_chicken::{
-    Browser, BrowserConfig, Extract, FetchConfig, RenderOptions, ScreenshotOptions, Step,
-    StreamOptions, Wait, WaitUntil,
+    Browser, BrowserConfig, Extract, FetchConfig, Format, PageReport, Paper, PdfOptions,
+    PdfRequest, RenderOptions, ScreenshotOptions, Step, StreamOptions, Wait, WaitUntil,
 };
 
 // mimalloc: faster multi-threaded allocation and lower fragmentation than
@@ -55,13 +55,64 @@ enum Command {
         #[arg(short = 'j', long, default_value_t = 64)]
         concurrency: usize,
     },
-    /// Render a page to PNG (runs its JavaScript first).
+    /// Print a page's HTML as it is after its scripts ran.
+    Html(ReadArgs),
+    /// Print a page as Markdown: headings, lists, links, tables, code.
+    Markdown(ReadArgs),
+    /// Print a page's visible text.
+    Text(ReadArgs),
+    /// Print the address of every link, one per line.
+    Links(ReadArgs),
+    /// Run JavaScript in a page and print its value as JSON (promises are
+    /// awaited).
+    Eval {
+        /// URL to open.
+        url: String,
+        /// The script, or `@file.js`, or `-` for stdin.
+        script: String,
+        #[command(flatten)]
+        wait: WaitArgs,
+        #[command(flatten)]
+        net: NetArgs,
+    },
+    /// Save a page as a PDF document, with text that can be selected.
+    Pdf {
+        /// URL to save.
+        url: String,
+        /// Output file.
+        #[arg(short, long, default_value = "page.pdf")]
+        output: std::path::PathBuf,
+        /// Paper size.
+        #[arg(long, value_enum, default_value_t = PaperArg::A4)]
+        paper: PaperArg,
+        /// Turn the paper on its side.
+        #[arg(long)]
+        landscape: bool,
+        /// Empty space around the page, in millimetres.
+        #[arg(long, default_value_t = 10.0)]
+        margin: f64,
+        /// Lay the page out for a window this wide, in CSS pixels, and scale
+        /// it to fit [default: what fits the paper at full size].
+        #[arg(long)]
+        width: Option<u32>,
+        /// Don't run page JavaScript.
+        #[arg(long)]
+        no_js: bool,
+        #[command(flatten)]
+        wait: WaitArgs,
+        #[command(flatten)]
+        net: NetArgs,
+    },
+    /// Render a page to a PNG or JPEG picture (runs its JavaScript first).
     Screenshot {
         /// URL to render.
         url: String,
-        /// Output file.
+        /// Output file. One that ends in .jpg or .jpeg becomes a JPEG.
         #[arg(short, long, default_value = "screenshot.png")]
         output: std::path::PathBuf,
+        /// JPEG quality, 1 to 100.
+        #[arg(long, default_value_t = 80)]
+        quality: u8,
         /// Capture the whole page, not just the viewport.
         #[arg(long)]
         full_page: bool,
@@ -155,6 +206,11 @@ enum Command {
         /// Also serve the website in this directory, with the API under /api.
         #[arg(long, value_name = "DIR")]
         web_dir: Option<std::path::PathBuf>,
+        /// Only answer requests that send this as `Authorization: Bearer …`.
+        /// The variable HEADLESS_CHICKEN_TOKEN does the same without showing
+        /// it in the list of running programs.
+        #[arg(long)]
+        token: Option<String>,
     },
 }
 
@@ -169,11 +225,50 @@ struct ExtractArgs {
     /// Include the visible text.
     #[arg(long)]
     text: bool,
+    /// Include the HTML as it is after the page's scripts ran.
+    #[arg(long)]
+    html: bool,
+    /// Include the page as Markdown.
+    #[arg(long)]
+    markdown: bool,
+    /// Include every table as rows of text.
+    #[arg(long)]
+    tables: bool,
+    /// Include what the page says about itself: description, social media
+    /// cards, icons, structured data.
+    #[arg(long)]
+    metadata: bool,
     /// Don't run page JavaScript.
     #[arg(long)]
     no_js: bool,
     #[command(flatten)]
     wait: WaitArgs,
+}
+
+/// For commands that print one thing about a page.
+#[derive(Args)]
+struct ReadArgs {
+    /// URL to open.
+    url: String,
+    /// Write to this file instead of printing.
+    #[arg(short, long)]
+    output: Option<std::path::PathBuf>,
+    /// Don't run page JavaScript.
+    #[arg(long)]
+    no_js: bool,
+    #[command(flatten)]
+    wait: WaitArgs,
+    #[command(flatten)]
+    net: NetArgs,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum PaperArg {
+    A3,
+    A4,
+    A5,
+    Letter,
+    Legal,
 }
 
 /// The size of the picture and of the page in it.
@@ -269,6 +364,14 @@ struct NetArgs {
     /// them load faster.
     #[arg(long)]
     block_trackers: bool,
+    /// Send requests through this proxy: http://, https:// or socks5://,
+    /// with name:password@ if it asks for one.
+    #[arg(long, value_name = "URL")]
+    proxy: Option<String>,
+    /// Hosts to reach without the proxy, separated by commas; their
+    /// subdomains too.
+    #[arg(long, value_name = "HOSTS", default_value = "")]
+    no_proxy: String,
 }
 
 impl From<ExtractArgs> for Extract {
@@ -277,6 +380,10 @@ impl From<ExtractArgs> for Extract {
             selectors: a.selectors,
             links: a.links,
             text: a.text,
+            html: a.html,
+            markdown: a.markdown,
+            tables: a.tables,
+            metadata: a.metadata,
             js: a.no_js.then_some(false),
             block_trackers: None,
             wait: a.wait.into(),
@@ -291,6 +398,8 @@ fn browser(net: &NetArgs, concurrency: usize, long_lived: bool) -> Result<Browse
     let mut fetch = FetchConfig {
         timeout: Duration::from_secs(net.timeout),
         block_private: net.block_private,
+        proxy: net.proxy.clone(),
+        no_proxy: net.no_proxy.clone(),
         ..Default::default()
     };
     if let Some(ua) = &net.user_agent {
@@ -310,6 +419,35 @@ fn browser(net: &NetArgs, concurrency: usize, long_lived: bool) -> Result<Browse
     }
     config.fetch = fetch;
     Ok(Browser::new(config)?)
+}
+
+/// Opens a page and prints what `take` makes of its report.
+fn read(
+    args: ReadArgs,
+    wanted: Extract,
+    take: impl FnOnce(PageReport) -> Option<String>,
+) -> Result<()> {
+    let extract = Extract {
+        js: args.no_js.then_some(false),
+        wait: args.wait.into(),
+        ..wanted
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let report = rt.block_on(browser(&args.net, 1, false)?.report(&args.url, &extract))?;
+    rt.shutdown_background();
+    let mut text = take(report).unwrap_or_default();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    match args.output {
+        Some(path) => {
+            std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?
+        }
+        None => io::stdout().lock().write_all(text.as_bytes())?,
+    }
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -390,9 +528,113 @@ fn main() -> Result<()> {
                 std::process::exit(2);
             }
         }
+        Command::Html(args) => {
+            let html = Extract {
+                html: true,
+                ..Default::default()
+            };
+            read(args, html, |report| report.html)?;
+        }
+        Command::Markdown(args) => {
+            let markdown = Extract {
+                markdown: true,
+                ..Default::default()
+            };
+            read(args, markdown, |report| report.markdown)?;
+        }
+        Command::Text(args) => {
+            let text = Extract {
+                text: true,
+                ..Default::default()
+            };
+            read(args, text, |report| report.text)?;
+        }
+        Command::Links(args) => {
+            let links = Extract {
+                links: true,
+                ..Default::default()
+            };
+            read(args, links, |report| {
+                let links = report.links.unwrap_or_default();
+                Some(links.into_iter().map(|link| link.href + "\n").collect())
+            })?;
+        }
+        Command::Eval {
+            url,
+            script,
+            wait,
+            net,
+        } => {
+            let script = match script.strip_prefix('@') {
+                Some(path) => {
+                    std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?
+                }
+                None if script == "-" => io::read_to_string(io::stdin())?,
+                None => script,
+            };
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            let browser = browser(&net, 1, false)?;
+            let steps = vec![Step::Eval { script }];
+            let report = rt.block_on(browser.run(&url, &wait.into(), steps))?;
+            for step in &report.steps {
+                if let Some(error) = &step.error {
+                    bail!("{}", error.message);
+                }
+            }
+            let value = report.steps.into_iter().next_back().and_then(|s| s.value);
+            let mut out = io::stdout().lock();
+            serde_json::to_writer_pretty(&mut out, &value)?;
+            writeln!(out)?;
+        }
+        Command::Pdf {
+            url,
+            output,
+            paper,
+            landscape,
+            margin,
+            width,
+            no_js,
+            wait,
+            net,
+        } => {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            let request = PdfRequest {
+                render: PdfOptions {
+                    paper: match paper {
+                        PaperArg::A3 => Paper::A3,
+                        PaperArg::A4 => Paper::A4,
+                        PaperArg::A5 => Paper::A5,
+                        PaperArg::Letter => Paper::Letter,
+                        PaperArg::Legal => Paper::Legal,
+                    },
+                    landscape,
+                    margin,
+                    width,
+                    ..Default::default()
+                },
+                js: no_js.then_some(false),
+                block_trackers: None,
+                wait: wait.into(),
+            };
+            let made = rt.block_on(browser(&net, 1, false)?.pdf(&url, &request))?;
+            rt.shutdown_background();
+            std::fs::write(&output, &made.pdf)
+                .with_context(|| format!("writing {}", output.display()))?;
+            let mut out = io::stdout().lock();
+            serde_json::to_writer(
+                &mut out,
+                &serde_json::json!({ "output": output, "pdf": made }),
+            )?;
+            writeln!(out)?;
+        }
         Command::Screenshot {
             url,
             output,
+            quality,
             full_page,
             size,
             no_js,
@@ -406,6 +648,12 @@ fn main() -> Result<()> {
             let options = ScreenshotOptions {
                 render: RenderOptions {
                     full_page,
+                    format: match output.extension() {
+                        Some(e) if e.eq_ignore_ascii_case("jpg") => Format::Jpeg,
+                        Some(e) if e.eq_ignore_ascii_case("jpeg") => Format::Jpeg,
+                        _ => Format::Png,
+                    },
+                    quality,
                     ..size.into()
                 },
                 js: no_js.then_some(false),
@@ -479,6 +727,11 @@ fn main() -> Result<()> {
                 let Some(png) = result.png.take() else {
                     continue;
                 };
+                let kind = if png.starts_with(&[0xFF, 0xD8]) {
+                    "jpg"
+                } else {
+                    "png"
+                };
                 // Result 0 is the opening `goto`; step `index` is steps[index - 1].
                 let named = index
                     .checked_sub(1)
@@ -488,7 +741,7 @@ fn main() -> Result<()> {
                         _ => None,
                     });
                 let path = named.map_or_else(
-                    || out_dir.join(format!("step-{index}.png")),
+                    || out_dir.join(format!("step-{index}.{kind}")),
                     std::path::PathBuf::from,
                 );
                 std::fs::write(&path, png)
@@ -528,7 +781,11 @@ fn main() -> Result<()> {
             trust_proxy,
             client_ip_header,
             web_dir,
+            token,
         } => {
+            let token = token
+                .or_else(|| std::env::var("HEADLESS_CHICKEN_TOKEN").ok())
+                .filter(|token| !token.is_empty());
             let client_ip_header = client_ip_header
                 .map(|name| name.parse().context("--client-ip-header"))
                 .transpose()?;
@@ -544,6 +801,7 @@ fn main() -> Result<()> {
                     trust_proxy,
                     client_ip_header,
                     web_dir,
+                    token,
                 },
             ))
             .with_context(|| format!("serving on {addr}"))?;

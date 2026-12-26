@@ -16,7 +16,8 @@ use crate::Error;
 use crate::loader::{BatchFetcher, NetLoader, Preloads};
 use crate::page_cache::PageContent;
 use crate::report::{
-    Extract, PageReport, PlanMatch, ScreenshotOptions, ScreenshotResult, ScreenshotTimings, Timings,
+    Extract, PageReport, PdfRequest, PdfResult, PlanMatch, ScreenshotOptions, ScreenshotResult,
+    ScreenshotTimings, Timings,
 };
 use crate::stop::Leash;
 
@@ -464,6 +465,50 @@ impl Browser {
         Ok(report)
     }
 
+    /// Opens `url` and writes it as a PDF document.
+    pub async fn pdf(&self, url: &str, request: &PdfRequest) -> Result<PdfResult, Error> {
+        let started = Instant::now();
+        let browser = self.with_trackers_blocked(request.block_trackers);
+        let mut preloads = Preloads::new(browser.file_fetcher(), Handle::current());
+        let page = browser
+            .open_inner(
+                url,
+                request.js.unwrap_or(self.inner.javascript),
+                &request.wait,
+                Some(&mut preloads),
+            )
+            .await?;
+        self.enter(Stage::Drawing);
+        let html = crate::loader::render_html(&page.content.document);
+        let base = page.final_url.clone();
+        let options = request.render.clone();
+        let leash = Leash::new();
+        let fetcher = BatchFetcher {
+            preloads: std::sync::Mutex::new(preloads),
+            patience: self.inner.js.request_patience,
+            stop: leash.stop(),
+        };
+        let slot = Arc::clone(&self.inner.render_limiter).acquire_owned().await;
+        let made = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            headless_chicken_render::pdf(&html, Some(&base), &fetcher, &options)
+        })
+        .await
+        .unwrap_or_else(|err| std::panic::resume_unwind(err.into_panic()))?;
+        Ok(PdfResult {
+            url: page.url.clone(),
+            final_url: page.final_url.to_string(),
+            status: page.status,
+            title: page.content.document.title(),
+            pages: made.pages,
+            resources_loaded: made.resources_loaded,
+            resources_failed: made.resources_failed,
+            bytes: made.bytes.len(),
+            total_ms: ms(started.elapsed()),
+            pdf: made.bytes,
+        })
+    }
+
     /// Reports on many pages concurrently (bounded by `max_concurrency`).
     /// Results are returned in the same order as `urls`.
     pub async fn report_many(
@@ -638,6 +683,10 @@ impl Browser {
             matches,
             links: extract.links.then(|| doc.links()),
             text: extract.text.then(|| doc.text()),
+            html: extract.html.then(|| doc.to_html()),
+            markdown: extract.markdown.then(|| doc.to_markdown()),
+            tables: extract.tables.then(|| doc.tables()),
+            metadata: extract.metadata.then(|| doc.metadata()),
             plan,
             js: page.content.js.clone(),
             cached: page.cached,

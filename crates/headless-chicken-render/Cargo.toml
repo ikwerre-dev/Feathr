@@ -19,6 +19,7 @@ blitz-traits = "0.3.0-beta.7"
 bytes.workspace = true
 data-url.workspace = true
 euclid = "0.22"
+flate2 = "1.1"
 headless-chicken-dom.workspace = true
 kurbo = "0.13.1"
 peniko = "0.6.1"
@@ -26,6 +27,7 @@ parley = { version = "0.14.0", default-features = false, features = ["std"] }
 image = { version = "0.25.9", default-features = false, features = ["jpeg", "webp"] }
 png = "0.18"
 serde.workspace = true
+skrifa = "0.50.0"
 stylo = "0.25.0"
 thiserror.workspace = true
 url.workspace = true
