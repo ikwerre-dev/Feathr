@@ -193,7 +193,7 @@ the page's scripts have already run.
 #### Ads and trackers
 
 `--block-trackers` skips files from about 90 well-known hosts that only serve
-ads or watch visitors, which makes many pages load faster. It is off unless you
+ads or watch visitors, so pages that use them load faster. It is off unless you
 ask, because a few pages wait for those files. API requests to `open`, `batch`,
 `screenshot` and `stream` can set `"block_trackers": true` themselves.
 

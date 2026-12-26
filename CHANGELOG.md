@@ -19,6 +19,8 @@ All notable changes to this project are documented here. The format follows
   sixty classes that pages test for, such as `DocumentType` and `NodeList`.
 - Skipping files from about 90 well-known ad and tracking hosts, which makes
   many pages load faster: `--block-trackers` for the program and the server,
+- Skipping files from about 90 well-known ad and tracking hosts, so pages
+  that use them load faster: `--block-trackers` for the program and the server,
   `BrowserConfig::block_trackers`, or `block_trackers` in a request. Off by
   default.
 - Progress: `/v1/open` and `/v1/screenshot` answer line by line when asked for
