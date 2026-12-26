@@ -1,5 +1,7 @@
 //! Cooperative shutdown signaling for the HTTP server, streams, and background tasks.
 
+use std::future::Future;
+
 use tokio::sync::watch;
 
 /// Broadcasts shutdown to active streams and background tasks.
@@ -75,34 +77,203 @@ impl ShutdownSignal {
     }
 }
 
-/// Resolves when the process receives `SIGINT` or, on Unix, `SIGTERM`.
-pub(crate) async fn os_signal() {
-    let interrupt = async {
-        if let Err(signal_error) = tokio::signal::ctrl_c().await {
-            tracing::warn!(error = %signal_error, "failed to listen for SIGINT");
+/// Two-stage shutdown trigger: first initiates graceful drain, second forces immediate exit.
+pub(crate) trait ShutdownTrigger: Send {
+    /// Resolves when graceful shutdown should begin.
+    fn wait_graceful(&mut self) -> impl Future<Output = ()> + Send;
+
+    /// Resolves if the grace period should be cut short and the server stopped immediately.
+    fn wait_force(&mut self) -> impl Future<Output = ()> + Send;
+}
+
+/// Single-stage trigger used by [`crate::serve_with_shutdown`]: graceful shutdown
+/// begins when the caller's future resolves, with no second force signal.
+pub(crate) struct SingleShutdown<F>(Option<F>);
+
+impl<F> SingleShutdown<F> {
+    pub(crate) const fn new(shutdown: F) -> Self {
+        Self(Some(shutdown))
+    }
+}
+
+impl<F> ShutdownTrigger for SingleShutdown<F>
+where
+    F: Future<Output = ()> + Send,
+{
+    async fn wait_graceful(&mut self) {
+        if let Some(future) = self.0.take() {
+            future.await;
+        }
+    }
+
+    async fn wait_force(&mut self) {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Two-stage trigger with independent graceful and force futures for deterministic tests.
+#[cfg(test)]
+pub(crate) struct TwoStageShutdown<G, F> {
+    graceful: Option<G>,
+    force: Option<F>,
+}
+
+#[cfg(test)]
+impl<G, F> TwoStageShutdown<G, F> {
+    pub(crate) const fn new(graceful: G, force: F) -> Self {
+        Self {
+            graceful: Some(graceful),
+            force: Some(force),
+        }
+    }
+}
+
+#[cfg(test)]
+impl<G, F> ShutdownTrigger for TwoStageShutdown<G, F>
+where
+    G: Future<Output = ()> + Send,
+    F: Future<Output = ()> + Send,
+{
+    async fn wait_graceful(&mut self) {
+        if let Some(future) = self.graceful.take() {
+            future.await;
+        }
+    }
+
+    async fn wait_force(&mut self) {
+        match self.force.take() {
+            Some(future) => future.await,
+            None => std::future::pending().await,
+        }
+    }
+}
+
+/// Persistent OS signal listener registered once up front so no signal is missed
+/// between the first delivery (graceful shutdown) and a second delivery (immediate stop).
+#[cfg(unix)]
+pub(crate) struct OsSignals {
+    interrupt: Option<tokio::signal::unix::Signal>,
+    terminate: Option<tokio::signal::unix::Signal>,
+}
+
+#[cfg(unix)]
+impl OsSignals {
+    /// Registers listeners for `SIGINT` and `SIGTERM`.
+    pub(crate) fn new() -> Self {
+        let interrupt =
+            register_unix_signal(tokio::signal::unix::SignalKind::interrupt(), "SIGINT");
+        let terminate =
+            register_unix_signal(tokio::signal::unix::SignalKind::terminate(), "SIGTERM");
+        Self {
+            interrupt,
+            terminate,
+        }
+    }
+
+    async fn next_signal(&mut self) -> &'static str {
+        tokio::select! {
+            () = wait_unix_signal(self.interrupt.as_mut()) => "SIGINT",
+            () = wait_unix_signal(self.terminate.as_mut()) => "SIGTERM",
+        }
+    }
+}
+
+#[cfg(unix)]
+fn register_unix_signal(
+    kind: tokio::signal::unix::SignalKind,
+    signal_name: &'static str,
+) -> Option<tokio::signal::unix::Signal> {
+    match tokio::signal::unix::signal(kind) {
+        Ok(signal_stream) => Some(signal_stream),
+        Err(signal_error) => {
+            tracing::warn!(
+                signal = signal_name,
+                error = %signal_error,
+                "failed to listen for signal"
+            );
+            None
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn wait_unix_signal(signal_stream: Option<&mut tokio::signal::unix::Signal>) {
+    let Some(stream) = signal_stream else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    if stream.recv().await.is_none() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Persistent OS signal listener for Windows `Ctrl+C` events.
+#[cfg(windows)]
+pub(crate) struct OsSignals {
+    ctrl_c: Option<tokio::signal::windows::CtrlC>,
+}
+
+#[cfg(windows)]
+impl OsSignals {
+    /// Registers a listener for `SIGINT` (`Ctrl+C`).
+    pub(crate) fn new() -> Self {
+        let ctrl_c = match tokio::signal::windows::ctrl_c() {
+            Ok(signal_stream) => Some(signal_stream),
+            Err(signal_error) => {
+                tracing::warn!(
+                    signal = "SIGINT",
+                    error = %signal_error,
+                    "failed to listen for signal"
+                );
+                None
+            }
+        };
+        Self { ctrl_c }
+    }
+
+    async fn next_signal(&mut self) -> &'static str {
+        let Some(stream) = self.ctrl_c.as_mut() else {
+            std::future::pending::<()>().await;
+            return "SIGINT";
+        };
+        if stream.recv().await.is_none() {
             std::future::pending::<()>().await;
         }
-    };
+        "SIGINT"
+    }
+}
 
-    #[cfg(unix)]
-    let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut signal_stream) => {
-                signal_stream.recv().await;
-            }
-            Err(signal_error) => {
-                tracing::warn!(error = %signal_error, "failed to listen for SIGTERM");
-                std::future::pending::<()>().await;
-            }
-        }
-    };
+/// Fallback OS signal listener for targets without Unix or Windows signals.
+#[cfg(not(any(unix, windows)))]
+pub(crate) struct OsSignals;
 
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
+#[cfg(not(any(unix, windows)))]
+impl OsSignals {
+    pub(crate) const fn new() -> Self {
+        Self
+    }
 
-    tokio::select! {
-        () = interrupt => tracing::info!("received SIGINT; starting graceful shutdown"),
-        () = terminate => tracing::info!("received SIGTERM; starting graceful shutdown"),
+    async fn next_signal(&mut self) -> &'static str {
+        std::future::pending::<()>().await;
+        "SIGINT"
+    }
+}
+
+impl ShutdownTrigger for OsSignals {
+    async fn wait_graceful(&mut self) {
+        let signal_name = self.next_signal().await;
+        tracing::info!(
+            signal = signal_name,
+            "received signal; starting graceful shutdown"
+        );
+    }
+
+    async fn wait_force(&mut self) {
+        let signal_name = self.next_signal().await;
+        tracing::warn!(
+            signal = signal_name,
+            "received second signal; stopping immediately"
+        );
     }
 }
 

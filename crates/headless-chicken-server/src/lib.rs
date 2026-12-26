@@ -62,13 +62,17 @@ use limit::{ClientAddr, Limiter, StreamSlot};
 use plans::{ClientPlans, MAX_PLAN_BYTES};
 pub use sessions::{MAX_SESSIONS, SESSION_IDLE, SESSIONS_PER_CLIENT};
 use sessions::{REAP_INTERVAL, Sessions, session_not_found, spawn_reaper};
-use shutdown::{ShutdownCoordinator, ShutdownSignal, os_signal};
+use shutdown::{OsSignals, ShutdownCoordinator, ShutdownSignal, ShutdownTrigger, SingleShutdown};
 
 /// Largest number of URLs accepted by one `/v1/batch` request.
 pub const MAX_BATCH: usize = 1000;
 
 /// Most live views at once.
 pub const MAX_STREAMS: usize = 8;
+
+/// Longest wait for in-flight requests to finish after a shutdown signal
+/// before stopping anyway and clearing open sessions.
+pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Longest wait to flush a stream's closing boundary after shutdown begins.
 const STREAM_CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
@@ -144,8 +148,9 @@ fn build_router(
     app.layer(from_fn(guard::headers))
 }
 
-/// Serves the API until `SIGINT` or `SIGTERM` is received, then drains
-/// active requests, closes live streams, and ends open sessions.
+/// Serves the API until `SIGINT` or `SIGTERM` is received, then drains active
+/// requests for up to [`SHUTDOWN_TIMEOUT`], closes live streams, and ends open
+/// sessions. A second `SIGINT` or `SIGTERM` stops the server immediately.
 ///
 /// On a loopback address it only answers requests for `localhost` or the
 /// address itself, unless the options say that a proxy is in front.
@@ -158,11 +163,22 @@ pub async fn serve(
     browser: Browser,
     options: ServerOptions,
 ) -> std::io::Result<()> {
-    serve_with_shutdown(addr, browser, options, os_signal()).await
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let signals = OsSignals::new();
+    serve_listener(
+        listener,
+        browser,
+        options,
+        Arc::default(),
+        REAP_INTERVAL,
+        SHUTDOWN_TIMEOUT,
+        signals,
+    )
+    .await
 }
 
-/// Serves the API until `shutdown` resolves, then drains active requests,
-/// closes live streams, and ends open sessions.
+/// Serves the API until `shutdown` resolves, then drains active requests for
+/// up to [`SHUTDOWN_TIMEOUT`], closes live streams, and ends open sessions.
 ///
 /// On a loopback address it only answers requests for `localhost` or the
 /// address itself, unless the options say that a proxy is in front.
@@ -186,21 +202,23 @@ where
         options,
         Arc::default(),
         REAP_INTERVAL,
-        shutdown,
+        SHUTDOWN_TIMEOUT,
+        SingleShutdown::new(shutdown),
     )
     .await
 }
 
-pub(crate) async fn serve_listener<F>(
+pub(crate) async fn serve_listener<T>(
     listener: tokio::net::TcpListener,
     browser: Browser,
     options: ServerOptions,
     sessions: Arc<Sessions>,
     reap_interval: Duration,
-    shutdown: F,
+    shutdown_timeout: Duration,
+    trigger: T,
 ) -> std::io::Result<()>
 where
-    F: Future<Output = ()> + Send + 'static,
+    T: ShutdownTrigger,
 {
     let bound_addr = listener.local_addr()?;
     tracing::info!(addr = %bound_addr, "headless-chicken API listening");
@@ -220,20 +238,55 @@ where
         reap_interval,
         coordinator.signal(),
     );
-    let axum_shutdown = async move {
-        shutdown.await;
-        coordinator.trigger();
-    };
-    let serve_result = axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(axum_shutdown)
-    .await;
+    let serve_result =
+        run_until_shutdown(listener, app, &coordinator, shutdown_timeout, trigger).await;
+    coordinator.trigger();
     let _ = reaper.await;
     let drained_sessions = sessions.clear();
     tracing::info!(drained_sessions, "headless-chicken API stopped");
     serve_result
+}
+
+async fn run_until_shutdown<T>(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    coordinator: &ShutdownCoordinator,
+    shutdown_timeout: Duration,
+    mut trigger: T,
+) -> std::io::Result<()>
+where
+    T: ShutdownTrigger,
+{
+    let mut axum_signal = coordinator.signal();
+    let mut serve_future = std::pin::pin!(
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            axum_signal.wait().await;
+        })
+        .into_future()
+    );
+
+    tokio::select! {
+        serve_result = &mut serve_future => return serve_result,
+        () = trigger.wait_graceful() => {}
+    }
+    coordinator.trigger();
+
+    tokio::select! {
+        biased;
+        serve_result = &mut serve_future => serve_result,
+        () = trigger.wait_force() => Ok(()),
+        () = tokio::time::sleep(shutdown_timeout) => {
+            tracing::warn!(
+                timeout_secs = shutdown_timeout.as_secs_f64(),
+                "graceful shutdown timed out; stopping with active connections"
+            );
+            Ok(())
+        }
+    }
 }
 
 /// Request body for `/v1/open`.
@@ -341,6 +394,17 @@ impl IntoResponse for ApiError {
             response.headers_mut().insert(RETRY_AFTER, seconds.into());
         }
         response
+    }
+}
+
+fn shutting_down() -> ApiError {
+    ApiError {
+        retry_after: Some(1),
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        body: ApiErrorBody {
+            code: "shutting_down",
+            message: "server is shutting down".into(),
+        },
     }
 }
 
@@ -462,32 +526,45 @@ pub struct StreamRequest {
 ///
 /// A `POST` like the rest of the API, although browsers could show a `GET`
 /// in an `<img>`: then so could any website, making this server open pages.
-fn shutting_down() -> ApiError {
-    ApiError {
-        retry_after: Some(1),
-        status: StatusCode::SERVICE_UNAVAILABLE,
-        body: ApiErrorBody {
-            code: "shutting_down",
-            message: "server is shutting down".into(),
-        },
+async fn stream(
+    State(state): State<AppState>,
+    Extension(client): Extension<ClientAddr>,
+    Json(request): Json<StreamRequest>,
+) -> Result<Response, ApiError> {
+    if state.shutdown.is_triggered() {
+        return Err(shutting_down());
     }
-}
-
-fn encode_stream_part(frame: &Frame) -> Bytes {
-    let frame_metadata = serde_json::to_string(frame).unwrap_or_default();
-    // Header values are ASCII; titles may not be.
-    let ascii_metadata: String = frame_metadata
-        .chars()
-        .map(|character| if character.is_ascii() { character } else { '?' })
-        .collect();
-    let mut part = format!(
-        "--frame\r\ncontent-type: image/png\r\ncontent-length: {}\r\nx-headless-chicken-frame: {ascii_metadata}\r\n\r\n",
-        frame.png.len()
-    )
-    .into_bytes();
-    part.extend_from_slice(&frame.png);
-    part.extend_from_slice(b"\r\n");
-    part.into()
+    let permit = Arc::clone(&state.streams)
+        .try_acquire_owned()
+        .map_err(|_| ApiError {
+            retry_after: None,
+            status: StatusCode::TOO_MANY_REQUESTS,
+            body: ApiErrorBody {
+                code: "too_many_streams",
+                message: format!("at most {MAX_STREAMS} streams; end one first"),
+            },
+        })?;
+    let slot = state.limiter.start_stream(client)?;
+    let frames = state.browser.stream(&request.url, &request.options).await?;
+    let (sender, body) = Channel::<Bytes, std::convert::Infallible>::new(1);
+    let live_left = slot.watch(Duration::ZERO);
+    tokio::spawn(forward_stream_frames(
+        frames,
+        sender,
+        slot,
+        permit,
+        state.shutdown.clone(),
+    ));
+    let headers = [
+        (CONTENT_TYPE, "multipart/x-mixed-replace; boundary=frame"),
+        (CACHE_CONTROL, "no-store"),
+    ];
+    let mut response = (headers, axum::body::Body::new(body)).into_response();
+    if let Some(left) = live_left {
+        let left = left.as_secs().into();
+        response.headers_mut().insert("x-live-remaining", left);
+    }
+    Ok(response)
 }
 
 async fn forward_stream_frames(
@@ -535,45 +612,21 @@ async fn forward_stream_frames(
     .await;
 }
 
-async fn stream(
-    State(state): State<AppState>,
-    Extension(client): Extension<ClientAddr>,
-    Json(request): Json<StreamRequest>,
-) -> Result<Response, ApiError> {
-    if state.shutdown.is_triggered() {
-        return Err(shutting_down());
-    }
-    let permit = Arc::clone(&state.streams)
-        .try_acquire_owned()
-        .map_err(|_| ApiError {
-            retry_after: None,
-            status: StatusCode::TOO_MANY_REQUESTS,
-            body: ApiErrorBody {
-                code: "too_many_streams",
-                message: format!("at most {MAX_STREAMS} streams; end one first"),
-            },
-        })?;
-    let slot = state.limiter.start_stream(client)?;
-    let frames = state.browser.stream(&request.url, &request.options).await?;
-    let (sender, body) = Channel::<Bytes, std::convert::Infallible>::new(1);
-    let live_left = slot.watch(Duration::ZERO);
-    tokio::spawn(forward_stream_frames(
-        frames,
-        sender,
-        slot,
-        permit,
-        state.shutdown.clone(),
-    ));
-    let headers = [
-        (CONTENT_TYPE, "multipart/x-mixed-replace; boundary=frame"),
-        (CACHE_CONTROL, "no-store"),
-    ];
-    let mut response = (headers, axum::body::Body::new(body)).into_response();
-    if let Some(left) = live_left {
-        let left = left.as_secs().into();
-        response.headers_mut().insert("x-live-remaining", left);
-    }
-    Ok(response)
+fn encode_stream_part(frame: &Frame) -> Bytes {
+    let frame_metadata = serde_json::to_string(frame).unwrap_or_default();
+    // Header values are ASCII; titles may not be.
+    let ascii_metadata: String = frame_metadata
+        .chars()
+        .map(|character| if character.is_ascii() { character } else { '?' })
+        .collect();
+    let mut part = format!(
+        "--frame\r\ncontent-type: image/png\r\ncontent-length: {}\r\nx-headless-chicken-frame: {ascii_metadata}\r\n\r\n",
+        frame.png.len()
+    )
+    .into_bytes();
+    part.extend_from_slice(&frame.png);
+    part.extend_from_slice(b"\r\n");
+    part.into()
 }
 
 /// Request body for `/v1/run`.
