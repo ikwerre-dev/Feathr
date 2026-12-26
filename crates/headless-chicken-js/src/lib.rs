@@ -56,6 +56,12 @@ const CLASSIC_TYPES: &[&str] = &[
 ///
 /// Called synchronously from the JavaScript thread.
 pub trait ResourceLoader {
+    /// Whether `load` would answer without waiting for a download that was
+    /// started before.
+    fn is_here(&self, _url: &Url) -> bool {
+        true
+    }
+
     /// Fetches `url` and returns its status and body as text.
     fn load(&mut self, url: &Url) -> Result<(u16, String), String>;
 

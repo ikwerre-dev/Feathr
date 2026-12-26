@@ -20,6 +20,9 @@ use crate::{
 /// Timers run before the page's owner gets a turn again.
 const TIMERS_PER_TURN: usize = 200;
 
+/// How often to look whether the document's next script has arrived.
+const SCRIPT_POLL: Duration = Duration::from_millis(4);
+
 /// How often a page gets a fresh allowance of downloads.
 const RENEWAL: Duration = Duration::from_secs(1);
 
@@ -244,8 +247,8 @@ impl JsPage {
     }
 
     /// Lets the page run what is due: its next script, timers, answers from
-    /// the network, promise jobs. Never waits for more than a script that
-    /// the document needs next.
+    /// the network, promise jobs. Never waits for more than what a script
+    /// itself waits for, such as the modules it imports.
     pub fn turn(&mut self) {
         let Some(inspection) = &self.inspection else {
             return;
@@ -258,6 +261,7 @@ impl JsPage {
                 self.call(&ctx, inspection, "begin");
                 self.catch_up(&ctx);
             }
+            Stage::Scripts if !self.next_script_is_here(inspection) => {}
             Stage::Scripts => {
                 let next = inspection.scripts.borrow_mut().pop_front();
                 match next {
@@ -293,8 +297,11 @@ impl JsPage {
         let Some(inspection) = &self.inspection else {
             return;
         };
+        let late =
+            inspection.stage.get() == Stage::Scripts && !self.next_script_is_here(inspection);
+        let most = if late { most.min(SCRIPT_POLL) } else { most };
         let mut st = self.state.borrow_mut();
-        if inspection.stage.get() != Stage::Loaded
+        if (inspection.stage.get() != Stage::Loaded && !late)
             || !st.fetched.is_empty()
             || !st.pending_scripts.is_empty()
             || st.realms_wanted > 0
@@ -322,6 +329,15 @@ impl JsPage {
     /// Call this before taking a picture of it.
     pub fn show_forms(&mut self) {
         self.sync();
+    }
+
+    /// False while the script the document needs next is on its way.
+    /// Commands and timers go on meanwhile.
+    fn next_script_is_here(&self, inspection: &Inspection) -> bool {
+        let scripts = inspection.scripts.borrow();
+        let st = self.state.borrow();
+        let url = scripts.front().and_then(|id| script_url(&st.doc, *id));
+        url.is_none_or(|url| st.loader.is_here(&url))
     }
 
     fn begin_turn(&self, inspection: &Inspection) {
@@ -563,5 +579,45 @@ mod tests {
             json!({ "expression": "document.body.innerText" }),
         );
         assert_eq!(text["result"]["value"], "new!");
+    }
+
+    #[test]
+    fn xpath_finds_nodes_and_values() {
+        let (mut page, heard) = page(
+            "<ul><li class=a>one</li><li>two <b>2</b></li><li class=a>3</li></ul><p id=p>x</p>",
+        );
+        for (path, wanted) in [
+            ("//li[@class='a'][2]", "3"),
+            ("(//li)[last() - 1]/b", "2"),
+            ("//li[contains(., 'tw')]/following-sibling::li", "3"),
+            ("//b/ancestor::ul/li[position() < 2]", "one"),
+            ("id('p') | //b", "2"),
+            ("//li[not(@class)]/preceding::*[1]", "one"),
+            ("//p[normalize-space(text()) = 'x' and @id]/..//p", "x"),
+            ("//*[starts-with(name(), 'l') and * ]", "two 2"),
+        ] {
+            let source = format!(
+                "document.evaluate({path:?}, document, null, 9).singleNodeValue?.textContent"
+            );
+            let found = evaluate(&mut page, &heard, json!({ "expression": source }));
+            assert_eq!(found["result"]["value"], wanted, "{path} {found}");
+        }
+        for (expression, wanted) in [
+            ("count(//li) * 2 - 1 = 5", json!(true)),
+            ("7 mod 4 + 6 div 4", json!(4.5)),
+            ("substring('12345', 2, 3)", json!("234")),
+        ] {
+            let source = format!(
+                "(r => [r.numberValue, r.stringValue, r.booleanValue][r.resultType - 1])\
+                 (document.evaluate({expression:?}, document))"
+            );
+            let found = evaluate(&mut page, &heard, json!({ "expression": source }));
+            assert_eq!(found["result"]["value"], wanted, "{expression}");
+        }
+        for bad in ["//li[", "nope()", "a b", "", "@@a"] {
+            let source = format!("document.evaluate({bad:?}, document)");
+            let failed = evaluate(&mut page, &heard, json!({ "expression": source }));
+            assert!(failed["exceptionDetails"].is_object(), "{bad}");
+        }
     }
 }

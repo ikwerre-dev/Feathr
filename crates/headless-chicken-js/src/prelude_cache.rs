@@ -49,6 +49,8 @@ pub(crate) enum Chunk {
     Realm,
     /// Commands of developer tools (`inspector.js`).
     Inspector,
+    /// `document.evaluate` for developer tools (`xpath.js`).
+    XPath,
 }
 
 impl Chunk {
@@ -67,6 +69,7 @@ impl Chunk {
             "webgl" => Some(Self::Webgl),
             "realm" => Some(Self::Realm),
             "inspector" => Some(Self::Inspector),
+            "xpath" => Some(Self::XPath),
             _ => None,
         }
     }
@@ -86,6 +89,7 @@ impl Chunk {
             Self::Webgl => "headless-chicken:webgl",
             Self::Realm => "headless-chicken:realm",
             Self::Inspector => "headless-chicken:inspector",
+            Self::XPath => "headless-chicken:xpath",
         }
     }
 
@@ -104,11 +108,12 @@ impl Chunk {
             Self::Webgl => include_str!("webgl.js"),
             Self::Realm => include_str!("realm.js"),
             Self::Inspector => include_str!("inspector.js"),
+            Self::XPath => include_str!("xpath.js"),
         }
     }
 
     fn cache(self) -> &'static OnceLock<Option<Vec<u8>>> {
-        static CACHES: [OnceLock<Option<Vec<u8>>>; 13] = [const { OnceLock::new() }; 13];
+        static CACHES: [OnceLock<Option<Vec<u8>>>; 14] = [const { OnceLock::new() }; 14];
         &CACHES[self as usize]
     }
 }

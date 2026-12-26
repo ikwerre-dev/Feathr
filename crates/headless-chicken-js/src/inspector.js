@@ -164,11 +164,15 @@ __headless_chicken_withInternals((I) => {
 
   // What scripts evaluated in a child frame find under the names of the
   // global object.
+  const INSIDE = "(function () { with (arguments[0]) { return eval(arguments[1]); } })";
   function scopeOf(frame) {
     const own = frame.state.window;
+    // Scripts also use `eval` as a function of the window.
+    if (!frame.scope) own.eval = (source) => (typeof source === "string" ? F.run(INSIDE, "")(frame.scope, source) : source);
     const themselves = new Set(["window", "self", "globalThis", "frames"]);
     return (frame.scope ??= new Proxy(own, {
-      has: (target, key) => typeof key === "string" && (themselves.has(key) || key in target),
+      // The `eval` of the language is the one that sees this scope.
+      has: (target, key) => typeof key === "string" && key !== "eval" && (themselves.has(key) || key in target),
       get: (target, key) => (key === Symbol.unscopables ? undefined : themselves.has(key) ? own : target[key]),
     }));
   }
@@ -303,11 +307,12 @@ __headless_chicken_withInternals((I) => {
     const callFrames = [];
     for (const line of text.split("\n")) {
       const at = /^\s*at (?:(.*?) \()?(.*?)(?::(\d+))?(?::(\d+))?\)?$/.exec(line);
-      if (!at || at[2] === "native" || callFrames.length >= 50) continue;
+      // Clients count one frame for each line that starts like this.
+      if (!at || callFrames.length >= 50) continue;
       callFrames.push({
         functionName: !at[1] || at[1] === "<anonymous>" || at[1] === "<eval>" ? "" : at[1],
         scriptId: "0",
-        url: at[2],
+        url: at[2] === "native" ? "" : at[2],
         lineNumber: Math.max(0, (at[3] ?? 1) - 1),
         columnNumber: Math.max(0, (at[4] ?? 1) - 1),
       });
@@ -347,8 +352,7 @@ __headless_chicken_withInternals((I) => {
     const name = SOURCE_URL.exec(source.slice(-2000))?.[1] ?? "";
     if (context.frame === main) return F.run(source, name);
     // A direct `eval` sees the names around it.
-    const inside = F.run("(function () { with (arguments[0]) { return eval(arguments[1]); } })", name);
-    return inside(scopeOf(context.frame), source);
+    return F.run(INSIDE, name)(scopeOf(context.frame), source);
   }
   const respond = (id, result) => {
     let json;
@@ -1003,6 +1007,7 @@ __headless_chicken_withInternals((I) => {
     lifecycle(main, "init");
     I.activeElement()?.blur();
     ranges.length = 0;
+    window.scrollTo(0, 0);
     const next = I.detachedDocument(html);
     document.replaceChildren(...[...next.childNodes].filter((n) => n.nodeType === 1 || n.nodeType === 8));
     F.queueScripts();
@@ -1177,6 +1182,14 @@ __headless_chicken_withInternals((I) => {
         return I.nodeList(this.multiple ? [...options].filter((o) => o.selected) : options[selectedIndex] ? [options[selectedIndex]] : []);
       });
     }
+    const option = document.createElement("option").constructor.prototype;
+    if (!("label" in option)) {
+      define(option, "label", function () {
+        return this.getAttribute("label") ?? (this.localName === "option" ? this.text ?? words(this.textContent) : undefined);
+      }, function (label) {
+        this.setAttribute("label", label);
+      });
+    }
     if (!("isContentEditable" in HTMLElement.prototype)) define(HTMLElement.prototype, "isContentEditable", function () { return !!host(this); });
     const ownerDocument = getOwnPropertyDescriptor(Node.prototype, "ownerDocument").get;
     define(Node.prototype, "ownerDocument", function () {
@@ -1200,6 +1213,10 @@ __headless_chicken_withInternals((I) => {
     method(window, "getSelection", () => selection);
     method(document, "getSelection", () => selection);
     method(window, "IntersectionObserver", IntersectionObserver);
+    if (!document.evaluate) {
+      method(document, "evaluate", (...args) => chunk("xpath").evaluate(...args));
+      defineProperty(window, "XPathResult", { get: () => chunk("xpath").XPathResult, configurable: true, enumerable: false });
+    }
     if (!window.visualViewport) {
       const view = new I.EventTarget();
       for (const [name, get] of Object.entries({ width: () => window.innerWidth, height: () => window.innerHeight, pageLeft: () => window.scrollX, pageTop: () => window.scrollY, offsetLeft: () => 0, offsetTop: () => 0, scale: () => 1 })) define(view, name, get);
@@ -1285,6 +1302,22 @@ __headless_chicken_withInternals((I) => {
     method(own, "go", (delta = 0) => note("go", { delta: Number(delta) || 0 }));
     window.addEventListener("hashchange", () => (heardHash = true));
   }
+  // `localStorage.name` stands for `localStorage.getItem("name")`.
+  const named = (area) =>
+    new Proxy(area, {
+      get: (target, key) => {
+        if (typeof key === "symbol" || key in target) {
+          const value = target[key];
+          return typeof value === "function" ? value.bind(target) : value;
+        }
+        return target.getItem(key) ?? undefined;
+      },
+      set: (target, key, value) => (target.setItem(key, value), true),
+      has: (target, key) => key in target || target._m.has(key),
+      deleteProperty: (target, key) => (target.removeItem(key), true),
+      ownKeys: (target) => [...target._m.keys()],
+      getOwnPropertyDescriptor: (target, key) => (target._m.has(key) ? { value: target._m.get(key), writable: true, enumerable: true, configurable: true } : undefined),
+    });
   function keepStorage() {
     const areas = new Map([[window.localStorage, "local"], [window.sessionStorage, "session"]]);
     for (const [area, name] of areas) for (const [key, value] of setup.storage?.[name] ?? []) area._m.set(key, value);
@@ -1309,6 +1342,8 @@ __headless_chicken_withInternals((I) => {
       apply(clear, this, []);
       if (areas.has(this)) note("storage", { area: areas.get(this), key: null, value: null });
     });
+    method(window, "localStorage", named(window.localStorage));
+    method(window, "sessionStorage", named(window.sessionStorage));
   }
   function replaceDocumentWrite() {
     const own = window.Document.prototype;
@@ -1474,6 +1509,11 @@ __headless_chicken_withInternals((I) => {
       if (worldName && !setup.worlds.includes(worldName)) setup.worlds.push(worldName);
       if (!known) announce(context);
       return { executionContextId: context.id };
+    },
+    // Frames added from now on get this world, too.
+    "Page.addWorld"({ name }) {
+      if (!setup.worlds.includes(name)) setup.worlds.push(name);
+      return empty;
     },
     "Page.runScripts"({ scripts }) {
       for (const script of scripts) runEarly(script);
@@ -1735,6 +1775,11 @@ __headless_chicken_withInternals((I) => {
     document.addEventListener("DOMContentLoaded", () => finished("DOMContentLoaded"));
     window.addEventListener("load", (e) => e.target === window && finished("load"));
     window.addEventListener("blur", (e) => settle(e.target), true);
+    window.addEventListener("click", ({ target: el, defaultPrevented }) => {
+      if (el.localName === "input" && el.type === "file" && !defaultPrevented) {
+        note("chooser", { frameId: main.id, mode: el.hasAttribute("multiple") ? "selectMultiple" : "selectSingle", backendNodeId: el.__h });
+      }
+    });
     return hooks;
   }
 
