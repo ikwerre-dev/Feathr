@@ -160,7 +160,7 @@ impl Default for JsConfig {
             request_patience: Duration::from_secs(10),
             virtual_horizon: Duration::from_secs(10),
             max_timers: 10_000,
-            max_loads: 64,
+            max_loads: 256,
             user_agent: concat!(
                 "Mozilla/5.0 (compatible; HeadlessChicken/",
                 env!("CARGO_PKG_VERSION"),
@@ -382,6 +382,8 @@ pub(crate) struct State {
     pub(crate) loads_left: usize,
     pub(crate) pending_scripts: Vec<NodeId>,
     pub(crate) executed: std::collections::HashSet<NodeId>,
+    /// Read when a module first needs it.
+    imports: Option<modules::ImportMap>,
     pub(crate) started: Instant,
     pub(crate) user_agent: String,
     pub(crate) viewport: Viewport,
@@ -454,6 +456,7 @@ impl State {
             loads_left: config.max_loads,
             pending_scripts: Vec::new(),
             executed: std::collections::HashSet::new(),
+            imports: None,
             started: Instant::now(),
             user_agent: config.user_agent.clone(),
             viewport: config.viewport,
@@ -467,6 +470,19 @@ impl State {
             fetched: VecDeque::new(),
             rejections: Rc::new(Cell::new(false)),
         }
+    }
+
+    /// Starts downloading what a module is about to import.
+    fn prefetch_imports(&mut self, source: &str, base: &Url) {
+        let urls = modules::imported(source, base, self.loads_left);
+        if !urls.is_empty() {
+            self.loader.prefetch(&urls);
+        }
+    }
+
+    fn import_map(&mut self) -> &modules::ImportMap {
+        self.imports
+            .get_or_insert_with(|| modules::ImportMap::of(&self.doc))
     }
 
     fn expired(&self) -> bool {
@@ -1250,7 +1266,10 @@ fn run_script(ctx: &rquickjs::Ctx<'_>, state: &Rc<RefCell<State>>, script: NodeI
                 None,
             ),
             ScriptKind::ExternalModule(src) => match load_script(&mut st, base.as_ref(), &src) {
-                Some((url, source)) => (Some(source), Some(url.to_string())),
+                Some((url, source)) => {
+                    st.prefetch_imports(&source, &url);
+                    (Some(source), Some(url.to_string()))
+                }
                 None => (None, None),
             },
         };
@@ -1274,8 +1293,11 @@ fn run_script(ctx: &rquickjs::Ctx<'_>, state: &Rc<RefCell<State>>, script: NodeI
     let result = match module {
         // Declaring a module loads its imports through `modules::Loader`,
         // so no borrow of the state may be held here.
-        Some(name) => Module::declare(ctx.clone(), name, source)
-            .and_then(Module::eval)
+        Some(name) => Module::declare(ctx.clone(), name.as_str(), source)
+            .and_then(|module| {
+                module.meta()?.set("url", name)?;
+                module.eval()
+            })
             .catch(ctx)
             .map(|(_, promise)| Some(promise)),
         None => {

@@ -477,6 +477,27 @@ mod tests {
     }
 
     #[test]
+    fn select_by_state() {
+        let d = Document::parse(
+            "<a href=/>l</a><a>n</a><input checked><input disabled>\
+             <fieldset disabled><select><option selected>o</option></select></fieldset>",
+            None,
+        );
+        for (css, count) in [
+            (":checked", 2),
+            ("input:disabled", 1),
+            ("select:DISABLED", 1),
+            ("input:enabled", 1),
+            ("a:link", 1),
+            ("a:hover, :target, :focus-visible", 0),
+            ("a:not(:hover)", 2),
+        ] {
+            assert_eq!(d.count(css).unwrap(), count, "{css}");
+        }
+        assert!(d.count(":nonsense").is_err());
+    }
+
+    #[test]
     fn invalid_selector_is_an_error() {
         let err = doc().select("p[[").unwrap_err();
         assert!(matches!(err, DomError::InvalidSelector { .. }));

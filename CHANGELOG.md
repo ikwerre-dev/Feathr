@@ -7,6 +7,16 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Selectors with `:checked`, `:disabled`, `:enabled`, `:link`, `:hover`,
+  `:focus`, `:target` and the like, which used to be errors, and
+  `document.fonts`.
+- Custom elements: `customElements.define`, with their constructor and the
+  connected, disconnected and attribute callbacks. What they put in a shadow
+  root is still not shown.
+- Much more of what popular sites use: import maps, `import.meta.url`,
+  `DOMParser`, tree walkers, `<style>` sheets that scripts add rules to (the
+  rules show in screenshots), a canvas context that draws nothing, and some
+  sixty classes that pages test for, such as `DocumentType` and `NodeList`.
 - `Intl` and the `toLocale…` methods, in English: dates with time zones,
   numbers, currencies, plurals, lists, relative times, sorting and text
   segments. Other languages are accepted and written in English. Pages that
@@ -72,6 +82,8 @@ All notable changes to this project are documented here. The format follows
   `matchMedia` answers width, height, orientation, pointer and hover queries.
 
 ### Changed
+- Modules that a module imports are downloaded together instead of one after
+  the other, and a page may load 256 scripts and `fetch` answers, up from 64.
 - Requests to an HTTP/2 host share one connection from the start. Before, each
   file a page loaded at once from a new host opened a connection of its own.
 - HTTP/2 connections that stop answering are noticed within seconds and their
@@ -144,6 +156,10 @@ All notable changes to this project are documented here. The format follows
 - Screenshots show CSS background images. They were never downloaded.
 - Connections to the same host share one DNS lookup, and its answer is used
   for 30 seconds. Pages with many files could overwhelm a slow resolver.
+- `document.implementation.createHTMLDocument` returns a new document. It used
+  to return the page itself, so a test that jQuery runs could empty the page.
+- `firstChild`, `nextSibling` and the like no longer list all children, which
+  made walking long lists slow.
 - `ReadableStream.tee()` kept writing to a branch the page had cancelled, and
   failed with "The stream is closed". Next.js sites such as leerob.com then
   showed only their error page.

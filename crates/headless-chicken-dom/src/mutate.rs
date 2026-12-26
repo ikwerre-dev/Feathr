@@ -65,6 +65,26 @@ impl Document {
         self.tree.parent(id)
     }
 
+    /// First child node.
+    pub fn first_child(&self, id: NodeId) -> Option<NodeId> {
+        self.tree.first_child(id)
+    }
+
+    /// Last child node.
+    pub fn last_child(&self, id: NodeId) -> Option<NodeId> {
+        self.tree.last_child(id)
+    }
+
+    /// The node after this one with the same parent.
+    pub fn next_sibling(&self, id: NodeId) -> Option<NodeId> {
+        self.tree.next_sibling(id)
+    }
+
+    /// The node before this one with the same parent.
+    pub fn previous_sibling(&self, id: NodeId) -> Option<NodeId> {
+        self.tree.prev_sibling(id)
+    }
+
     /// All child nodes, in order.
     pub fn children(&self, id: NodeId) -> Vec<NodeId> {
         self.tree.children(id).collect()

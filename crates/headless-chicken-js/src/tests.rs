@@ -1363,4 +1363,249 @@ fn data_urls_need_no_network() {
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(doc.title().as_deref(), Some("one two 3 application/json"));
     assert_eq!(report.network_loads, 0);
+
+/// Runs a page and returns what it logged, failing on errors.
+fn lines_of(html: &str) -> Vec<String> {
+    let (_, report) = run(html);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    report.console.into_iter().map(|line| line.text).collect()
+}
+
+#[test]
+fn parsing_html_elsewhere_leaves_the_page_alone() {
+    let (doc, report) = run(r##"<body><p id=mine>hi</p><script>
+        // What jQuery does to see whether it can parse HTML on its own.
+        const other = document.implementation.createHTMLDocument("<b>");
+        other.body.innerHTML = "<form></form><form></form>";
+        console.log(other.body.childNodes.length, other.title, other !== document, other.nodeType);
+        const parsed = new DOMParser().parseFromString("<head><title>T</title></head><body><i>x</i></body>", "text/html");
+        console.log(parsed.title, parsed.querySelector("i").textContent, parsed.body.contains(document.body));
+        const xml = new DOMParser().parseFromString("<svg><g></g></svg>", "image/svg+xml");
+        console.log(xml.documentElement.tagName, document.querySelectorAll("form,i,svg").length);
+    </script>"##);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let lines: Vec<_> = report.console.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(lines, ["2 <b> true 9", "T x false", "SVG 0"]);
+    assert!(doc.text().contains("hi"));
+}
+
+#[test]
+fn trees_are_walked_like_in_browsers() {
+    let lines = lines_of(
+        r##"<body><div id=r>a<!--c--><p>b<i>d</i></p><s><b>e</b></s></div><script>
+        const root = document.getElementById("r");
+        const walk = (w, step = "nextNode") => { const out = []; while (w[step]()) out.push(w.currentNode.nodeName + (w.currentNode.data ?? "")); return out.join(" "); };
+        console.log(walk(document.createTreeWalker(root)));
+        console.log(walk(document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_COMMENT)));
+        const noP = (n) => (n.nodeName === "P" ? NodeFilter.FILTER_REJECT : n.nodeName === "S" ? NodeFilter.FILTER_SKIP : NodeFilter.FILTER_ACCEPT);
+        const w = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, { acceptNode: noP });
+        console.log(walk(w), "|", w.firstChild(), w.parentNode() === root);
+        const back = document.createTreeWalker(root, 1);
+        back.currentNode = root.querySelector("b");
+        console.log(walk(back, "previousNode"));
+        const all = document.createTreeWalker(root, 1);
+        console.log(all.firstChild().nodeName, all.nextSibling().nodeName, all.nextSibling(), all.previousSibling().nodeName, all.lastChild().nodeName);
+        const it = document.createNodeIterator(root, 1);
+        console.log(it.nextNode() === root, it.nextNode().nodeName, it.previousNode().nodeName, it.previousNode() === root);
+    </script>"##,
+    );
+    assert_eq!(
+        lines,
+        [
+            "#texta #commentc P #textb I #textd S B #texte",
+            "#commentc P I S B",
+            "B | null true",
+            "S I P DIV",
+            "P S null P I",
+            "true P P true",
+        ]
+    );
+}
+
+#[test]
+fn browser_classes_that_pages_test_for_exist() {
+    let lines = lines_of(
+        r##"<body><script>
+        console.log(document.querySelectorAll("p") instanceof NodeList, [] instanceof NodeList, document.body.className instanceof SVGAnimatedString);
+        console.log(new ErrorEvent("error", { message: "m" }).message, new MessageEvent("message", { data: 1 }).data, new PopStateEvent("x") instanceof Event);
+        console.log(document.doctype instanceof DocumentType, document.doctype.name, typeof Path2D, "serviceWorker" in navigator);
+        console.log(performance.timing.loadEventEnd - performance.timing.navigationStart, navigator.appVersion.split(" ").length > 1);
+        const ctx = document.createElement("canvas").getContext("2d");
+        ctx.fillStyle = "red"; ctx.fillRect(0, 0, 9, 9); ctx.createLinearGradient(0, 0, 1, 1).addColorStop(0, "red");
+        console.log(ctx.measureText("abcd").width, ctx.getImageData(0, 0, 2, 2).data.length, ctx.canvas.localName);
+        class Mine extends ErrorEvent {}
+        console.log(new Mine("x").lineno);
+        const e = document.createEvent("CustomEvent"); e.initCustomEvent("go", true, false, 5);
+        console.log(e.type, e.detail);
+        Object.defineProperty(DOMException.prototype, "code", { get: () => 1, configurable: true });
+        console.log(new DOMException("m", "AbortError").code);
+        console.log(window.name.split("#").length, typeof History.prototype.go, history instanceof History, navigator instanceof Navigator);
+        const h = document.createElement("h2"); document.body.append(h, document.createElement("ul"));
+        console.log(h instanceof HTMLHeadingElement, h instanceof HTMLUListElement, document.body.children.item(1) === h);
+        const range = document.createRange(); range.selectNodeContents(document.body);
+        console.log(range.getBoundingClientRect().width, range.endOffset, range.createContextualFragment("<i></i>").firstChild.localName);
+    </script>"##,
+    );
+    assert_eq!(
+        lines,
+        [
+            "true false false",
+            "m 1 true",
+            "true html function false",
+            "0 true",
+            "20 16 canvas",
+            "0",
+            "go 5",
+            "20",
+            "1 function true true",
+            "true false true",
+            "0 3 i",
+        ]
+    );
+}
+
+#[test]
+fn rules_added_by_scripts_reach_the_style_element() {
+    let (doc, report) = run(
+        r##"<head><style id=s>a{color:red} @media x{b{c:d}}</style></head><body><script>
+        const { sheet } = document.getElementById("s");
+        console.log(sheet.cssRules.length, sheet.cssRules[0].selectorText, document.styleSheets[0] === sheet);
+        sheet.insertRule("i{e:f}", 2);
+        sheet.insertRule("u{g:h}");
+        sheet.deleteRule(1);
+        try { sheet.insertRule("x{}", 9); } catch (e) { console.log(e.name); }
+        const own = new CSSStyleSheet(); own.replaceSync("q{r:s} t{u:v}");
+        document.adoptedStyleSheets = [own];
+        console.log(own.cssRules.length);
+    </script>"##,
+    );
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let lines: Vec<_> = report.console.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(lines, ["2 a true", "IndexSizeError", "2"]);
+    let style = doc.elements_by_tag("style")[0];
+    assert_eq!(
+        doc.text_content(style),
+        "u{g:h}\n@media x{b{c:d}}\ni{e:f}\n"
+    );
+}
+
+#[test]
+fn import_maps_name_modules() {
+    let files = [
+        (
+            "https://cdn.test/react.js",
+            "export default 'react ' + import.meta.url",
+        ),
+        (
+            "https://headless-chicken.test/lib/a/b.js",
+            "export default 'b'",
+        ),
+    ];
+    let files = files.map(|(url, source)| (url.to_owned(), source.to_owned()));
+    let (_, report) = run_with(
+        r#"<script type=importmap>{"imports":{"react":"https://cdn.test/react.js","lib/":"/lib/","bad":null}}</script>
+        <script type=module>
+            import r from "react"; import b from "lib/a/b.js";
+            console.log(r, b);
+            import("bad").catch(() => console.log("no"));
+        </script>"#,
+        Box::new(MapLoader(files.into())),
+        &JsConfig::default(),
+    );
+    let lines: Vec<_> = report.console.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(
+        lines,
+        ["react https://cdn.test/react.js b", "no"],
+        "{:?}",
+        report.errors
+    );
+}
+
+#[test]
+fn imports_are_found_ahead_of_time() {
+    let base = Url::parse("https://a.test/js/app.js").unwrap();
+    let source = r#"import{a}from"./a.js";import"/b.js";import x from '../c.js'
+        export * from "./a.js"; import r from "react"; import("./later.js"); let from = "x"; import é from "é"#;
+    let found = modules::imported(source, &base, 10);
+    let found: Vec<_> = found.iter().map(Url::path).collect();
+    assert_eq!(found, ["/js/a.js", "/c.js", "/b.js"]);
+    assert_eq!(modules::imported(source, &base, 1).len(), 1);
+}
+
+#[test]
+fn custom_elements_live_with_the_page() {
+    let lines = lines_of(
+        r##"<body><my-tag id=a size=1><b>x</b></my-tag><script>
+        const log = [];
+        class MyTag extends HTMLElement {
+            static observedAttributes = ["size"];
+            constructor() { super(); this.made = true; log.push("new"); }
+            connectedCallback() { log.push("in" + this.isConnected); }
+            disconnectedCallback() { log.push("out"); }
+            attributeChangedCallback(name, old, now) { log.push(`${name}:${old}>${now}`); }
+        }
+        const before = document.getElementById("a");
+        const flush = () => console.log(log.splice(0).join(" "));
+        customElements.whenDefined("my-tag").then((C) => console.log("defined", C === MyTag));
+        customElements.define("my-tag", MyTag);
+        flush();
+        console.log(before instanceof MyTag, before.made, before.querySelector("b").textContent);
+        before.setAttribute("size", "2"); before.setAttribute("other", "2"); before.removeAttribute("size");
+        flush();
+        const second = new MyTag(); second.id = "n"; const third = document.createElement("my-tag");
+        const holder = document.createElement("div"); holder.append(second, third);
+        flush();
+        document.body.append(holder);
+        flush();
+        holder.innerHTML = "<p><my-tag size=3></my-tag></p>";
+        flush();
+        holder.remove();
+        flush();
+        console.log(second.localName, second.outerHTML);
+        for (const bad of [() => customElements.define("plain", class {}), () => customElements.define("my-tag", class {}), () => new HTMLElement()])
+            try { bad(); } catch (e) { console.log(e.name); }
+        class Broken extends HTMLElement { connectedCallback() { throw new Error("oops"); } }
+        customElements.define("broken-tag", Broken);
+        document.body.append(document.createElement("broken-tag"));
+        console.log("still here");
+    </script>"##,
+    );
+    assert_eq!(
+        lines[..14],
+        [
+            "new size:null>1 intrue",
+            "true true x",
+            "size:1>2 size:2>null",
+            "new new",
+            "intrue intrue",
+            "out out new size:null>3 intrue",
+            "out",
+            "my-tag <my-tag id=\"n\"></my-tag>",
+            "SyntaxError",
+            "NotSupportedError",
+            "TypeError",
+            &lines[11],
+            "still here",
+            "defined true",
+        ]
+    );
+    assert!(lines[11].contains("oops"), "{}", lines[11]);
+}
+
+#[test]
+fn selectors_see_state_and_fonts_are_ready() {
+    let lines = lines_of(
+        r#"<input type=checkbox id=a><input type=checkbox id=b checked><script>
+        const ids = (css) => [...document.querySelectorAll(css)].map((el) => el.id).join();
+        console.log(ids(":checked"));
+        a.checked = true; b.checked = false;
+        console.log(ids("input:checked"), a.matches(":checked"), ids(":target") === "");
+        document.fonts.ready.then((f) => console.log(f === document.fonts, f.check("1em x")));
+    </script>"#
+            .replace("a.checked", "document.getElementById('a').checked")
+            .replace("b.checked", "document.getElementById('b').checked")
+            .replace("a.matches", "document.getElementById('a').matches")
+            .as_str(),
+    );
+    assert_eq!(lines, ["b", "a true true", "true true"]);
 }
