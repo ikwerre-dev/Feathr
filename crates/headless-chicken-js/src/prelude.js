@@ -21,6 +21,41 @@
       })
       .join(" ");
 
+  let consoleLines = 0;
+  function makeConsole() {
+    const say = (level, args) => {
+      // Reports keep 200 lines; formatting more would be wasted work.
+      if (++consoleLines <= 200) F.console(level, fmt(args));
+    };
+    const own = {};
+    for (const level of ["log", "info", "warn", "error", "debug"]) own[level] = (...args) => say(level, args);
+    for (const name of ["trace", "dir", "dirxml", "table"]) own[name] = own.log;
+    own.group = own.groupCollapsed = (...args) => {
+      if (args.length) say("log", args);
+    };
+    own.assert = (ok, ...args) => {
+      if (!ok) say("error", ["Assertion failed" + (args.length ? ":" : ""), ...args]);
+    };
+    const [counts, times] = [new Map(), new Map()];
+    own.count = (label = "default") => {
+      counts.set(label, (counts.get(label) ?? 0) + 1);
+      say("log", [`${label}: ${counts.get(label)}`]);
+    };
+    own.countReset = (label = "default") => void counts.delete(label);
+    own.time = (label = "default") => {
+      if (!times.has(label)) times.set(label, performance.now());
+    };
+    own.timeLog = (label = "default", ...args) => {
+      if (times.has(label)) say("log", [`${label}: ${performance.now() - times.get(label)} ms`, ...args]);
+    };
+    own.timeEnd = (label = "default") => {
+      own.timeLog(label);
+      times.delete(label);
+    };
+    for (const name of ["groupEnd", "clear", "timeStamp", "profile", "profileEnd"]) own[name] = () => {};
+    return own;
+  }
+
   // --------------------------------------------------------------- events
   const listenerStore = new WeakMap();
   const listenersOf = (target) => {
@@ -297,7 +332,6 @@
     return null;
   }
 
-  let consoleLines = 0;
   // Set by inspector.js, which wants the error itself.
   let onError = null;
   function reportError(e) {
@@ -2518,16 +2552,7 @@
     performance,
     localStorage: new Storage(),
     sessionStorage: new Storage(),
-    console: Object.fromEntries(
-      ["log", "info", "warn", "error", "debug", "trace", "dir", "table"].map((level) => [
-        level,
-        (...args) => {
-          // Reports keep 200 lines; formatting more would be wasted work.
-          if (++consoleLines > 200) return;
-          F.console(["trace", "dir", "table"].includes(level) ? "log" : level, fmt(args));
-        },
-      ]),
-    ),
+    console: makeConsole(),
     setTimeout: (fn, ms, ...args) => addTimer(fn, ms, args, false),
     setInterval: (fn, ms, ...args) => addTimer(fn, ms, args, true),
     clearTimeout: (id) => clearTimer(id),

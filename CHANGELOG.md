@@ -226,6 +226,8 @@ All notable changes to this project are documented here. The format follows
 
 - `js.errors` gives the reason and place when a promise job fails, instead of
   only saying that one did.
+- Pages stopped at `console.assert`, `group`, `count`, `time` and other methods
+  that `console` did not have. Animations made with Rive now play.
 - Screenshots left out everything that fades or slides in with a CSS
   animation. Pages are now drawn as they look five seconds in.
 - Menus and dialogs with `position: fixed` were drawn again every 512 pixels, or

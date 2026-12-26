@@ -40,7 +40,8 @@ pub(crate) struct Module {
 }
 
 fn features() -> WasmFeatures {
-    // Without SIMD and threads, which pages test for with `validate`.
+    // Without SIMD and threads, which pages test for with `validate`. Lanes in
+    // JavaScript take longer than the plain code pages then use instead.
     WasmFeatures::WASM2.difference(WasmFeatures::SIMD) | WasmFeatures::EXTENDED_CONST
 }
 
