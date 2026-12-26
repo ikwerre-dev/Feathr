@@ -7,6 +7,12 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Puppeteer and Playwright scripts can connect: `headless-chicken cdp` serves
+  the Chrome DevTools Protocol on localhost, refuses requests from web pages
+  and can ask for a token. See [docs/CDP.md](docs/CDP.md).
+- `Browser::tab` in the library: a page that runs in real time, with a
+  `Traffic` that sees, answers or refuses its requests.
+- `document.evaluate` (XPath).
 - Scripts see the page laid out: `getBoundingClientRect`, `offsetWidth` and
   its relatives, `elementFromPoint`, scrolling, `getComputedStyle`,
   `CSS.supports` and `ResizeObserver` answer from the same engine that draws
