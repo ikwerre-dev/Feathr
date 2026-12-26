@@ -1418,3 +1418,14 @@ fn import_maps_name_modules() {
         report.errors
     );
 }
+
+#[test]
+fn imports_are_found_ahead_of_time() {
+    let base = Url::parse("https://a.test/js/app.js").unwrap();
+    let source = r#"import{a}from"./a.js";import"/b.js";import x from '../c.js'
+        export * from "./a.js"; import r from "react"; import("./later.js"); let from = "x"; import é from "é"#;
+    let found = modules::imported(source, &base, 10);
+    let found: Vec<_> = found.iter().map(Url::path).collect();
+    assert_eq!(found, ["/js/a.js", "/c.js", "/b.js"]);
+    assert_eq!(modules::imported(source, &base, 1).len(), 1);
+}

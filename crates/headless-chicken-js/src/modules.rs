@@ -70,6 +70,40 @@ impl ImportMap {
     }
 }
 
+/// Longest module name looked at ahead of time.
+const MAX_NAME: usize = 1024;
+
+/// The modules `source` imports by path, at most `limit`. Only a guess, made
+/// without parsing, to start their downloads together: the engine asks for
+/// one at a time.
+pub(crate) fn imported(source: &str, base: &Url, limit: usize) -> Vec<Url> {
+    let mut urls = Vec::new();
+    for keyword in ["from", "import"] {
+        for (at, _) in source.match_indices(keyword) {
+            if urls.len() >= limit {
+                return urls;
+            }
+            let rest = source[at + keyword.len()..].trim_start();
+            let Some(quote @ ('"' | '\'')) = rest.chars().next() else {
+                continue;
+            };
+            let name = rest[1..].bytes().take(MAX_NAME);
+            let Some(end) = name.into_iter().position(|b| b == quote as u8) else {
+                continue;
+            };
+            let name = &rest[1..=end];
+            let by_path = ["./", "../", "/", "https://"];
+            if by_path.iter().any(|start| name.starts_with(start))
+                && let Ok(url) = base.join(name)
+                && !urls.contains(&url)
+            {
+                urls.push(url);
+            }
+        }
+    }
+    urls
+}
+
 pub(crate) struct Resolver(pub(crate) Rc<RefCell<State>>);
 
 impl rquickjs::loader::Resolver for Resolver {
@@ -125,6 +159,7 @@ impl rquickjs::loader::Loader for Loader {
         let loaded = self.0.borrow_mut().load(&url);
         match loaded {
             Ok((status, source)) if status < 400 => {
+                self.0.borrow_mut().prefetch_imports(&source, &url);
                 let module = Module::declare(ctx.clone(), name, source)?;
                 module.meta()?.set("url", name)?;
                 Ok(module)

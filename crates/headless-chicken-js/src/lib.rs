@@ -435,6 +435,14 @@ impl State {
         }
     }
 
+    /// Starts downloading what a module is about to import.
+    fn prefetch_imports(&mut self, source: &str, base: &Url) {
+        let urls = modules::imported(source, base, self.loads_left);
+        if !urls.is_empty() {
+            self.loader.prefetch(&urls);
+        }
+    }
+
     fn import_map(&mut self) -> &modules::ImportMap {
         self.imports
             .get_or_insert_with(|| modules::ImportMap::of(&self.doc))
@@ -1202,7 +1210,10 @@ fn run_script(ctx: &rquickjs::Ctx<'_>, state: &Rc<RefCell<State>>, script: NodeI
                 None,
             ),
             ScriptKind::ExternalModule(src) => match load_script(&mut st, base.as_ref(), &src) {
-                Some((url, source)) => (Some(source), Some(url.to_string())),
+                Some((url, source)) => {
+                    st.prefetch_imports(&source, &url);
+                    (Some(source), Some(url.to_string()))
+                }
                 None => (None, None),
             },
         };

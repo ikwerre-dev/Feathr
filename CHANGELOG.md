@@ -76,6 +76,8 @@ All notable changes to this project are documented here. The format follows
   `matchMedia` answers width, height, orientation, pointer and hover queries.
 
 ### Changed
+- Modules that a module imports are downloaded together instead of one after
+  the other, and a page may load 256 scripts and `fetch` answers, up from 64.
 - Requests to an HTTP/2 host share one connection from the start. Before, each
   file a page loaded at once from a new host opened a connection of its own.
 - HTTP/2 connections that stop answering are noticed within seconds and their
@@ -124,7 +126,6 @@ All notable changes to this project are documented here. The format follows
 ### Fixed
 - `document.implementation.createHTMLDocument` returns a new document. It used
   to return the page itself, so a test that jQuery runs could empty the page.
-- Pages may load 256 scripts and `fetch` answers instead of 64.
 - `firstChild`, `nextSibling` and the like no longer list all children, which
   made walking long lists slow.
 - `ReadableStream.tee()` kept writing to a branch the page had cancelled, and
