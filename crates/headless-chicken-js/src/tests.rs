@@ -74,6 +74,43 @@ fn inner_html_query_and_attributes() {
 }
 
 #[test]
+fn the_console_has_every_method_of_browsers() {
+    let (_, report) = run(r##"<script>
+        const names = "assert clear count countReset debug dir dirxml error group groupCollapsed groupEnd info log profile profileEnd table time timeEnd timeLog timeStamp trace warn";
+        console.log(names.split(" ").filter((name) => typeof console[name] !== "function").join() || "all");
+        console.assert(true, "quiet");
+        console.assert(1 > 2, "loud", 3);
+        console.assert();
+        console.group("part"); console.groupEnd(); console.clear();
+        console.count(); console.count(); console.count("a"); console.countReset(); console.count();
+        console.timeEnd("never started");
+        console.time("t"); console.timeLog("t", "so far"); console.timeEnd("t"); console.timeEnd("t");
+    </script>"##);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let console: Vec<_> = report
+        .console
+        .iter()
+        .map(|l| (l.level.as_str(), l.text.as_str()))
+        .collect();
+    assert_eq!(
+        console[..8],
+        [
+            ("log", "all"),
+            ("error", "Assertion failed: loud 3"),
+            ("error", "Assertion failed"),
+            ("log", "part"),
+            ("log", "default: 1"),
+            ("log", "default: 2"),
+            ("log", "a: 1"),
+            ("log", "default: 1"),
+        ]
+    );
+    assert!(console[8].1.starts_with("t: ") && console[8].1.ends_with(" ms so far"));
+    assert!(console[9].1.starts_with("t: "));
+    assert_eq!(console.len(), 10);
+}
+
+#[test]
 fn timers_use_virtual_time() {
     let started = std::time::Instant::now();
     let (doc, report) = run(r##"<p id=out>waiting</p><script>
