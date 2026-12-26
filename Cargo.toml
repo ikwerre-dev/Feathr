@@ -18,6 +18,7 @@ categories = ["web-programming", "command-line-utilities"]
 # Internal crates
 headless-chicken = { path = "crates/headless-chicken", version = "0.1.0" }
 headless-chicken-dom = { path = "crates/headless-chicken-dom", version = "0.1.0" }
+headless-chicken-gl = { path = "crates/headless-chicken-gl", version = "0.1.0" }
 headless-chicken-js = { path = "crates/headless-chicken-js", version = "0.1.0" }
 headless-chicken-render = { path = "crates/headless-chicken-render", version = "0.1.0" }
 headless-chicken-net = { path = "crates/headless-chicken-net", version = "0.1.0" }
