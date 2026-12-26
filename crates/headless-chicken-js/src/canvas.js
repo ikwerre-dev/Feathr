@@ -72,18 +72,52 @@ __headless_chicken_withInternals((I) => {
     constructor() {
       this.count = 0;
       this.data = [];
+      this.shared = false;
       this.x = this.y = this.startX = this.startY = 0;
     }
-    add(m, kind, ...points) {
-      if (!finite(...points)) return;
+    // Written out, as pages call this a million times.
+    add(m, kind, a, b, c, d, e, f) {
+      // What was drawn with these points keeps them.
+      if (this.shared) {
+        this.data = this.data.slice();
+        this.shared = false;
+      }
       const { data } = this;
-      if (!this.count && kind !== 0) this.add(m, 0, points[0], points[1]);
-      data.push(kind);
-      for (let i = 0; i < points.length; i += 2) data.push(m[0] * points[i] + m[2] * points[i + 1] + m[4], m[1] * points[i] + m[3] * points[i + 1] + m[5]);
+      if (kind === 4) {
+        if (!this.count) return;
+        data.push(4);
+        this.x = this.startX;
+        this.y = this.startY;
+      } else {
+        // A sum with a value that is not finite is not finite either.
+        let sum = a + b;
+        if (kind > 1) sum += c + d;
+        if (kind > 2) sum += e + f;
+        if (sum - sum !== 0) return;
+        if (!this.count && kind !== 0) this.add(m, 0, a, b);
+        const plain = m === ONE;
+        if (plain) data.push(kind, a, b);
+        else data.push(kind, m[0] * a + m[2] * b + m[4], m[1] * a + m[3] * b + m[5]);
+        if (kind > 1) {
+          if (plain) data.push(c, d);
+          else data.push(m[0] * c + m[2] * d + m[4], m[1] * c + m[3] * d + m[5]);
+          a = c;
+          b = d;
+        }
+        if (kind > 2) {
+          if (plain) data.push(e, f);
+          else data.push(m[0] * e + m[2] * f + m[4], m[1] * e + m[3] * f + m[5]);
+          a = e;
+          b = f;
+        }
+        this.x = a;
+        this.y = b;
+        if (kind === 0) {
+          this.startX = a;
+          this.startY = b;
+        }
+      }
       this.count++;
-      if (points.length) [this.x, this.y] = points.slice(-2);
-      if (kind === 0) [this.startX, this.startY] = points;
-      if (kind === 4) [this.x, this.y] = [this.startX, this.startY];
     }
     mapped(m) {
       const out = new Shape();
@@ -124,7 +158,7 @@ __headless_chicken_withInternals((I) => {
     }
   }
   function ellipse(shape, m, x, y, rx, ry, turn, from, to, back = false) {
-    if (!finite(x, y, rx, ry, turn, from, to)) return;
+    if (!Number.isFinite(x + y + rx + ry + turn + from + to)) return;
     if (rx < 0 || ry < 0) throw fail("The radius is negative", "IndexSizeError");
     const full = 2 * Math.PI;
     let sweep = back ? from - to : to - from;
@@ -135,12 +169,17 @@ __headless_chicken_withInternals((I) => {
     const step = sweep / parts;
     const k = (4 / 3) * Math.tan(step / 4);
     const [cos, sin] = [Math.cos(turn), Math.sin(turn)];
-    const at = (px, py) => [x + px * rx * cos - py * ry * sin, y + px * rx * sin + py * ry * cos];
-    let a = from;
-    shape.add(m, shape.count ? 1 : 0, ...at(Math.cos(a), Math.sin(a)));
-    for (let i = 0; i < parts; i++, a += step) {
-      const [c1, s1, c2, s2] = [Math.cos(a), Math.sin(a), Math.cos(a + step), Math.sin(a + step)];
-      shape.add(m, 3, ...at(c1 - k * s1, s1 + k * c1), ...at(c2 + k * s2, s2 - k * c2), ...at(c2, s2));
+    const [xx, xy, yx, yy] = [rx * cos, rx * sin, -ry * sin, ry * cos];
+    let c1 = Math.cos(from);
+    let s1 = Math.sin(from);
+    shape.add(m, shape.count ? 1 : 0, x + c1 * xx + s1 * yx, y + c1 * xy + s1 * yy);
+    for (let i = 1; i <= parts; i++) {
+      const c2 = Math.cos(from + i * step);
+      const s2 = Math.sin(from + i * step);
+      const [px, py, qx, qy] = [c1 - k * s1, s1 + k * c1, c2 + k * s2, s2 - k * c2];
+      shape.add(m, 3, x + px * xx + py * yx, y + px * xy + py * yy, x + qx * xx + qy * yx, y + qx * xy + qy * yy, x + c2 * xx + s2 * yx, y + c2 * xy + s2 * yy);
+      c1 = c2;
+      s1 = s2;
     }
   }
   // The methods that paths and contexts share. `_shape` and `_matrix` differ.
@@ -295,7 +334,8 @@ __headless_chicken_withInternals((I) => {
     }
     addPath(path, transform) {
       const other = path._shape.mapped(matrixOf(transform));
-      for (const v of other.data) this._shape.data.push(v);
+      this._shape.data = this._shape.data.concat(other.data);
+      this._shape.shared = false;
       this._shape.count += other.count;
     }
   }
@@ -371,6 +411,7 @@ __headless_chicken_withInternals((I) => {
       this.context = null;
       this.picture = null;
       this.commands = [];
+        this.size = 0;
       this.texts = [];
       this.sent = {};
       this.foreign = false;
@@ -380,6 +421,7 @@ __headless_chicken_withInternals((I) => {
       this.width = sideOf(canvas, "width");
       this.height = sideOf(canvas, "height");
       this.commands = [];
+        this.size = 0;
       this.texts = [];
       this.sent = {};
       this.foreign = false;
@@ -389,8 +431,9 @@ __headless_chicken_withInternals((I) => {
     flush() {
       if (!this.picture) this.picture = handleOf(F.makePicture(this.width, this.height), this.width, this.height);
       if (this.commands.length) {
-        const [commands, texts] = [this.commands, this.texts];
+        const [commands, texts] = [this.commands.flat(), this.texts];
         this.commands = [];
+        this.size = 0;
         this.texts = [];
         this.sent = {};
         F.draw(this.picture.id, commands, texts);
@@ -398,9 +441,12 @@ __headless_chicken_withInternals((I) => {
       return this.picture;
     }
     note() {
-      const canvas = this.canvas.deref();
-      if (canvas?.nodeType) changed.add(canvas);
-      if (this.commands.length > 250000) this.flush();
+      if (!this.noted) {
+        const canvas = this.canvas.deref();
+        if (canvas?.nodeType) changed.add(canvas);
+        this.noted = true;
+      }
+      if (this.size > 1e6) this.flush();
     }
   }
   const boardOf = (canvas) => {
@@ -466,8 +512,12 @@ __headless_chicken_withInternals((I) => {
     getContextAttributes() { return { ...this._attributes }; }
     isContextLost() { return false; }
     _emit(...commands) {
-      const { commands: out } = this._board;
-      for (const command of commands) for (const v of command) out.push(v);
+      // Parts stay as they are and are joined when they are drawn.
+      const board = this._board;
+      for (const command of commands) {
+        board.size += command.length;
+        board.commands.push(command);
+      }
     }
     // Sends what changed since the last command.
     _sync(paint, shadow = true) {
@@ -480,13 +530,21 @@ __headless_chicken_withInternals((I) => {
       if (sent.matrix !== s.matrix) this._emit([0, ...(sent.matrix = s.matrix)]);
       if ((sent.alpha ?? 1) !== s.alpha) this._emit([1, (sent.alpha = s.alpha)]);
       if ((sent.blend ?? "source-over") !== s.blend) this._emit([2, BLENDS.indexOf((sent.blend = s.blend))]);
-      const cast = shadow && s.shadow[3] ? [...s.shadow, s.blur, s.sx, s.sy] : [0, 0, 0, 0, 0, 0, 0];
-      if ((sent.shadow ?? "0,0,0,0,0,0,0") !== cast.join()) {
-        this._emit([3, ...cast]);
-        sent.shadow = cast.join();
+      if (sent.shadow || (shadow && s.shadow[3])) {
+        const cast = shadow && s.shadow[3] ? [...s.shadow, s.blur, s.sx, s.sy] : [0, 0, 0, 0, 0, 0, 0];
+        if (sent.shadow !== cast.join()) {
+          this._emit([3, ...cast]);
+          sent.shadow = cast.join();
+        }
       }
-      if (paint !== undefined && (sent.paint !== paint || sent.version !== paint._version)) {
-        this._emit(typeof paint === "string" ? [5, 0, ...colorOf(paint)] : [5, ...paint._command()]);
+      if (typeof paint === "string") {
+        if (sent.paint !== paint) {
+          const rgba = colorOf(paint);
+          this._emit([5, 0, rgba[0], rgba[1], rgba[2], rgba[3]]);
+          sent.paint = paint;
+        }
+      } else if (paint !== undefined && (sent.paint !== paint || sent.version !== paint._version)) {
+        this._emit([5, ...paint._command()]);
         sent.paint = paint;
         sent.version = paint._version;
       }
@@ -526,10 +584,11 @@ __headless_chicken_withInternals((I) => {
       if (!shape.count) return;
       this._sync(this._s.fill);
       this._mark(this._s.fill);
+      shape.shared = true;
       this._emit([6, rule, shape.count], shape.data);
       this._board.note();
     }
-    _mark(paint) { if (paint._picture?.foreign) this._board.foreign = true; }
+    _mark(paint) { if (typeof paint === "object" && paint._picture?.foreign) this._board.foreign = true; }
     fill(...args) { this._fill(...this._path(args)); }
     clip(...args) {
       const [shape, rule] = this._path(args);
@@ -542,6 +601,7 @@ __headless_chicken_withInternals((I) => {
       this._sync(s.stroke);
       this._mark(s.stroke);
       this._emit([7, s.width, CAPS.indexOf(s.cap), JOINS.indexOf(s.join), s.miter, s.offset, s.dash.length, ...s.dash, shape.count], shape.data);
+      shape.shared = true;
       this._board.note();
     }
     stroke(path) {
@@ -569,12 +629,14 @@ __headless_chicken_withInternals((I) => {
         const [y0, y1] = [m[3] * y + m[5], m[3] * (+y + +h) + m[5]];
         if (Math.min(x0, x1) <= 0 && Math.min(y0, y1) <= 0 && Math.max(x0, x1) >= board.width && Math.max(y0, y1) >= board.height) {
           board.commands = [];
+          board.size = 0;
           board.texts = [];
           board.sent = {};
           board.foreign = false;
         }
       }
       this._sync();
+      shape.shared = true;
       this._emit([10, shape.count], shape.data);
       if (!this._attributes.alpha) this._opaque();
       board.note();
@@ -736,10 +798,14 @@ __headless_chicken_withInternals((I) => {
     });
   const oneOf = (list) => (v) => (list.includes(v) ? v : undefined);
   const above = (least, open) => (v) => (((v = Number(v)), Number.isFinite(v) && (open ? v > least : v >= least)) ? v : undefined);
+  let [lastText, lastShown] = ["", undefined];
   const paint = (v) => {
-    if (v instanceof CanvasGradient || v instanceof CanvasPattern) return v;
+    if (v === lastText) return lastShown;
+    if (typeof v === "object" && (v instanceof CanvasGradient || v instanceof CanvasPattern)) return v;
     const rgba = colorOf(String(v));
-    return rgba ? showColor(rgba) : undefined;
+    const shown = rgba ? (rgba.shown ??= showColor(rgba)) : undefined;
+    if (typeof v === "string") [lastText, lastShown] = [v, shown];
+    return shown;
   };
   property("fillStyle", "fill", paint);
   property("strokeStyle", "stroke", paint);
@@ -965,6 +1031,7 @@ __headless_chicken_withInternals((I) => {
       if (!canvas.isConnected) continue;
       changed.delete(canvas);
       const board = boardOf(canvas);
+      board.noted = false;
       const picture = board.width && board.height ? pictureOf(canvas) : null;
       if (picture) F.showPicture(canvas.__h, picture.id);
     }
