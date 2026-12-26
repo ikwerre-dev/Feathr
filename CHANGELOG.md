@@ -131,6 +131,8 @@ All notable changes to this project are documented here. The format follows
 - The script limit counts processor time instead of time on the clock, so a
   busy computer no longer cuts pages off. A run still ends after three times
   the limit on the clock.
+- Long tables are laid out faster: the font of a text is looked up
+  once, and plain text in a cell is measured and broken into a line once.
 - Screenshots take less memory: fonts are mapped, not read, so only
   the parts a page uses count.
 - Long pages are laid out on several threads.

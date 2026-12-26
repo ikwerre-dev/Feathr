@@ -116,7 +116,20 @@ pub(crate) fn resolve_style_metrics<B: Brush>(
     let mut query = fcx.collection.query(&mut fcx.source_cache);
 
     for (index, style) in styles.iter().enumerate() {
-        let font_metrics = first_available_font(&mut query, rcx, style)
+        // headless-chicken: remembered, see `FirstFonts`.
+        let attributes = fontique::Attributes {
+            width: style.font_width,
+            weight: style.font_weight,
+            style: style.font_style,
+        };
+        let families = rcx.stack(style.font_family).unwrap_or(&[]);
+        let (first, _) = fcx.first_fonts.find(&mut query, families, attributes);
+        let font_metrics = fcx
+            .first_fonts
+            .get(first)
+            .filter(|f| f.has(' '))
+            .and_then(|f| f.font.clone())
+            .or_else(|| first_available_font(&mut query, rcx, style))
             .map(|font| {
                 let variations = rcx.variations(style.font_variations).unwrap_or(&[]);
                 shaper.font_metrics(font.as_ref(), style.font_size, variations)

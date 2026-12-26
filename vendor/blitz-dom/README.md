@@ -13,6 +13,9 @@ take less memory, which halves what a long table needs together with
   nodes at once.
 - `text/parley/inline.rs`: a smaller list for the boxes within a text.
 
+And `layout/inline/layout.rs` measures plain text once, and does not break its
+only line again for the same width. Tables ask for both several times.
+
 Every change is marked `headless-chicken` in the source. Examples and the lock
 file are left out.
 

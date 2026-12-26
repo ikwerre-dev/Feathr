@@ -187,6 +187,7 @@ pub(crate) fn context(text: &str) -> FontContext {
     FontContext {
         collection,
         source_cache: SourceCache::default(),
+        ..FontContext::default()
     }
 }
 
