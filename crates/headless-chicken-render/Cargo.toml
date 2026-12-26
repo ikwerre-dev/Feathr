@@ -17,6 +17,8 @@ blitz-paint = { version = "0.3.0-beta.7", default-features = false, features = [
 blitz-traits = "0.3.0-beta.7"
 bytes.workspace = true
 data-url.workspace = true
+kurbo = "0.13.1"
+peniko = "0.6.1"
 parley = { version = "0.14.0", default-features = false, features = ["std"] }
 image = { version = "0.25.9", default-features = false }
 png = "0.18"

@@ -18,6 +18,7 @@ mod clips;
 mod colors;
 mod fonts;
 mod limits;
+mod shifted;
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -29,7 +30,11 @@ use blitz_html::HtmlDocument;
 use blitz_traits::net::{NetHandler, NetProvider, Request};
 use blitz_traits::shell::{ColorScheme, Viewport};
 use serde::{Deserialize, Serialize};
+use style::computed_values::background_attachment::single_value::T as Attachment;
+use style::computed_values::position::T as Position;
 use url::Url;
+
+use shifted::Shifted;
 
 /// Fetches page subresources (stylesheets, fonts, images) in batches.
 pub trait ResourceFetcher: Sync {
@@ -478,6 +483,7 @@ fn paint_and_encode_strips(
         encode_total += encode_start.elapsed();
 
         let mut row = vec![0u8; width as usize * 3];
+        let sticks = sticks_to_screen(doc);
         // One renderer, reused for every strip. For same-sized strips we only
         // pay for `reset()` (cheap: drops recorded commands, keeps buffers);
         // the last strip may be shorter, which triggers one `resize()`.
@@ -502,18 +508,38 @@ fn paint_and_encode_strips(
             } else {
                 renderer.reset();
             }
-            // Scroll the document so that document row `y` (device px) lands
-            // at the top of this strip. paint_scene reads viewport_scroll
-            // live and translates every element by -scroll * scale, so we
-            // never need a negative initial_y (which the u32 API disallows).
-            doc.set_viewport_scroll(Point {
-                x: 0.0,
-                y: y as f64 / scale as f64,
-            });
-            renderer.render_to_vec(
-                |scene| blitz_paint::paint_scene(scene, doc, scale as f64, width, strip_h, 0, 0),
-                &mut rgba,
-            );
+            if sticks {
+                renderer.render_to_vec(
+                    |scene| {
+                        let mut strip = Shifted::new(scene, y, strip_h);
+                        blitz_paint::paint_scene(
+                            &mut strip,
+                            doc,
+                            scale as f64,
+                            width,
+                            height,
+                            0,
+                            0,
+                        );
+                    },
+                    &mut rgba,
+                );
+            } else {
+                // Scroll the document so that document row `y` (device px)
+                // lands at the top of this strip. paint_scene translates
+                // every element by -scroll * scale and skips what is outside
+                // of the strip, which is quicker than shifting the picture.
+                doc.set_viewport_scroll(Point {
+                    x: 0.0,
+                    y: y as f64 / scale as f64,
+                });
+                renderer.render_to_vec(
+                    |scene| {
+                        blitz_paint::paint_scene(scene, doc, scale as f64, width, strip_h, 0, 0)
+                    },
+                    &mut rgba,
+                );
+            }
             paint_total += paint_start.elapsed();
 
             let enc_start = Instant::now();
@@ -537,6 +563,20 @@ fn paint_and_encode_strips(
     }
 
     Ok((out, ms(paint_total), ms(encode_total)))
+}
+
+/// Whether anything on the page is placed on the screen instead of the page.
+fn sticks_to_screen(doc: &blitz_dom::BaseDocument) -> bool {
+    doc.tree().iter().any(|(_, node)| {
+        node.primary_styles().is_some_and(|style| {
+            style.get_box().position == Position::Fixed
+                || style
+                    .get_background()
+                    .background_attachment
+                    .0
+                    .contains(&Attachment::Fixed)
+        })
+    })
 }
 
 fn ms(d: std::time::Duration) -> f64 {

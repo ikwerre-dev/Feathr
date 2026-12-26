@@ -383,3 +383,21 @@ fn background_images_are_downloaded_and_drawn() {
     assert_eq!(pixel(&rgb, w, 50, 75), [255, 255, 255]);
     assert_eq!((shot.resources_loaded, shot.resources_failed), (2, 0));
 }
+
+#[test]
+fn fixed_boxes_are_drawn_once_where_they_belong() {
+    let html = r#"<style>body { margin: 0; height: 3000px }
+        div { position: fixed; left: 0; width: 100px; height: 40px }
+        #top { top: 0; background: #f00 } #low { bottom: 0; background: #00f }
+        p { position: absolute; top: 600px; left: 200px; width: 50px; height: 20px; background: #0f0; margin: 0 }
+        </style><div id=top></div><div id=low></div><p></p>"#;
+    let shot = screenshot(html, None, &Offline, &RenderOptions::default()).unwrap();
+    let (w, _, rgb) = decode(&shot.png);
+    let white = [255; 3];
+    assert_eq!(pixel(&rgb, w, 50, 20), [255, 0, 0]);
+    assert_eq!(pixel(&rgb, w, 50, STRIP_HEIGHT_DEVICE + 20), white);
+    assert_eq!(pixel(&rgb, w, 50, 780), [0, 0, 255]);
+    assert_eq!(pixel(&rgb, w, 50, 750), white);
+    assert_eq!(pixel(&rgb, w, 220, 610), [0, 255, 0]);
+    assert_eq!(pixel(&rgb, w, 220, 590), white);
+}

@@ -17,8 +17,6 @@ All notable changes to this project are documented here. The format follows
   `DOMParser`, tree walkers, `<style>` sheets that scripts add rules to (the
   rules show in screenshots), a canvas context that draws nothing, and some
   sixty classes that pages test for, such as `DocumentType` and `NodeList`.
-- Skipping files from about 90 well-known ad and tracking hosts, which makes
-  many pages load faster: `--block-trackers` for the program and the server,
 - Skipping files from about 90 well-known ad and tracking hosts, so pages
   that use them load faster: `--block-trackers` for the program and the server,
   `BrowserConfig::block_trackers`, or `block_trackers` in a request. Off by
@@ -147,7 +145,10 @@ All notable changes to this project are documented here. The format follows
 - A `max-age` too large for a date made the request fail.
 
 ### Fixed
-- The script time budget holds for slow built-in functions too. Searching,
+
+- Menus and dialogs with `position: fixed` were drawn again every 512 pixels, or
+  not at all when they sat at the bottom of the screen.
+ The script time budget holds for slow built-in functions too. Searching,
   comparing and sorting very long strings, large typed arrays and huge
   `BigInt`s could run far past it, because QuickJS counts steps rather than
   time. It now comes from `vendor/rquickjs-sys`, a copy that counts long work
