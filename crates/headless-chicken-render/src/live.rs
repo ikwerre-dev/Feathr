@@ -6,6 +6,7 @@
 //! only loses its answers.
 
 use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
@@ -20,7 +21,7 @@ use headless_chicken_dom::{Change, Geometry, NodeId};
 use kurbo::{Affine, Rect};
 use url::Url;
 
-use crate::{QueueProvider, RenderOptions, STACK_BYTES, embedded, fonts};
+use crate::{QueueProvider, RenderOptions, embedded, fonts};
 
 /// Most stylesheets loaded for one page.
 const MAX_SHEETS: usize = 64;
@@ -48,10 +49,15 @@ impl LiveLayout {
         let base_url = base_url.map(Url::to_string);
         let options = options.clone();
         let (jobs, todo) = channel::<Job>();
-        let started = std::thread::Builder::new()
-            .name("layout".to_owned())
-            .stack_size(STACK_BYTES)
-            .spawn(move || work(base_url, &options, &todo));
+        // The thread ends when there can be no more jobs.
+        let started = crate::pool(1).map(|pool| {
+            pool.spawn(move || {
+                // An uncaught panic would end the program. Whoever asks
+                // next finds the thread gone.
+                let run = AssertUnwindSafe(|| work(base_url, &options, &todo));
+                let _ = catch_unwind(run);
+            });
+        });
         Self {
             jobs: started.is_ok().then_some(jobs),
         }
@@ -59,7 +65,7 @@ impl LiveLayout {
 
     /// Runs `job` on the layout thread. `None` if it fails or takes longer
     /// than `patience`, now or earlier.
-    fn ask<T: Send + 'static>(
+    pub(crate) fn ask<T: Send + 'static>(
         &mut self,
         patience: Duration,
         job: impl FnOnce(&mut Copy) -> T + Send + 'static,
@@ -144,7 +150,7 @@ fn work(base_url: Option<String>, options: &RenderOptions, todo: &Receiver<Job>)
     }
 }
 
-struct Copy {
+pub(crate) struct Copy {
     doc: BaseDocument,
     provider: Arc<QueueProvider>,
     waiting: Vec<(Url, Box<dyn NetHandler>)>,

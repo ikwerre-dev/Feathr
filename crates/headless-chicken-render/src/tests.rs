@@ -570,3 +570,24 @@ fn a_closed_select_shows_its_choice() {
         width("<option>i</option><option selected>MMMMMM</option>") > width("<option>i</option>")
     );
 }
+
+#[test]
+fn long_and_deep_pages_are_laid_out_on_several_threads() {
+    // More than `LONG_PAGE`, with text as deep as documents can be.
+    let deep = format!("{}deep{}", "<span>".repeat(500), "</span>".repeat(500));
+    let row = format!("<p>{deep}</p>");
+    let html = format!(
+        "<body style='margin:0'>{}",
+        row.repeat(LONG_PAGE / row.len() + 1)
+    );
+    let shot = screenshot(&html, None, &Offline, &RenderOptions::default()).unwrap();
+    let (w, _, rgb) = decode(&shot.png);
+    assert!((0..60).any(|x| (0..60).any(|y| pixel(&rgb, w, x, y)[0] < 100)));
+
+    let mut live = LiveLayout::new(None, &RenderOptions::default());
+    assert!(
+        live.ask(Duration::from_secs(5), |_| panic!("on purpose"))
+            .is_none_or(|()| false)
+    );
+    assert!(live.ask(Duration::from_secs(5), |_| ()).is_none());
+}

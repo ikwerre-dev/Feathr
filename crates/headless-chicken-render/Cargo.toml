@@ -12,7 +12,7 @@ authors.workspace = true
 anyrender = "0.16.0"
 anyrender_svg = { version = "0.17.0", default-features = false }
 anyrender_vello_cpu = { version = "0.20.0", features = ["multithreading"] }
-blitz-dom = { version = "0.3.0-beta.7", default-features = false, features = ["svg", "woff"] }
+blitz-dom = { version = "0.3.0-beta.7", default-features = false, features = ["parallel-construct", "svg", "woff"] }
 blitz-html = "0.3.0-beta.7"
 blitz-paint = { version = "0.3.0-beta.7", default-features = false, features = ["svg"] }
 blitz-traits = "0.3.0-beta.7"
@@ -26,6 +26,7 @@ peniko = "0.6.1"
 parley = { version = "0.14.0", default-features = false, features = ["std"] }
 image = { version = "0.25.9", default-features = false, features = ["jpeg", "webp"] }
 png = "0.18"
+rayon.workspace = true
 serde.workspace = true
 skrifa = "0.50.0"
 stylo = "0.25.0"

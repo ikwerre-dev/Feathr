@@ -24,6 +24,7 @@ mod live;
 mod pdf;
 mod shifted;
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -307,6 +308,9 @@ pub const PAINT_BUDGET: Duration = Duration::from_secs(20);
 /// uses takes up memory.
 const STACK_BYTES: usize = 64 * 1024 * 1024;
 
+/// Bytes of HTML from which several threads lay out the text of a page.
+const LONG_PAGE: usize = 256 * 1024;
+
 /// Renders `html` to a PNG, on a thread of its own.
 ///
 /// Callers limit how deep and how long `html` is.
@@ -316,7 +320,7 @@ pub fn screenshot(
     fetcher: &dyn ResourceFetcher,
     options: &RenderOptions,
 ) -> Result<Screenshot, RenderError> {
-    apart(|| draw(html, base_url, fetcher, options))
+    apart(html, || draw(html, base_url, fetcher, options))
 }
 
 /// Writes `html` as a PDF document, on a thread of its own.
@@ -328,7 +332,7 @@ pub fn pdf(
     fetcher: &dyn ResourceFetcher,
     options: &PdfOptions,
 ) -> Result<Pdf, RenderError> {
-    apart(|| {
+    apart(html, || {
         let sheet = options.sheet();
         let mut page = lay_out(
             html,
@@ -350,16 +354,29 @@ pub fn pdf(
 }
 
 /// Runs `work` on a thread with a large stack.
-fn apart<T: Send>(work: impl FnOnce() -> Result<T, RenderError> + Send) -> Result<T, RenderError> {
-    std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .name("render".to_owned())
-            .stack_size(STACK_BYTES)
-            .spawn_scoped(scope, work)
-            .map_err(|_| RenderError::Crashed)?
-            .join()
-            .unwrap_or(Err(RenderError::Crashed))
-    })
+fn apart<T: Send>(
+    html: &str,
+    work: impl FnOnce() -> Result<T, RenderError> + Send,
+) -> Result<T, RenderError> {
+    // Short pages do not gain from more threads.
+    let threads = if html.len() < LONG_PAGE {
+        1
+    } else {
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
+    };
+    let pool = pool(threads)?;
+    catch_unwind(AssertUnwindSafe(|| pool.install(work))).unwrap_or(Err(RenderError::Crashed))
+}
+
+/// Threads with stacks deep enough for any page. Layout hands work to the
+/// pool it runs in; the shared one has small stacks.
+fn pool(threads: usize) -> Result<rayon::ThreadPool, RenderError> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(|_| "render".to_owned())
+        .stack_size(STACK_BYTES)
+        .build()
+        .map_err(|_| RenderError::Crashed)
 }
 
 /// Hands a file to the renderer, unless it is too large to decode. Returns
