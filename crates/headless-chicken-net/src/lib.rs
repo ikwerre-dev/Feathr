@@ -19,7 +19,7 @@ mod trackers;
 
 pub use live::{Connection, Said};
 
-pub use cookies::{CookieJar, MAX_COOKIE_BYTES, MAX_COOKIES};
+pub use cookies::{Cookie, CookieJar, MAX_COOKIE_BYTES, MAX_COOKIES, SameSite};
 
 use std::io::Read;
 use std::sync::Arc;
@@ -203,6 +203,8 @@ pub struct Fetcher {
     cache: Option<Arc<cache::HttpCache>>,
     gate: Arc<gate::Gate>,
     mobile: bool,
+    /// Headers sent with everything; see [`Fetcher::with_headers`].
+    always: Arc<http::HeaderMap>,
     skip_trackers: bool,
     /// Bytes this client and its clones may still receive; see
     /// [`Fetcher::with_budget`].
@@ -290,6 +292,7 @@ impl Fetcher {
                 .then(|| Arc::new(cache::HttpCache::new(config.cache_bytes))),
             gate: Arc::default(),
             mobile: false,
+            always: Arc::default(),
             skip_trackers: false,
             budget: None,
         })
@@ -350,9 +353,39 @@ impl Fetcher {
         phone
     }
 
+    /// The same client sending `headers` with every request, wherever it
+    /// goes, in place of its own headers of the same name. Fails if a name
+    /// or value is not allowed in a header. Answers may depend on these
+    /// headers, so this client does not use the HTTP cache.
+    pub fn with_headers(&self, headers: &[(String, String)]) -> Result<Self, FetchError> {
+        let mut client = self.clone();
+        if headers.is_empty() {
+            return Ok(client);
+        }
+        let bad = |name: &str| FetchError::Http(format!("header `{name}` is not valid"));
+        let mut always = http::HeaderMap::new();
+        for (name, value) in headers {
+            let key = http::HeaderName::from_bytes(name.as_bytes()).map_err(|_| bad(name))?;
+            // These describe the connection and the body, not the request.
+            if matches!(
+                key.as_str(),
+                "host" | "content-length" | "connection" | "transfer-encoding" | "upgrade"
+            ) {
+                continue;
+            }
+            always.insert(key, HeaderValue::from_str(value).map_err(|_| bad(name))?);
+        }
+        client.always = Arc::new(always);
+        client.cache = None;
+        Ok(client)
+    }
+
     /// The `User-Agent` this client sends.
     pub fn user_agent(&self) -> &str {
-        if self.mobile {
+        let set = self.always.get(USER_AGENT).and_then(|v| v.to_str().ok());
+        if let Some(set) = set {
+            set
+        } else if self.mobile {
             MOBILE_USER_AGENT
         } else {
             &self.config.user_agent
@@ -432,6 +465,26 @@ impl Fetcher {
         Ok(raw.into_text())
     }
 
+    /// Makes one request of a navigation, for callers that show each step:
+    /// a redirect is returned as it is, without its body, and any type of
+    /// content is accepted. Otherwise like [`Fetcher::navigate`].
+    pub async fn visit(&self, visit: Visit<'_>) -> Result<RawResponse, FetchError> {
+        let method = Method::from_bytes(visit.method.as_bytes())
+            .ok()
+            .filter(|m| !matches!(*m, Method::CONNECT | Method::TRACE))
+            .ok_or_else(|| FetchError::Http(format!("method `{}` not allowed", visit.method)))?;
+        let request = Navigation {
+            method,
+            body: visit.body.map(Bytes::from),
+            jar: visit.jar,
+            referrer: visit.referrer,
+            headers: visit.headers,
+            one_step: true,
+            ..Navigation::default()
+        };
+        self.uncached(visit.url, false, &request).await
+    }
+
     /// Makes a request for a script, as `fetch` and `XMLHttpRequest` do.
     ///
     /// Anything another origin would not get from a plain link or form is
@@ -465,6 +518,7 @@ impl Fetcher {
             referrer: None,
             page: Some(call.page),
             headers: call.headers,
+            one_step: false,
         };
         let raw = self.uncached(call.url, false, &request).await?;
         if foreign && jar.is_some() {
@@ -688,7 +742,11 @@ impl Fetcher {
                 // empty body without one.
                 builder = builder.header(CONTENT_LENGTH, body.len());
             }
-            if navigation.page.is_none() && payload.is_some() {
+            let typed = |(name, _): &(String, String)| name.eq_ignore_ascii_case("content-type");
+            if navigation.page.is_none()
+                && payload.is_some()
+                && !navigation.headers.iter().any(typed)
+            {
                 builder = builder.header(CONTENT_TYPE, "application/x-www-form-urlencoded");
             }
             // Other websites get fewer cookies, and the least when it is
@@ -719,7 +777,7 @@ impl Fetcher {
                     builder = builder.header(IF_MODIFIED_SINCE, modified.as_str());
                 }
             }
-            let mut accept = if document_only {
+            let mut accept = if document_only || navigation.one_step {
                 DOCUMENT_ACCEPT
             } else {
                 "*/*"
@@ -733,12 +791,15 @@ impl Fetcher {
                     }
                 }
             }
-            let request = builder
+            let mut request = builder
                 .header(USER_AGENT, self.user_agent.clone())
                 .header(ACCEPT, accept)
                 .header(ACCEPT_ENCODING, "gzip, deflate, br")
                 .body(Full::new(payload.clone().unwrap_or_default()))
                 .map_err(|e| FetchError::Http(e.to_string()))?;
+            for (name, value) in self.always.iter() {
+                request.headers_mut().insert(name.clone(), value.clone());
+            }
             let response = match self.send(request).await {
                 Ok(response) => response,
                 Err(e) if retry && went_silent(&e) => {
@@ -760,6 +821,23 @@ impl Fetcher {
                 return Ok(Fetched::NotModified(cache::CacheMeta::from_headers(
                     response.headers(),
                 )));
+            }
+
+            if navigation.one_step
+                && status.is_redirection()
+                && response.headers().contains_key(LOCATION)
+            {
+                let meta = cache::CacheMeta::from_headers(response.headers());
+                let raw = RawResponse {
+                    url: current,
+                    status: status.as_u16(),
+                    content_type: None,
+                    headers: readable(response.headers()),
+                    body: Vec::new(),
+                    elapsed: Duration::ZERO,
+                    from_cache: false,
+                };
+                return Ok(Fetched::Full(raw, meta));
             }
 
             if status.is_redirection()
@@ -807,12 +885,7 @@ impl Fetcher {
             if declared.is_some_and(|len| len > limit) {
                 return Err(FetchError::TooLarge { limit });
             }
-            let all = headers
-                .iter()
-                .filter_map(|(name, value)| {
-                    Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
-                })
-                .collect();
+            let all = readable(headers);
             let encoding = headers
                 .get(CONTENT_ENCODING)
                 .and_then(|v| v.to_str().ok())
@@ -868,6 +941,25 @@ struct Navigation<'a> {
     /// The page whose script makes this request.
     page: Option<&'a Url>,
     headers: &'a [(String, String)],
+    /// Stop at a redirect.
+    one_step: bool,
+}
+
+/// One request of a navigation, for [`Fetcher::visit`].
+#[derive(Debug)]
+pub struct Visit<'a> {
+    /// Where to go.
+    pub url: &'a Url,
+    /// The method, in upper case.
+    pub method: &'a str,
+    /// Headers for this request only.
+    pub headers: &'a [(String, String)],
+    /// What to send; a form unless `headers` has a content type.
+    pub body: Option<Vec<u8>>,
+    /// Where cookies come from and go to.
+    pub jar: Option<&'a CookieJar>,
+    /// The page the navigation started from.
+    pub referrer: Option<&'a Url>,
 }
 
 /// Which requests of a script carry cookies.
@@ -932,6 +1024,14 @@ fn is_simple_header(name: &str, value: &str) -> bool {
         }
         _ => false,
     }
+}
+
+/// The headers whose values are text.
+fn readable(headers: &http::HeaderMap) -> Vec<(String, String)> {
+    let text = |(name, value): (&http::HeaderName, &HeaderValue)| {
+        Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
+    };
+    headers.iter().filter_map(text).collect()
 }
 
 fn header<'a>(headers: &'a [(String, String)], name: &str) -> &'a str {
@@ -1051,6 +1151,40 @@ mod tests {
 
     fn fetcher() -> Fetcher {
         Fetcher::new(&FetchConfig::default()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_visit_shows_redirects_and_takes_any_content() {
+        let server = FixtureServer::start().await;
+        let (redirect, items) = (server.url("/redirect"), server.url("/api/items.json"));
+        fn visit(url: &Url) -> Visit<'_> {
+            Visit {
+                url,
+                method: "GET",
+                headers: &[],
+                body: None,
+                jar: None,
+                referrer: None,
+            }
+        }
+        let step = fetcher().visit(visit(&redirect)).await.unwrap();
+        assert_eq!(step.status, 307);
+        assert_eq!(header(&step.headers, "location"), "/article");
+        let data = fetcher().visit(visit(&items)).await.unwrap();
+        assert_eq!(data.status, 200);
+    }
+
+    #[tokio::test]
+    async fn headers_can_be_sent_with_every_request() {
+        let server = FixtureServer::start().await;
+        let set = |name: &str, value: &str| vec![(name.to_owned(), value.to_owned())];
+        let named = fetcher().with_headers(&set("User-Agent", "Me/1")).unwrap();
+        assert_eq!(named.user_agent(), "Me/1");
+        let asking = fetcher().with_headers(&set("X-Asked", "always")).unwrap();
+        let echoed = asking.get_resource(&server.url("/echo")).await.unwrap();
+        assert!(echoed.body.contains("asked=always"), "{}", echoed.body);
+        assert!(fetcher().with_headers(&set("a b", "c")).is_err());
+        assert!(fetcher().with_headers(&set("a", "c\r\nd: e")).is_err());
     }
 
     #[tokio::test]
