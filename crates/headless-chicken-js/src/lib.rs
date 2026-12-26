@@ -11,14 +11,16 @@
 //!   immediately in wall time, so JS-rendered pages settle in milliseconds;
 //! * `fetch`/`XMLHttpRequest` go through a caller-supplied [`ResourceLoader`].
 //!
-//! Every run is bounded: memory limit, stack limit, wall-clock budget
+//! Every run is bounded: memory limit, stack limit, time budget
 //! (enforced inside the interpreter, so `while (true) {}` is stopped),
 //! timer count, virtual-time horizon, number of network loads and size of the
 //! document.
 
 mod bindings;
+mod budget;
 mod crypto;
 mod gl;
+mod inspect;
 mod modules;
 mod prelude_cache;
 mod wasm;
@@ -37,6 +39,9 @@ use rquickjs::{
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use budget::Budget;
+pub use inspect::Inspector;
+
 /// Script `type` values that are executed as classic scripts.
 const CLASSIC_TYPES: &[&str] = &[
     "",
@@ -52,6 +57,12 @@ const CLASSIC_TYPES: &[&str] = &[
 ///
 /// Called synchronously from the JavaScript thread.
 pub trait ResourceLoader {
+    /// Whether `load` would answer without waiting for a download that was
+    /// started before.
+    fn is_here(&self, _url: &Url) -> bool {
+        true
+    }
+
     /// Fetches `url` and returns its status and body as text.
     fn load(&mut self, url: &Url) -> Result<(u16, String), String>;
 
@@ -254,9 +265,11 @@ pub struct JsConfig {
     pub memory_limit: usize,
     /// Interpreter stack limit in bytes.
     pub max_stack: usize,
-    /// Wall-clock budget for all scripts, events and timers.
+    /// Processor time all scripts, events and timers may use together.
     ///
-    /// Waiting for the network does not count; see `network_budget`.
+    /// Waiting for the network does not count; see `network_budget`. When
+    /// the computer is busy with other work, a run may take up to three times
+    /// as long on the clock.
     pub time_budget: Duration,
     /// Total time one load or action may spend waiting for the network.
     /// Later requests fail once it is used up.
@@ -425,7 +438,7 @@ pub struct JsReport {
     pub errors: Vec<String>,
     /// Console output (capped).
     pub console: Vec<ConsoleLine>,
-    /// True when the wall-clock budget stopped execution.
+    /// True when the time budget stopped execution.
     pub timed_out: bool,
     /// Network loads made by scripts (external scripts, `fetch`, XHR).
     #[serde(default)]
@@ -555,9 +568,14 @@ pub(crate) struct State {
     /// Read when a module first needs it.
     imports: Option<modules::ImportMap>,
     pub(crate) started: Instant,
+    /// How much of the time since `started` the page's clock shows already,
+    /// in milliseconds. Zero unless the clock follows real time.
+    pub(crate) clock_base: f64,
+    /// Who watches and drives this page, for [`JsPage::inspected`].
+    inspector: Option<Box<dyn Inspector>>,
     pub(crate) user_agent: String,
     pub(crate) viewport: Viewport,
-    deadline: Rc<Cell<Instant>>,
+    deadline: Rc<Budget>,
     stop: Option<Arc<AtomicBool>>,
     network_left: Duration,
     /// Longest wait for the next answer.
@@ -637,7 +655,7 @@ impl State {
         doc: Document,
         loader: Box<dyn ResourceLoader>,
         config: &JsConfig,
-        deadline: Rc<Cell<Instant>>,
+        deadline: Rc<Budget>,
     ) -> Self {
         Self {
             doc,
@@ -650,6 +668,8 @@ impl State {
             executed: std::collections::HashSet::new(),
             imports: None,
             started: Instant::now(),
+            clock_base: 0.0,
+            inspector: None,
             user_agent: config.user_agent.clone(),
             viewport: config.viewport,
             deadline,
@@ -687,7 +707,7 @@ impl State {
     }
 
     fn expired(&self) -> bool {
-        is_set(self.stop.as_ref()) || Instant::now() >= self.deadline.get()
+        is_set(self.stop.as_ref()) || self.deadline.is_used_up()
     }
 
     /// Runs `wait`, which blocks on the network, without charging the page's
@@ -697,7 +717,7 @@ impl State {
         let result = wait(self);
         let waited = started.elapsed();
         self.network_left = self.network_left.saturating_sub(waited);
-        self.deadline.set(self.deadline.get() + waited);
+        self.deadline.extend(waited);
         result
     }
 
@@ -729,7 +749,7 @@ impl State {
         &mut self,
         ask: impl FnOnce(&mut dyn Painter, Instant) -> T,
     ) -> T {
-        let deadline = self.deadline.get();
+        let deadline = self.deadline.deadline();
         let painter = self.painter.get_or_insert_with(|| self.loader.painter());
         painter
             .as_deref_mut()
@@ -786,7 +806,7 @@ impl State {
 
     fn time_left(&self) -> Duration {
         self.deadline
-            .get()
+            .deadline()
             .saturating_duration_since(Instant::now())
     }
 
@@ -954,6 +974,9 @@ impl State {
     }
 
     pub(crate) fn console(&mut self, level: &str, text: &str) {
+        if let Some(inspector) = &mut self.inspector {
+            return inspector.log(level, text);
+        }
         if self.report.console.len() < MAX_CONSOLE_LINES {
             self.report.console.push(ConsoleLine {
                 level: clip(level),
@@ -963,6 +986,9 @@ impl State {
     }
 
     pub(crate) fn error(&mut self, message: String) {
+        if let Some(inspector) = &mut self.inspector {
+            return inspector.log("error", &message);
+        }
         if self.report.errors.len() < MAX_ERRORS {
             self.report.errors.push(clip(&message));
         }
@@ -1062,10 +1088,12 @@ pub struct JsPage {
     // Field order is drop order: contexts must go before the runtime.
     /// Global objects of the page's workers.
     realms: RefCell<Vec<Context>>,
+    /// Set for a page with an [`Inspector`].
+    inspection: Option<inspect::Inspection>,
     context: Context,
     runtime: Runtime,
     state: Rc<RefCell<State>>,
-    deadline: Rc<Cell<Instant>>,
+    deadline: Rc<Budget>,
     interrupted: Rc<Cell<bool>>,
     config: JsConfig,
 }
@@ -1084,6 +1112,8 @@ pub struct Navigation {
     /// `application/x-www-form-urlencoded` body for a `POST` form; `None`
     /// means `GET`.
     pub form: Option<String>,
+    /// The `target` of the link or form, such as `_blank`; empty without one.
+    pub target: String,
 }
 
 /// Why an interaction failed.
@@ -1130,8 +1160,7 @@ impl JsPage {
         config: &JsConfig,
         wait: &Wait,
     ) -> Result<Self, Box<(Document, JsReport)>> {
-        let started = Instant::now();
-        let deadline = Rc::new(Cell::new(started + config.time_budget));
+        let deadline = Rc::new(Budget::new(config.time_budget));
         let state = State::new(doc, loader, config, Rc::clone(&deadline));
         let state = Rc::new(RefCell::new(state));
         let page = match Self::start(&state, config, deadline) {
@@ -1148,7 +1177,7 @@ impl JsPage {
     fn start(
         state: &Rc<RefCell<State>>,
         config: &JsConfig,
-        deadline: Rc<Cell<Instant>>,
+        deadline: Rc<Budget>,
     ) -> Result<Self, String> {
         let runtime = Runtime::new().map_err(|e| e.to_string())?;
         runtime.set_memory_limit(config.memory_limit);
@@ -1172,10 +1201,10 @@ impl JsPage {
             let config = config.clone();
             stop = {
                 let (deadline, config) = (Rc::clone(&deadline), config.clone());
-                Rc::new(move || config.stopped() || Instant::now() >= deadline.get())
+                Rc::new(move || config.stopped() || deadline.is_used_up())
             };
             runtime.set_interrupt_handler(Some(Box::new(move || {
-                let stop = config.stopped() || Instant::now() >= deadline.get();
+                let stop = config.stopped() || deadline.is_used_up();
                 if stop {
                     interrupted.set(true);
                 }
@@ -1205,6 +1234,7 @@ impl JsPage {
         })?;
         Ok(Self {
             realms: RefCell::default(),
+            inspection: None,
             context,
             runtime,
             state: Rc::clone(state),
@@ -1214,17 +1244,21 @@ impl JsPage {
         })
     }
 
+    /// Parser-inserted scripts first, then modules and `defer` scripts.
+    fn initial_scripts(&self) -> VecDeque<NodeId> {
+        let st = self.state.borrow();
+        let (now, later): (Vec<NodeId>, Vec<NodeId>) = st
+            .doc
+            .elements_by_tag("script")
+            .into_iter()
+            .partition(|&id| !script_kind(&st.doc, id).deferred(&st.doc, id));
+        now.into_iter().chain(later).collect()
+    }
+
     fn run_initial(&self, wait: &Wait) {
-        // Parser-inserted scripts first, then modules and `defer` scripts.
-        let (now, later): (Vec<NodeId>, Vec<NodeId>) = {
-            let st = self.state.borrow();
-            st.doc
-                .elements_by_tag("script")
-                .into_iter()
-                .partition(|&id| !script_kind(&st.doc, id).deferred(&st.doc, id))
-        };
+        let scripts = self.initial_scripts();
         self.context.with(|ctx| {
-            for script in now.into_iter().chain(later) {
+            for script in scripts {
                 if self.state.borrow().expired() {
                     break;
                 }
@@ -1421,15 +1455,15 @@ impl JsPage {
     }
 
     fn note_timeout(&self) {
-        if self.interrupted.get() || Instant::now() >= self.deadline.get() {
+        if self.interrupted.get() || self.deadline.is_used_up() {
             self.state.borrow_mut().report.timed_out = true;
         }
     }
 
-    /// Gives the next call a fresh wall-clock budget.
+    /// Gives the next call a fresh time budget.
     fn renew_budget(&self) {
         self.interrupted.set(false);
-        self.deadline.set(Instant::now() + self.config.time_budget);
+        self.deadline.renew(self.config.time_budget);
         let mut st = self.state.borrow_mut();
         st.network_left = self.config.network_budget;
         st.loads_left = self.config.max_loads;
@@ -1596,21 +1630,24 @@ impl JsPage {
         });
         let mut raw = raw?.into_iter();
         let (url, method, body) = (raw.next()?, raw.next()?, raw.next()?);
+        let target = raw.next().unwrap_or_default();
         let form = (method == "POST").then_some(body);
         let url = Url::parse(&url).ok()?;
-        matches!(url.scheme(), "http" | "https").then_some(Navigation { url, form })
+        matches!(url.scheme(), "http" | "https").then_some(Navigation { url, form, target })
     }
 
     /// Stops the page and returns its document and report.
     pub fn finish(self) -> (Document, JsReport) {
         let Self {
             realms,
+            inspection,
             context,
             runtime,
             state,
             ..
         } = self;
         drop(realms);
+        drop(inspection);
         drop(context);
         drop(runtime);
         into_parts(state)
@@ -1766,6 +1803,7 @@ fn run_script(ctx: &rquickjs::Ctx<'_>, state: &Rc<RefCell<State>>, script: NodeI
         }
     };
 
+    let name_of = inspect::script_name(state, script);
     // `document.currentScript` is null while a module runs.
     let classic = module.is_none();
     if classic {
@@ -1791,7 +1829,7 @@ fn run_script(ctx: &rquickjs::Ctx<'_>, state: &Rc<RefCell<State>>, script: NodeI
             // assigning read-only props).
             let mut options = rquickjs::context::EvalOptions::default();
             options.strict = false;
-            options.filename = Some(format!("script-{handle}.js"));
+            options.filename = Some(name_of.unwrap_or_else(|| format!("script-{handle}.js")));
             ctx.eval_with_options::<(), _>(source, options)
                 .catch(ctx)
                 .map(|()| None)
@@ -1806,11 +1844,11 @@ fn run_script(ctx: &rquickjs::Ctx<'_>, state: &Rc<RefCell<State>>, script: NodeI
     match result {
         Ok(Some(promise)) => {
             if let Some(Err(err)) = promise.result::<()>().map(|r| r.catch(ctx)) {
-                state.borrow_mut().error(err.to_string());
+                inspect::uncaught(ctx, state, err);
             }
         }
         Ok(None) => {}
-        Err(err) => state.borrow_mut().error(err.to_string()),
+        Err(err) => inspect::uncaught(ctx, state, err),
     }
 }
 

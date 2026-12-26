@@ -19,8 +19,8 @@ pub const MAX_COOKIE_BYTES: usize = 4096;
 
 /// Which navigations started by other websites a cookie goes along with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SameSite {
-    /// All of them.
+pub enum SameSite {
+    /// All of them. Also stands for a cookie that does not say.
     None,
     /// Links, but not forms that `POST`.
     Lax,
@@ -28,22 +28,33 @@ enum SameSite {
     Strict,
 }
 
-#[derive(Debug, Clone)]
-struct Cookie {
-    name: String,
-    value: String,
-    domain: String,
-    host_only: bool,
-    path: String,
-    secure: bool,
+/// One cookie of a [`CookieJar`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cookie {
+    /// Its name.
+    pub name: String,
+    /// Its value.
+    pub value: String,
+    /// The host it belongs to, without a leading dot.
+    pub domain: String,
+    /// Whether subdomains of `domain` do not get it.
+    pub host_only: bool,
+    /// Requests to this path and below carry it.
+    pub path: String,
+    /// Only for encrypted connections.
+    pub secure: bool,
     /// Hidden from scripts.
-    http_only: bool,
-    same_site: SameSite,
-    expires: Option<SystemTime>,
+    pub http_only: bool,
+    /// Which navigations from other websites carry it.
+    pub same_site: SameSite,
+    /// When it goes away; `None` for a session cookie.
+    pub expires: Option<SystemTime>,
 }
 
 impl Cookie {
-    fn matches(&self, url: &Url, now: SystemTime) -> bool {
+    /// Whether a request to `url` at the time `now` would carry this cookie,
+    /// wherever it comes from.
+    pub fn matches(&self, url: &Url, now: SystemTime) -> bool {
         let Some(host) = url.host_str() else {
             return false;
         };
@@ -88,6 +99,47 @@ impl CookieJar {
         // A panic while holding the lock cannot leave the list half
         // updated (every change is a single push, remove or retain).
         self.cookies.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A copy of every cookie that has not expired, oldest first.
+    pub fn list(&self) -> Vec<Cookie> {
+        let now = SystemTime::now();
+        let mut cookies = self.lock();
+        cookies.retain(|c| c.expires.is_none_or(|at| at > now));
+        cookies.clone()
+    }
+
+    /// Stores a cookie as it is, in place of one with the same name, domain
+    /// and path. Returns `false` for one no website could have set: without a
+    /// name or domain, too long, or with characters that end a header field.
+    pub fn put(&self, cookie: Cookie) -> bool {
+        let broken = |text: &str| text.contains(|c: char| c == ';' || c.is_control());
+        if cookie.name.is_empty()
+            || cookie.name.contains('=')
+            || cookie.domain.is_empty()
+            || !cookie.path.starts_with('/')
+            || cookie.name.len() + cookie.value.len() >= MAX_COOKIE_BYTES
+            || cookie.domain.len() + cookie.path.len() > MAX_COOKIE_BYTES
+            || [&cookie.name, &cookie.value, &cookie.domain, &cookie.path]
+                .into_iter()
+                .any(|text| broken(text))
+        {
+            return false;
+        }
+        let mut cookies = self.lock();
+        cookies.retain(|c| {
+            !(c.name == cookie.name && c.domain == cookie.domain && c.path == cookie.path)
+        });
+        if cookies.len() >= MAX_COOKIES {
+            cookies.remove(0);
+        }
+        cookies.push(cookie);
+        true
+    }
+
+    /// Removes the cookies `unwanted` picks.
+    pub fn remove(&self, unwanted: impl Fn(&Cookie) -> bool) {
+        self.lock().retain(|c| !unwanted(c));
     }
 
     /// The `Cookie` header to send to `url`, if any cookie applies.
@@ -328,6 +380,28 @@ mod tests {
 
     fn url(s: &str) -> Url {
         Url::parse(s).unwrap()
+    }
+
+    #[test]
+    fn cookies_can_be_listed_put_and_removed() {
+        let jar = CookieJar::new();
+        jar.store(&url("https://a.test/x/"), "sid=1; HttpOnly; Secure");
+        let listed = jar.list();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].http_only && listed[0].host_only && listed[0].path == "/x");
+        let mut other = listed[0].clone();
+        other.name = "lang".into();
+        other.path = "/".into();
+        assert!(jar.put(other.clone()));
+        assert!(jar.put(other.clone()), "replaces itself");
+        assert_eq!(jar.len(), 2);
+        for bad in ["", "a;b", "a\r\nx", "a=b"] {
+            other.name = bad.into();
+            assert!(!jar.put(other.clone()), "{bad:?}");
+        }
+        jar.remove(|c| c.name == "sid");
+        let header = jar.header_for(&url("https://a.test/x/y"));
+        assert_eq!(header.as_deref(), Some("lang=1"));
     }
 
     #[test]

@@ -949,7 +949,7 @@ fn probe_prelude_eval() {
             Document::parse("<body></body>", None),
             Box::new(NoNetwork),
             &JsConfig::default(),
-            Rc::new(Cell::new(Instant::now() + Duration::from_secs(3))),
+            Rc::new(Budget::new(Duration::from_secs(3))),
         )));
         let rt = Runtime::new().unwrap();
         let ctx = Context::full(&rt).unwrap();

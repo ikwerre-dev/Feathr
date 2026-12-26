@@ -17,6 +17,7 @@ categories = ["web-programming", "command-line-utilities"]
 [workspace.dependencies]
 # Internal crates
 headless-chicken = { path = "crates/headless-chicken", version = "0.1.0" }
+headless-chicken-cdp = { path = "crates/headless-chicken-cdp", version = "0.1.0" }
 headless-chicken-dom = { path = "crates/headless-chicken-dom", version = "0.1.0" }
 headless-chicken-gl = { path = "crates/headless-chicken-gl", version = "0.1.0" }
 headless-chicken-js = { path = "crates/headless-chicken-js", version = "0.1.0" }
@@ -34,6 +35,7 @@ axum = "0.8.9"
 base64 = "0.23.1"
 blake3 = "1.8.8"
 cssparser = "0.38.0"
+cpu-time = "1"
 data-url = "0.3.2"
 html5ever = "0.40.1"
 memchr = "2.8.3"

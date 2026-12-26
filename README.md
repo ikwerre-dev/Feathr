@@ -283,10 +283,11 @@ make frontend   # terminal 2: http://localhost:5173 (demo: /demo.html)
 | **0.3** ✅ | Native rendering and full-page screenshots |
 | **0.4** ✅ | Interaction: click, type, forms, cookies, navigation, sessions, MCP |
 | 0.5 | Import maps, more Web APIs, images in more formats |
-| 0.6 | CDP compatibility so Puppeteer/Playwright scripts can connect |
+| **0.6** ✅ | CDP compatibility so Puppeteer/Playwright scripts can connect |
 | 0.7 | Official TypeScript and Python SDKs |
 
 How it is built: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Puppeteer and Playwright: [docs/CDP.md](docs/CDP.md).
 
 ## Contributing
 

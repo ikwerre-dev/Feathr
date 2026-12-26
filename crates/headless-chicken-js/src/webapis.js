@@ -863,6 +863,7 @@ __headless_chicken_withInternals((I) => {
   }
   class XMLSerializer {
     serializeToString(node) {
+      if (node instanceof DocumentType) return `<!DOCTYPE ${node.name}>`;
       return node.outerHTML ?? node.documentElement?.outerHTML ?? node.textContent ?? "";
     }
   }

@@ -365,7 +365,7 @@ impl Browser {
         let mut parse_time = parse_started.elapsed();
 
         if let Some(preloads) = render {
-            preloads.start(crate::loader::render_urls(&document));
+            preloads.start(crate::loader::render_urls(&document), None);
         }
 
         let mut js_report = None;
@@ -801,6 +801,10 @@ mod tests {
             selectors: vec!["h1".into(), "p.lead".into()],
             links: true,
             text: true,
+            html: true,
+            markdown: true,
+            tables: true,
+            metadata: true,
             js: None,
             block_trackers: None,
             wait: Wait::default(),
@@ -810,6 +814,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(report.matches["h1"][0].text, "Headless Chicken fixture");
+        let markdown = report.markdown.unwrap();
+        assert!(markdown.contains("# Headless Chicken fixture"), "{markdown}");
+        assert!(report.html.unwrap().contains("<h1"));
+        assert!(report.metadata.is_some() && report.tables.is_some());
         assert_eq!(report.matches["p.lead"][0].text, "Light as a feather.");
         let links = report.links.unwrap();
         assert_eq!(links.len(), 2);

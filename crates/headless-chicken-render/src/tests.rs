@@ -545,3 +545,21 @@ fn jpegs_are_smaller_pictures() {
         Err(RenderError::InvalidSize { .. })
     ));
 }
+
+#[test]
+fn a_closed_select_shows_its_choice() {
+    let width = |options: &str| {
+        let html =
+            format!("<style>body{{margin:0;background:#fff}}</style><select>{options}</select>");
+        let shot = screenshot(&html, None, &Offline, &RenderOptions::default()).unwrap();
+        let mut painter = Painter::new();
+        let (id, _, _) = painter.decode(shot.png).unwrap();
+        let pixels = painter.read(id, 0, 3, 400, 12).unwrap();
+        pixels.chunks_exact(4).filter(|p| p[0] < 100).count()
+    };
+    let empty = width("");
+    assert!(width("<option>Red</option><option>Blue</option>") > empty + 20);
+    assert!(
+        width("<option>i</option><option selected>MMMMMM</option>") > width("<option>i</option>")
+    );
+}

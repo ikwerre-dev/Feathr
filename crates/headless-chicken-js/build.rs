@@ -10,7 +10,7 @@ use std::{env, fs};
 use rquickjs::module::{WriteOptions, WriteOptionsEndianness};
 use rquickjs::{CatchResultExt, Context, Module, Runtime};
 
-const CHUNKS: [&str; 13] = [
+const CHUNKS: [&str; 15] = [
     "prelude",
     "automation",
     "webapis",
@@ -24,6 +24,8 @@ const CHUNKS: [&str; 13] = [
     "webgl",
     "realm",
     "wasm",
+    "inspector",
+    "xpath",
 ];
 
 fn main() -> Result<(), Box<dyn Error>> {

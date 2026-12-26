@@ -175,8 +175,9 @@ impl Copy {
             ..Default::default()
         });
         doc.add_user_agent_stylesheet(UserAgentStylesheet::parse(&format!(
-            "{}{STILL}",
-            crate::TOP_LAYER
+            "{}{}{STILL}",
+            crate::TOP_LAYER,
+            crate::CONTROLS
         )));
         let root = doc.root_node().id;
         Self {
@@ -436,8 +437,45 @@ impl Copy {
 
     fn element_at(&mut self, x: f64, y: f64) -> Option<NodeId> {
         self.settle();
-        let found = self.doc.element_from_point(x as f32, y as f32)?;
-        self.nodes.get(&found).copied()
+        let (width, height) = self.doc.viewport().window_size;
+        if x < 0.0 || y < 0.0 || x > width.into() || y > height.into() {
+            return None;
+        }
+        // Points are found where things were laid out. Only what is fixed
+        // to the window stays there when the page scrolls.
+        let at = self.doc.viewport_scroll();
+        let scrolled = at.x != 0.0 || at.y != 0.0;
+        let fixed = scrolled
+            .then(|| self.doc.hit(x as f32, y as f32))
+            .flatten()
+            .filter(|hit| self.is_fixed(hit.node_id));
+        let hit = fixed.or_else(|| self.doc.hit((x + at.x) as f32, (y + at.y) as f32));
+        let Some(hit) = hit else {
+            let root = self.doc.try_root_element()?.id;
+            return self.nodes.get(&root).copied();
+        };
+        let mut id = hit.node_id;
+        loop {
+            let node = self.doc.get_node(id)?;
+            if node.is_element()
+                && let Some(found) = self.nodes.get(&id)
+            {
+                return Some(*found);
+            }
+            id = node.parent?;
+        }
+    }
+
+    fn is_fixed(&self, mut id: BoxId) -> bool {
+        while let Some(node) = self.doc.get_node(id) {
+            let position = node.primary_styles().map(|s| s.get_box().position);
+            if position == Some(style::values::computed::PositionProperty::Fixed) {
+                return true;
+            }
+            let Some(parent) = node.parent else { break };
+            id = parent;
+        }
+        false
     }
 
     fn scroll(&mut self, id: NodeId, x: f64, y: f64) {

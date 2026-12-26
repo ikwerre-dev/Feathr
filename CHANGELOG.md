@@ -7,6 +7,12 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Puppeteer and Playwright scripts can connect: `headless-chicken cdp` serves
+  the Chrome DevTools Protocol on localhost, refuses requests from web pages
+  and can ask for a token. See [docs/CDP.md](docs/CDP.md).
+- `Browser::tab` in the library: a page that runs in real time, with a
+  `Traffic` that sees, answers or refuses its requests.
+- `document.evaluate` (XPath).
 - WebAssembly: functions are turned into JavaScript the first time they are
   called and run under the same time and memory limits as every script.
 - Web workers and shared workers, each with a global object of its own, on

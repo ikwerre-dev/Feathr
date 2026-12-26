@@ -42,6 +42,10 @@ pub(crate) enum Chunk {
     Realm,
     /// WebAssembly (`wasm.js`).
     Wasm,
+    /// Commands of developer tools (`inspector.js`).
+    Inspector,
+    /// `document.evaluate` for developer tools (`xpath.js`).
+    XPath,
 }
 
 impl Chunk {
@@ -60,6 +64,8 @@ impl Chunk {
             "webgl" => Some(Self::Webgl),
             "realm" => Some(Self::Realm),
             "wasm" => Some(Self::Wasm),
+            "inspector" => Some(Self::Inspector),
+            "xpath" => Some(Self::XPath),
             _ => None,
         }
     }
@@ -79,6 +85,8 @@ impl Chunk {
             Self::Webgl => "webgl",
             Self::Realm => "realm",
             Self::Wasm => "wasm",
+            Self::Inspector => "inspector",
+            Self::XPath => "xpath",
         }
     }
 
@@ -102,6 +110,8 @@ impl Chunk {
             Self::Webgl => made!("webgl"),
             Self::Realm => made!("realm"),
             Self::Wasm => made!("wasm"),
+            Self::Inspector => made!("inspector"),
+            Self::XPath => made!("xpath"),
         }
     }
 }

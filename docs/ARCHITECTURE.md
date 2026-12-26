@@ -16,6 +16,7 @@ kilobytes and microseconds, not megabytes and hundreds of milliseconds.**
 
 ```
 headless-chicken-cli ──► headless-chicken-server ──► headless-chicken ──┬──► headless-chicken-dom
+                    └──► headless-chicken-cdp ─────► headless-chicken    │
                                                                         ├──► headless-chicken-net
                                                                         ├──► headless-chicken-js ──► headless-chicken-dom, headless-chicken-gl
                                                                         ├──► headless-chicken-render
@@ -32,7 +33,8 @@ headless-chicken-cli ──► headless-chicken-server ──► headless-chicke
 | `headless-chicken-signature` | Structural hash, content hash and simhash per page; bounded `PlanCache`. |
 | `headless-chicken`           | `Browser`: shared fetcher, concurrency semaphore, plan cache; `open`, `report`, `report_many`. |
 | `headless-chicken-server`    | JSON API over HTTP (axum). |
-| `headless-chicken-cli`       | The `headless-chicken` binary: `open`, `batch`, `screenshot`, `run`, `serve`, `mcp`. |
+| `headless-chicken-cdp`       | Chrome DevTools Protocol over WebSockets, for Puppeteer and Playwright. |
+| `headless-chicken-cli`       | The `headless-chicken` binary: `open`, `batch`, `screenshot`, `run`, `serve`, `cdp`, `mcp`. |
 | `headless-chicken-testkit`   | Local fixture server for tests (not published). |
 
 ## Life of a page
@@ -127,6 +129,17 @@ reuses the last picture, and a slow page gets fewer frames, not a backlog.
 `headless-chicken run`, `POST /v1/run`, the `/v1/sessions` endpoints and the MCP server
 (`headless-chicken mcp`) are thin layers over `Session`.
 
+## Developer tools
+
+`headless-chicken-cdp` gives each page a thread that owns a `Tab`: a page kept
+open whose clock is the real one. `Tab::turn` runs what is due and `Tab::rest`
+sleeps until a timer, an answer from the network or a command (through
+`TabControl::wake`) needs it, so an idle page uses no CPU. `inspector.js`, loaded
+only into such pages, keeps the objects that clients hold and carries out the
+commands that need the DOM. A `Traffic` sees every request of a tab and
+may answer, change or refuse it. The hub knows connections, sessions, contexts
+and pages, and passes messages between them. See [CDP.md](CDP.md).
+
 ## Rendering
 
 `Browser::screenshot` serializes the post-JavaScript DOM and hands it to
@@ -191,5 +204,5 @@ with that plan attached, so the agent can skip discovery.
 | **0.3** ✅ | Rendering: style → layout → paint (Stylo, Taffy, Vello) and full-page screenshots |
 | **0.4** ✅ | Interaction: click, type, forms, navigation history, cookies, sessions, MCP |
 | 0.5 | Import maps, more Web APIs, broader image format support |
-| 0.6 | CDP compatibility layer so existing Puppeteer/Playwright scripts can connect |
+| **0.6** ✅ | CDP compatibility layer so existing Puppeteer/Playwright scripts can connect |
 | 0.7 | Official SDKs (TypeScript, Python) over the native API |
