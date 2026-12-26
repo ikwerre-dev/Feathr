@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use headless_chicken_dom::{Document, MAX_DOM_BYTES, NodeId};
+use headless_chicken_dom::{Change, Document, Geometry, Limits, MAX_DOM_BYTES, NodeId};
 use rquickjs::{CatchResultExt, Context, Function, IntoJs, Module, Runtime, TypedArray, Value};
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -82,6 +82,13 @@ pub trait ResourceLoader {
 
     /// Sends a message over a connection, or closes it.
     fn say(&mut self, _id: u32, _said: PageEvent) {}
+
+    /// The layout of the page, for scripts that ask where things are and how
+    /// they look. Called once, the first time one does. `None` (the default)
+    /// makes every element look as if it had no box.
+    fn layout(&mut self, _viewport: Viewport) -> Option<Box<dyn PageLayout>> {
+        None
+    }
 
     /// What `document.cookie` shows, or `None` (the default) when this
     /// loader keeps no cookies.
@@ -171,6 +178,26 @@ impl PageEvent {
 /// Response headers pages never see.
 fn hidden_header(name: &str) -> bool {
     matches!(name, "set-cookie" | "set-cookie2")
+}
+
+/// The layout of a page that scripts are changing. An answer that would take
+/// longer than `patience` is given up.
+pub trait PageLayout {
+    /// Follows changes of the document. Returns whether
+    /// [`load`](Self::load) should run before anything is asked.
+    fn apply(&mut self, changes: Vec<Change>, patience: Duration) -> bool;
+    /// Loads the stylesheets the page needs now.
+    fn load(&mut self, patience: Duration);
+    /// Where an element is, if it has a box.
+    fn geometry(&mut self, id: NodeId, patience: Duration) -> Option<Geometry>;
+    /// The value of a CSS property as `getComputedStyle` gives it.
+    fn style(&mut self, id: NodeId, property: String, patience: Duration) -> Option<String>;
+    /// The topmost element at a point of the viewport.
+    fn element_at(&mut self, x: f64, y: f64, patience: Duration) -> Option<NodeId>;
+    /// Scrolls an element, or the page if it is the root element.
+    fn scroll(&mut self, id: NodeId, x: f64, y: f64, patience: Duration);
+    /// Whether a condition as in `@supports` holds.
+    fn supports(&mut self, condition: String, patience: Duration) -> bool;
 }
 
 /// A loader that refuses every request. Useful for tests and offline runs.
@@ -305,6 +332,17 @@ pub struct Wait {
 fn is_idle(until: &WaitUntil) -> bool {
     *until == WaitUntil::Idle
 }
+
+/// How much of a document is laid out for scripts: as deep as browsers nest
+/// elements, and more nodes than any real page has.
+const LAID_OUT: Limits = Limits {
+    depth: 512,
+    nodes: 100_000,
+    text: usize::MAX,
+};
+
+/// Longest wait for stylesheets when a script first asks for the layout.
+const LAYOUT_PATIENCE: Duration = Duration::from_secs(5);
 
 /// Most WebSockets and event streams a page may have open.
 const MAX_CONNECTIONS: usize = 32;
@@ -489,6 +527,10 @@ pub(crate) struct State {
     fetched: VecDeque<(u32, PageEvent)>,
     /// Set when a promise was rejected without a handler.
     rejections: Rc<Cell<bool>>,
+    /// Made when a script first needs it; `Some(None)` if there is none.
+    layout: Option<Option<Box<dyn PageLayout>>>,
+    /// Conditions scripts asked about; the answers never change.
+    supported: HashMap<String, bool>,
 }
 
 /// The contents of a `data:` URL, which needs no loader.
@@ -562,6 +604,8 @@ impl State {
             connections: Vec::new(),
             fetched: VecDeque::new(),
             rejections: Rc::new(Cell::new(false)),
+            layout: None,
+            supported: HashMap::new(),
         }
     }
 
@@ -591,6 +635,49 @@ impl State {
         self.network_left = self.network_left.saturating_sub(waited);
         self.deadline.set(self.deadline.get() + waited);
         result
+    }
+
+    /// Asks the layout, once it knows every change of the document.
+    pub(crate) fn layout<T>(
+        &mut self,
+        ask: impl FnOnce(&mut dyn PageLayout, Duration) -> T,
+    ) -> Option<T> {
+        if self.layout.is_none() {
+            let made = self.loader.layout(self.viewport);
+            if made.is_some() {
+                self.doc.watch(LAID_OUT);
+            }
+            self.layout = Some(made);
+        }
+        let mut layout = self.layout.take().flatten()?;
+        let changes = self.doc.take_changes();
+        if !changes.is_empty() && layout.apply(changes, self.time_left()) {
+            let patience = self.network_left.min(LAYOUT_PATIENCE);
+            self.off_the_clock(|_| layout.load(patience));
+        }
+        let answer = ask(&mut *layout, self.time_left());
+        self.layout = Some(Some(layout));
+        Some(answer)
+    }
+
+    fn time_left(&self) -> Duration {
+        self.deadline
+            .get()
+            .saturating_duration_since(Instant::now())
+    }
+
+    pub(crate) fn supports(&mut self, condition: String) -> bool {
+        if let Some(&known) = self.supported.get(&condition) {
+            return known;
+        }
+        let asked = condition.clone();
+        let answer = self
+            .layout(|layout, patience| layout.supports(asked, patience))
+            .unwrap_or(true);
+        if self.supported.len() < 1024 {
+            self.supported.insert(condition, answer);
+        }
+        answer
     }
 
     /// An address used by the page.

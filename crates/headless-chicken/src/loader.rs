@@ -3,11 +3,15 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use headless_chicken_dom::{Change, Geometry, NodeId};
 use headless_chicken_dom::{Document, Limits};
-use headless_chicken_js::{JsConfig, PageEvent, PageRequest, PageResponse, ResourceLoader};
+use headless_chicken_js::{
+    JsConfig, PageEvent, PageLayout, PageRequest, PageResponse, ResourceLoader, Viewport,
+};
 use headless_chicken_net::{
     Call, Connection, CookieJar, Credentials, FetchError, Fetcher, RawResponse, Said,
 };
+use headless_chicken_render::{LiveLayout, RenderOptions};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
@@ -290,6 +294,21 @@ impl ResourceLoader for NetLoader {
         }
     }
 
+    fn layout(&mut self, viewport: Viewport) -> Option<Box<dyn PageLayout>> {
+        let options = RenderOptions {
+            width: viewport.width,
+            height: viewport.height,
+            ..RenderOptions::default()
+        };
+        Some(Box::new(NetLayout {
+            layout: LiveLayout::new(self.page.as_ref(), &options),
+            fetcher: self.preloads.fetcher.clone(),
+            runtime: self.preloads.runtime.clone(),
+            stop: self.stop.clone(),
+            wanted: Vec::new(),
+        }))
+    }
+
     fn cookies(&mut self) -> Option<String> {
         let page = self.page.as_ref()?;
         Some(self.jar.visible_to_scripts(page))
@@ -327,6 +346,81 @@ impl ResourceLoader for NetLoader {
         // Dropping the previous JoinSet aborts every in-flight task without
         // leaving cancelled completions in the new set.
         self.requests = JoinSet::new();
+    }
+}
+
+/// The layout scripts ask, with its stylesheets from the network.
+struct NetLayout {
+    layout: LiveLayout,
+    fetcher: Fetcher,
+    runtime: Handle,
+    stop: Stop,
+    wanted: Vec<Url>,
+}
+
+/// How deep stylesheets may import each other.
+const MAX_IMPORT_DEPTH: usize = 6;
+
+impl PageLayout for NetLayout {
+    fn apply(&mut self, changes: Vec<Change>, patience: Duration) -> bool {
+        self.wanted = self.layout.apply(changes, patience);
+        !self.wanted.is_empty()
+    }
+
+    fn load(&mut self, patience: Duration) {
+        let until = Instant::now() + patience;
+        for _ in 0..MAX_IMPORT_DEPTH {
+            if self.wanted.is_empty() {
+                return;
+            }
+            let tasks: Vec<_> = std::mem::take(&mut self.wanted)
+                .into_iter()
+                .map(|url| {
+                    let fetcher = self.fetcher.clone();
+                    self.runtime
+                        .spawn(async move { fetcher.get_bytes(&url).await })
+                })
+                .collect();
+            let sheets = self.runtime.block_on(async {
+                let mut sheets = Vec::with_capacity(tasks.len());
+                for mut task in tasks {
+                    let result = tokio::select! {
+                        result = &mut task => match result {
+                            Ok(Ok(sheet)) if sheet.status < 400 => Ok(sheet.body),
+                            Ok(Ok(sheet)) => Err(format!("HTTP {}", sheet.status)),
+                            Ok(Err(err)) => Err(err.to_string()),
+                            Err(_) => Err("failed".to_owned()),
+                        },
+                        () = tokio::time::sleep_until(until) => Err("too slow".to_owned()),
+                        () = self.stop.wait() => Err("cancelled".to_owned()),
+                    };
+                    task.abort();
+                    sheets.push(result);
+                }
+                sheets
+            });
+            self.wanted = self.layout.deliver(sheets, patience);
+        }
+    }
+
+    fn geometry(&mut self, id: NodeId, patience: Duration) -> Option<Geometry> {
+        self.layout.geometry(id, patience)
+    }
+
+    fn style(&mut self, id: NodeId, property: String, patience: Duration) -> Option<String> {
+        self.layout.style(id, property, patience)
+    }
+
+    fn element_at(&mut self, x: f64, y: f64, patience: Duration) -> Option<NodeId> {
+        self.layout.element_at(x, y, patience)
+    }
+
+    fn scroll(&mut self, id: NodeId, x: f64, y: f64, patience: Duration) {
+        self.layout.scroll(id, x, y, patience);
+    }
+
+    fn supports(&mut self, condition: String, patience: Duration) -> bool {
+        self.layout.supports(condition, patience)
     }
 }
 

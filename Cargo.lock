@@ -1265,6 +1265,8 @@ dependencies = [
  "blitz-traits",
  "bytes",
  "data-url",
+ "euclid",
+ "headless-chicken-dom",
  "image",
  "kurbo",
  "parley",

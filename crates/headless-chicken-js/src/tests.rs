@@ -1613,3 +1613,33 @@ fn selectors_see_state_and_fonts_are_ready() {
     );
     assert_eq!(lines, ["b", "a true true", "true true"]);
 }
+
+#[test]
+fn mutation_observers_hear_about_changes() {
+    let text = output(
+        "<ul id=list><li>1</li></ul>",
+        r##"
+        const list = document.getElementById("list"), told = [];
+        const observer = new MutationObserver((records) => {
+            for (const r of records) told.push([r.type, r.target.nodeName, r.attributeName, r.oldValue, r.addedNodes.length, r.removedNodes.length].join());
+            out(told.join("|"));
+        });
+        observer.observe(list, { childList: true, subtree: true, attributeFilter: ["class"], attributeOldValue: true, characterDataOldValue: true });
+        const li = document.createElement("li");
+        li.append("2");
+        list.append(li);
+        li.className = "a";
+        li.className = "b";
+        li.id = "ignored";
+        li.firstChild.data = "3";
+        li.remove();
+        li.className = "too late";
+        const elsewhere = document.createElement("p");
+        elsewhere.innerHTML = "<b>x</b>";"##,
+    );
+    assert_eq!(
+        text,
+        "childList,UL,,,1,0|attributes,LI,class,,0,0|attributes,LI,class,a,0,0|\
+         characterData,#text,,2,0,0|childList,UL,,,0,1"
+    );
+}

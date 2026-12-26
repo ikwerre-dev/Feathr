@@ -963,7 +963,7 @@ mod tests {
                 server.url(path).as_str(),
                 &Wait::default(),
                 steps(serde_json::json!([
-                    { "action": "eval", "script": format!("(async () => {{ {script} }})().then(() => out(\"done\"), (e) => out(\"failed: \" + e)); globalThis.lines = []; function out(x) {{ lines.push(x); }}") },
+                    { "action": "eval", "script": format!("globalThis.lines = []; function out(x) {{ lines.push(x); }} (async () => {{ {script} }})().then(() => out(\"done\"), (e) => out(\"failed: \" + e + e.stack));") },
                     { "action": "wait", "ms": 1000 },
                     { "action": "eval", "script": "JSON.stringify(lines)" },
                 ])),
@@ -1042,6 +1042,66 @@ mod tests {
                 "TypeError",
                 "TypeError",
                 "POST text/plain;charset=UTF-8 cookie=- asked=- plain",
+                "done"
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn scripts_see_where_things_are() {
+        let server = FixtureServer::start().await;
+        let lines = logged(
+            &server,
+            "/login",
+            r#"
+            const css = document.createElement("style");
+            css.textContent = `body { margin: 0; font: 16px/20px sans-serif }
+                #grid { display: grid; grid-template-columns: 100px 1fr; width: 500px; margin: 10px 20px; position: relative }
+                #b { padding: 5px; border: 2px solid red; height: 50px; transform: translateX(7px); color: green }
+                #list { height: 40px; overflow: auto } .gone { display: none }
+                @media (min-width: 1000px) { #a { opacity: .5 } }`;
+            document.head.append(css);
+            document.body.innerHTML = "<div id=grid><div id=a>a</div><div id=b>b</div></div><div id=list><p style=height:300px;margin:0></p></div><p class=gone>x</p>";
+            const $ = (id) => document.getElementById(id);
+            const box = (el) => { const r = el.getBoundingClientRect(); return [r.x, r.y, r.width, r.height].join(); };
+            out(box($("grid")) + " " + box($("a")) + " " + box($("b")));
+            const b = $("b");
+            out([b.offsetLeft, b.offsetTop, b.offsetWidth, b.offsetHeight, b.clientLeft, b.clientWidth, b.offsetParent.id].join());
+            const style = getComputedStyle(b);
+            out([style.color, style.paddingLeft, style.getPropertyValue("height"), getComputedStyle($("a")).opacity, "display" in style, style.nothing].join());
+            const gone = document.querySelector(".gone");
+            out([gone.offsetWidth, gone.offsetParent, gone.getClientRects().length, getComputedStyle(gone).display].join());
+            b.style.width = "80px";
+            b.after("text");
+            out(b.offsetWidth + "," + document.elementFromPoint(160, 20).id);
+            const list = $("list");
+            list.addEventListener("scroll", () => out("scrolled " + list.scrollTop));
+            list.scrollTop = 5000;
+            out([list.scrollHeight, list.clientHeight, list.scrollTop].join());
+            out([CSS.supports("display", "grid"), CSS.supports("(display: nonsense)")].join());
+            await new Promise((done) => {
+                let seen = 0;
+                new ResizeObserver(([{ contentRect: r }]) => {
+                    out("size " + [r.width, r.height].join());
+                    if (seen++) done(); else b.style.height = "90px";
+                }).observe(b);
+            });
+            "#,
+        )
+        .await;
+        assert_eq!(
+            lines,
+            [
+                "20,10,500,64 20,10,100,64 127,10,400,64",
+                "100,0,400,64,2,396,grid",
+                "rgb(0, 128, 0),5px,50px,0.5,true,",
+                "0,,0,none",
+                "94,b",
+                "300,40,260",
+                "true,false",
+                "scrolled 260",
+                "size 80,50",
+                "size 80,90",
                 "done"
             ]
         );

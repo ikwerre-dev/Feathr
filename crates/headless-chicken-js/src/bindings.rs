@@ -396,6 +396,44 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, state: Shared) -> Result<()> {
         };
         s.borrow_mut().say(id, said);
     });
+    // Bounds (4 numbers), offsets (4), borders and inner size (4), scroll
+    // position and content size (4), the offset parent, then the bounds of
+    // each line. Nothing for elements without a box.
+    native!("geometry", s, move |h: u32| -> Option<Vec<f64>> {
+        let mut st = s.borrow_mut();
+        let id = st.node(h)?;
+        let g = st.layout(|layout, patience| layout.geometry(id, patience))??;
+        let parent = g.offset_parent.map_or(0, |id| st.handle(id));
+        let mut all = Vec::with_capacity(17 + 4 * g.lines.len());
+        for part in [g.bounds, g.offset, g.client, g.scroll] {
+            all.extend(part);
+        }
+        all.push(parent.into());
+        all.extend(g.lines.iter().flatten());
+        Some(all)
+    });
+    native!("computed", s, move |h: u32,
+                                 name: String|
+          -> Option<String> {
+        let mut st = s.borrow_mut();
+        let id = st.node(h)?;
+        st.layout(|layout, patience| layout.style(id, name, patience))?
+    });
+    native!("elementAt", s, move |x: f64, y: f64| -> u32 {
+        let mut st = s.borrow_mut();
+        let found = st.layout(|layout, patience| layout.element_at(x, y, patience));
+        found.flatten().map_or(0, |id| st.handle(id))
+    });
+    native!("scrollTo", s, move |h: u32, x: f64, y: f64| {
+        let mut st = s.borrow_mut();
+        if let Some(id) = st.node(h) {
+            st.layout(|layout, patience| layout.scroll(id, x, y, patience));
+        }
+    });
+    native!("supports", s, move |condition: String| -> bool {
+        let mut st = s.borrow_mut();
+        st.supports(condition)
+    });
     native!("cookies", s, move || -> Option<String> {
         s.borrow_mut().loader.cookies()
     });

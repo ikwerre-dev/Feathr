@@ -33,6 +33,8 @@ pub(crate) enum Chunk {
     Intl,
     /// `fetch`, `XMLHttpRequest`, WebSockets (`net.js`).
     Net,
+    /// Computed styles, scrolling and observers (`view.js`).
+    View,
 }
 
 impl Chunk {
@@ -43,6 +45,7 @@ impl Chunk {
             "webapis" => Some(Self::WebApis),
             "intl" => Some(Self::Intl),
             "net" => Some(Self::Net),
+            "view" => Some(Self::View),
             _ => None,
         }
     }
@@ -54,6 +57,7 @@ impl Chunk {
             Self::WebApis => "headless-chicken:webapis",
             Self::Intl => "headless-chicken:intl",
             Self::Net => "headless-chicken:net",
+            Self::View => "headless-chicken:view",
         }
     }
 
@@ -64,11 +68,12 @@ impl Chunk {
             Self::WebApis => include_str!("webapis.js"),
             Self::Intl => include_str!("intl.js"),
             Self::Net => include_str!("net.js"),
+            Self::View => include_str!("view.js"),
         }
     }
 
     fn cache(self) -> &'static OnceLock<Option<Vec<u8>>> {
-        static CACHES: [OnceLock<Option<Vec<u8>>>; 5] = [const { OnceLock::new() }; 5];
+        static CACHES: [OnceLock<Option<Vec<u8>>>; 6] = [const { OnceLock::new() }; 6];
         &CACHES[self as usize]
     }
 }

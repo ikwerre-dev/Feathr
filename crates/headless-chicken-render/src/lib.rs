@@ -18,6 +18,7 @@ mod clips;
 mod colors;
 mod fonts;
 mod limits;
+mod live;
 mod shifted;
 
 use std::sync::{Arc, Mutex};
@@ -35,6 +36,7 @@ use style::computed_values::background_attachment::single_value::T as Attachment
 use style::computed_values::position::T as Position;
 use url::Url;
 
+pub use live::LiveLayout;
 use shifted::Shifted;
 
 /// Fetches page subresources (stylesheets, fonts, images) in batches.

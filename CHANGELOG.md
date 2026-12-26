@@ -7,6 +7,11 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Scripts see the page laid out: `getBoundingClientRect`, `offsetWidth` and
+  its relatives, `elementFromPoint`, scrolling, `getComputedStyle`,
+  `CSS.supports` and `ResizeObserver` answer from the same engine that draws
+  screenshots. Pages that never ask pay nothing for it.
+- `MutationObserver` reports changes.
 - Page scripts can talk to servers the way they do in a browser: `fetch` and
   `XMLHttpRequest` with every method, bodies (text, forms, files, bytes),
   response headers and the cookies of the session, plus `WebSocket`,

@@ -843,24 +843,39 @@
     insertAdjacentText(pos, text) {
       this.insertAdjacentElement(pos, document.createTextNode(text));
     }
+    // Everything below asks the layout, which knows nothing of elements that
+    // are not shown. See `geometry` in bindings.rs for what is where.
     getBoundingClientRect() {
-      return { x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0, toJSON() { return this; } };
+      const g = F.geometry(this.__h);
+      return g ? new DOMRect(g[0], g[1], g[2], g[3]) : new DOMRect();
     }
     getClientRects() {
-      return [];
+      const g = F.geometry(this.__h) ?? [];
+      const rects = [];
+      for (let i = 17; i < g.length; i += 4) rects.push(new DOMRect(g[i], g[i + 1], g[i + 2], g[i + 3]));
+      return nodeList(rects);
     }
-    get offsetWidth() { return 0; }
-    get offsetHeight() { return 0; }
+    get offsetLeft() { return Math.round(F.geometry(this.__h)?.[4] ?? 0); }
+    get offsetTop() { return Math.round(F.geometry(this.__h)?.[5] ?? 0); }
+    get offsetWidth() { return Math.round(F.geometry(this.__h)?.[6] ?? 0); }
+    get offsetHeight() { return Math.round(F.geometry(this.__h)?.[7] ?? 0); }
+    get offsetParent() { return wrap(F.geometry(this.__h)?.[16] ?? 0); }
+    get clientLeft() { return Math.round(F.geometry(this.__h)?.[8] ?? 0); }
+    get clientTop() { return Math.round(F.geometry(this.__h)?.[9] ?? 0); }
     // The root element's client size is the viewport's.
-    get clientWidth() { return this.localName === "html" ? window.innerWidth : 0; }
-    get clientHeight() { return this.localName === "html" ? window.innerHeight : 0; }
-    get offsetTop() { return 0; }
-    get offsetLeft() { return 0; }
-    get offsetParent() { return this.isConnected ? document.body : null; }
-    get scrollWidth() { return 0; }
-    get scrollHeight() { return 0; }
-    scrollIntoView() {}
-    scrollTo() {}
+    get clientWidth() { return this.localName === "html" ? window.innerWidth : Math.round(F.geometry(this.__h)?.[10] ?? 0); }
+    get clientHeight() { return this.localName === "html" ? window.innerHeight : Math.round(F.geometry(this.__h)?.[11] ?? 0); }
+    get scrollWidth() { return Math.round(F.geometry(this.__h)?.[14] ?? 0); }
+    get scrollHeight() { return Math.round(F.geometry(this.__h)?.[15] ?? 0); }
+    get scrollLeft() { return this.localName === "html" ? window.scrollX : loaded.view ? loaded.view.position(this)[0] : 0; }
+    get scrollTop() { return this.localName === "html" ? window.scrollY : loaded.view ? loaded.view.position(this)[1] : 0; }
+    set scrollLeft(v) { this.scrollTo({ left: v }); }
+    set scrollTop(v) { this.scrollTo({ top: v }); }
+    scrollTo(...args) { chunk("view").scrollElement(this, args, false); }
+    scroll(...args) { chunk("view").scrollElement(this, args, false); }
+    scrollBy(...args) { chunk("view").scrollElement(this, args, true); }
+    scrollIntoView(options) { chunk("view").scrollIntoView(this, options); }
+    checkVisibility() { return !!F.geometry(this.__h); }
     focus() {
       if (activeElement === this || !isFocusable(this) || !this.isConnected) return;
       const from = activeElement;
@@ -887,8 +902,6 @@
     }
   }
   mixin(Element, ParentNodeMixin);
-  // Plain writable values: without layout nothing scrolls by itself.
-  Object.assign(Element.prototype, { scrollTop: 0, scrollLeft: 0, clientTop: 0, clientLeft: 0 });
 
   class HTMLElement extends Element {
     // Only custom elements are made with `new`; `wrap` skips constructors.
@@ -1296,6 +1309,14 @@
     }
     get currentScript() {
       return currentScript;
+    }
+    elementFromPoint(x, y) {
+      return wrap(F.elementAt(+x, +y));
+    }
+    elementsFromPoint(x, y) {
+      const found = [];
+      for (let el = this.elementFromPoint(x, y); el; el = el.parentElement) found.push(el);
+      return found;
     }
     get scrollingElement() {
       return this.documentElement;
@@ -1764,8 +1785,8 @@
       return [];
     }
   }
-  // There is no layout while scripts run, so everything observed counts as
-  // on screen: lazy images load and "animate when visible" content appears.
+  // Nobody scrolls while a page loads, so everything observed counts as on
+  // screen: lazy images load and "animate when visible" content appears.
   // Each element is reported once per observer; otherwise the sentinel of an
   // endless list would keep loading pages.
   class IntersectionObserver extends Observer {
@@ -1791,10 +1812,16 @@
     }
     _report() {
       const time = performance.now();
-      const entries = [...this._new].map((target) => {
-        const rect = target.getBoundingClientRect();
-        return { target, time, isIntersecting: true, intersectionRatio: 1, boundingClientRect: rect, intersectionRect: rect, rootBounds: null };
-      });
+      // Few callbacks look at the rectangles, which need a layout.
+      const entries = [...this._new].map((target) => ({
+        target,
+        time,
+        isIntersecting: true,
+        intersectionRatio: 1,
+        get boundingClientRect() { return target.getBoundingClientRect(); },
+        get intersectionRect() { return target.getBoundingClientRect(); },
+        rootBounds: null,
+      }));
       this._new.clear();
       if (entries.length) this._cb(entries, this);
     }
@@ -1835,6 +1862,8 @@
     EventTarget,
     reportError,
     stripHash,
+    addTimer,
+    setScroll: (x, y) => ([scrollX, scrollY] = [x, y]),
     chunk,
     latin1,
     activeElement: () => activeElement,
@@ -2001,7 +2030,7 @@
       if (height !== undefined) img.setAttribute("height", height);
       return img;
     },
-    CSS: { escape: cssEscape, supports: () => true },
+    CSS: { escape: cssEscape, supports: (name, value) => F.supports(value === undefined ? String(name) : `(${name}: ${value})`) },
     reportError,
     FormData: lazyClass("FormData"),
     TextEncoder: lazyClass("TextEncoder"),
@@ -2054,10 +2083,6 @@
     outerHeight: viewHeight,
     devicePixelRatio: pixelRatio,
     ...(phone ? { ontouchstart: null, ontouchmove: null, ontouchend: null } : {}),
-    scrollX: 0,
-    scrollY: 0,
-    pageXOffset: 0,
-    pageYOffset: 0,
     isSecureContext: location.protocol === "https:",
     origin: location.origin,
     performance,
@@ -2090,12 +2115,12 @@
     URLSearchParams,
     atob,
     btoa,
-    getComputedStyle: (el) => el.style,
+    getComputedStyle: (el, pseudo) => chunk("view").getComputedStyle(el, pseudo),
     matchMedia: (q) => ({ matches: mediaMatches(String(q)), media: String(q), onchange: null, ...noopListenerTarget }),
     getSelection: () => ({ rangeCount: 0, removeAllRanges() {}, addRange() {}, toString: () => "" }),
-    scrollTo() {},
-    scrollBy() {},
-    scroll() {},
+    scrollTo: (...args) => chunk("view").scrollPage(args, false),
+    scroll: (...args) => chunk("view").scrollPage(args, false),
+    scrollBy: (...args) => chunk("view").scrollPage(args, true),
     alert() {},
     confirm: () => false,
     prompt: () => null,
@@ -2114,9 +2139,7 @@
       if (!e._stop) invoke(window, e, false);
       return !e.defaultPrevented;
     },
-    MutationObserver: Observer,
     IntersectionObserver,
-    ResizeObserver: Observer,
     PerformanceObserver,
     customElements: {
       define: (name, C) => chunk("webapis").elements.define(name, C),
@@ -2182,6 +2205,10 @@
   for (const [k, v] of Object.entries(globals)) {
     Object.defineProperty(globalThis, k, { value: v, writable: true, configurable: true, enumerable: false });
   }
+  let [scrollX, scrollY] = [0, 0];
+  for (const [name, get] of Object.entries({ scrollX: () => scrollX, scrollY: () => scrollY, pageXOffset: () => scrollX, pageYOffset: () => scrollY })) {
+    Object.defineProperty(globalThis, name, { get, set: (value) => Object.defineProperty(globalThis, name, { value, writable: true, configurable: true }), configurable: true });
+  }
   // Classes many pages never use. Reading one loads its chunk.
   const lazyNames = (from, names) => {
     for (const name of names.split(" ")) {
@@ -2193,6 +2220,7 @@
       });
     }
   };
+  lazyNames("view", "MutationObserver ResizeObserver");
   lazyNames("net", "Headers Request Response XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload WebSocket EventSource");
   lazyNames(
     "webapis",

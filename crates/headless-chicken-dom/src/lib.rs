@@ -12,6 +12,7 @@
 //! assert_eq!(doc.select("p.a").unwrap()[0].text, "one");
 //! ```
 
+mod changes;
 mod mutate;
 mod select;
 mod serialize;
@@ -29,6 +30,7 @@ use url::Url;
 use crate::select::Selector;
 use crate::tree::{Data, Edge, Element, Tree};
 
+pub use changes::{Change, Geometry};
 pub use mutate::NodeKind;
 pub use serialize::Limits;
 pub use tree::NodeId;

@@ -120,6 +120,7 @@ impl Document {
                 let freed = s.heap_bytes();
                 *s = Str::owned(text);
                 self.tree.account(text.len(), freed);
+                self.tree.content_changed(id);
                 return;
             }
             Some(_) => {}
@@ -166,6 +167,7 @@ impl Document {
             }
         };
         self.tree.account(added, freed);
+        self.tree.content_changed(id);
     }
 
     /// Removes an attribute.
@@ -173,6 +175,7 @@ impl Document {
         let name = name.to_ascii_lowercase();
         if let Some(el) = self.tree.element_mut(id) {
             el.attrs.retain(|a| *a.name.local != *name);
+            self.tree.content_changed(id);
         }
     }
 
