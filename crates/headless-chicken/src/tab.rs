@@ -87,7 +87,7 @@ pub struct Area {
     pub scale: f64,
 }
 
-/// A page driven by commands. See the [module's description](self).
+/// A page driven by commands. Made with [`Browser::tab`].
 pub struct Tab {
     browser: Browser,
     runtime: Handle,
