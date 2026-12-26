@@ -354,16 +354,17 @@ impl Fetcher {
     }
 
     /// The same client sending `headers` with every request, wherever it
-    /// goes, in place of its own headers of the same name. Fails if a name
-    /// or value is not allowed in a header. Answers may depend on these
-    /// headers, so this client does not use the HTTP cache.
+    /// goes. They come on top of those set before, and replace its own of the
+    /// same name. Fails if a name or value is not allowed in a header.
+    /// Answers may depend on these headers, so this client does not use the
+    /// HTTP cache.
     pub fn with_headers(&self, headers: &[(String, String)]) -> Result<Self, FetchError> {
         let mut client = self.clone();
         if headers.is_empty() {
             return Ok(client);
         }
         let bad = |name: &str| FetchError::Http(format!("header `{name}` is not valid"));
-        let mut always = http::HeaderMap::new();
+        let mut always = http::HeaderMap::clone(&self.always);
         for (name, value) in headers {
             let key = http::HeaderName::from_bytes(name.as_bytes()).map_err(|_| bad(name))?;
             // These describe the connection and the body, not the request.
