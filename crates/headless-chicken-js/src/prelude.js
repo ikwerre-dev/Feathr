@@ -516,6 +516,27 @@
       this.append(...nodes);
     },
   };
+  // Puts nodes in front of `next`, or of what follows if it is one of them.
+  const put = (parent, nodes, next) => {
+    nodes = nodes.map(toNode);
+    while (next && nodes.includes(next)) next = next.nextSibling;
+    for (const n of nodes) parent.insertBefore(n, next);
+    return nodes;
+  };
+  const ChildNodeMixin = {
+    before(...nodes) {
+      const parent = this.parentNode;
+      if (parent) put(parent, nodes, this);
+    },
+    after(...nodes) {
+      const parent = this.parentNode;
+      if (parent) put(parent, nodes, this.nextSibling);
+    },
+    replaceWith(...nodes) {
+      const parent = this.parentNode;
+      if (parent && !put(parent, nodes, this.nextSibling).includes(this)) this.remove();
+    },
+  };
   const mixin = (C, m) => Object.defineProperties(C.prototype, Object.getOwnPropertyDescriptors(m));
 
   function itemOf(i) {
@@ -553,10 +574,36 @@
       F.detach(this.__h);
       if (parent) chunk("elements").slotsMayChange(parent);
     }
+    substringData(from, count) {
+      const { data } = this;
+      if (from >>> 0 > data.length) throw new DOMException("The offset is larger than the text", "IndexSizeError");
+      return data.slice(from >>> 0, (from >>> 0) + (count >>> 0));
+    }
+    replaceData(from, count, text) {
+      const { data } = this;
+      const old = this.substringData(from, count);
+      this.data = data.slice(0, from >>> 0) + text + data.slice((from >>> 0) + old.length);
+    }
+    appendData(text) {
+      this.data += text;
+    }
+    insertData(from, text) {
+      this.replaceData(from, 0, text);
+    }
+    deleteData(from, count) {
+      this.replaceData(from, count, "");
+    }
   }
+  mixin(CharacterData, ChildNodeMixin);
   class Text extends CharacterData {
     get nodeName() {
       return "#text";
+    }
+    splitText(from) {
+      const rest = document.createTextNode(this.substringData(from, this.length));
+      this.after(rest);
+      this.data = this.data.slice(0, from >>> 0);
+      return rest;
     }
     get wholeText() {
       return this.data;
@@ -911,20 +958,6 @@
     remove() {
       F.detach(this.__h);
     }
-    before(...nodes) {
-      const p = this.parentNode;
-      if (p) for (const n of nodes) p.insertBefore(toNode(n), this);
-    }
-    after(...nodes) {
-      const p = this.parentNode;
-      if (!p) return;
-      const next = this.nextSibling;
-      for (const n of nodes) p.insertBefore(toNode(n), next);
-    }
-    replaceWith(...nodes) {
-      this.before(...nodes);
-      this.remove();
-    }
     insertAdjacentElement(pos, el) {
       switch (String(pos).toLowerCase()) {
         case "beforebegin":
@@ -1032,6 +1065,7 @@
     }
   }
   mixin(Element, ParentNodeMixin);
+  mixin(Element, ChildNodeMixin);
 
   class HTMLElement extends Element {
     // Only custom elements are made with `new`; `wrap` skips constructors.

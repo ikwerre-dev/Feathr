@@ -2772,3 +2772,52 @@ fn links_cannot_load_without_end() {
     );
     assert!(report.console.iter().any(|l| l.text == "fetched"));
 }
+
+#[test]
+fn texts_and_comments_have_neighbours() {
+    let (_, report) = run(r##"<p>one</p><script>
+        const p = document.querySelector("p");
+        const text = p.firstChild;
+        const mark = document.createComment("m");
+        text.after(mark);
+        mark.before("two", document.createElement("i"));
+        mark.after("end");
+        console.log(p.innerHTML);
+        // Nodes that are their own neighbours.
+        mark.after(mark.nextSibling);
+        mark.before(mark, text);
+        text.after(text);
+        console.log(p.innerHTML);
+        mark.replaceWith("x", mark);
+        console.log(p.innerHTML);
+        mark.replaceWith();
+        p.querySelector("i").replaceWith(...p.childNodes);
+        console.log(p.innerHTML);
+        document.createTextNode("free").replaceWith("nothing");
+
+        p.textContent = "chicken";
+        const word = p.firstChild;
+        const rest = word.splitText(4);
+        console.log(word.data, rest.data, rest.previousSibling === word);
+        word.insertData(0, "a ");
+        word.deleteData(2, 1);
+        word.replaceData(2, 99, "hen");
+        word.appendData("!");
+        console.log(word.data, word.substringData(2, 3));
+        try { word.splitText(99) } catch (e) { console.log(e.name) }
+    </script>"##);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let console: Vec<_> = report.console.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(
+        console,
+        [
+            "onetwo<i></i><!--m-->end",
+            "two<i></i><!--m-->oneend",
+            "two<i></i>x<!--m-->oneend",
+            "two<i></i>xoneend",
+            "chic ken true",
+            "a hen! hen",
+            "IndexSizeError",
+        ]
+    );
+}
