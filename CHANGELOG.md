@@ -142,6 +142,8 @@ All notable changes to this project are documented here. The format follows
 - Files written into the page as `data:` URLs work: images, backgrounds and
   style sheets in screenshots, and scripts and `fetch` in pages.
 - Screenshots show CSS background images. They were never downloaded.
+- Connections to the same host share one DNS lookup, and its answer is used
+  for 30 seconds. Pages with many files could overwhelm a slow resolver.
 - `ReadableStream.tee()` kept writing to a branch the page had cancelled, and
   failed with "The stream is closed". Next.js sites such as leerob.com then
   showed only their error page.

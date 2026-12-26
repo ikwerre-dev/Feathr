@@ -32,7 +32,6 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::dns::GaiResolver;
 use hyper_util::client::legacy::connect::{HttpConnector, capture_connection};
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 use url::Url;
@@ -245,10 +244,7 @@ impl Fetcher {
         tls: rustls::ClientConfig,
         ping: Duration,
     ) -> Result<Self, FetchError> {
-        let mut http = HttpConnector::new_with_resolver(guard::Resolver {
-            system: GaiResolver::new(),
-            block_private: config.block_private,
-        });
+        let mut http = HttpConnector::new_with_resolver(guard::Resolver::new(config.block_private));
         http.enforce_http(false);
         http.set_nodelay(true);
         http.set_connect_timeout(Some(config.connect_timeout));
