@@ -37,16 +37,16 @@
             <h3>Headless Chicken</h3>
             <ul>
               <li>You open lots of different pages and memory matters.</li>
-              <li>Your pages run heavy scripts.</li>
+              <li>You open many React apps, or pages with heavy scripts.</li>
               <li>You want a browser inside a Rust program.</li>
-              <li>You keep a server waiting for work: 4 MB idle, against 17 MB.</li>
+              <li>You keep a server waiting for work: 4 MB idle, against 16 MB.</li>
             </ul>
             <a href="https://github.com/ikwerre-dev/headless-chicken">Headless Chicken on GitHub</a>
           </article>
           <article>
             <h3>blood-browser</h3>
             <ul>
-              <li>You mostly open React apps.</li>
+              <li>You open one small app or React app at a time.</li>
               <li>You take pictures of very long pages.</li>
               <li>You have Selenium scripts to keep.</li>
               <li>You want to install it with one command.</li>
@@ -60,7 +60,7 @@
       <section class="how">
         <h2>How we measured</h2>
         <p>We make Headless Chicken, so please check our work. Both browsers opened the same pages from a server on the same computer, taking turns, and every answer was checked. Times are medians. Memory is the most each used, added up over all its processes; for the busy server it is what was in use after the last round.</p>
-        <p>Measured on 26 December 2026 on an Apple M4 with 16 GB, with Headless Chicken at commit 58548ff and the official blood-browser 0.1.1. Other computers and other pages will give other numbers, and memory on a busy server changes from run to run.</p>
+        <p>Measured on 26 December 2026 on an Apple M4 with 16 GB, with Headless Chicken at commit 2b0dc35 and the official blood-browser 0.1.1. Other computers and other pages will give other numbers, and memory on a busy server changes from run to run.</p>
         <p><a href="https://github.com/ikwerre-dev/headless-chicken/tree/main/bench/comparison">Scripts and raw results</a></p>
       </section>
     </main>
