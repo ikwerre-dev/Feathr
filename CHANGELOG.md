@@ -126,6 +126,10 @@ All notable changes to this project are documented here. The format follows
   `matchMedia` answers width, height, orientation, pointer and hover queries.
 
 ### Changed
+- The script limit counts processor time instead of time on the clock, so a
+  busy computer no longer cuts pages off. A run still ends after three times
+  the limit on the clock.
+- Long pages are laid out on several threads.
 - Pages with scripts are about a quarter faster: the browser's own JavaScript
   is compiled when the program is built, the interpreter no longer checks for
   tracing before every instruction, brackets in scripts are not read several
@@ -189,6 +193,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `js.errors` gives the reason and place when a promise job fails, instead of
+  only saying that one did.
 - Screenshots left out everything that fades or slides in with a CSS
   animation. Pages are now drawn as they look five seconds in.
 - Menus and dialogs with `position: fixed` were drawn again every 512 pixels, or
