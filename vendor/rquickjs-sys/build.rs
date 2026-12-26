@@ -1,3 +1,4 @@
+#![allow(warnings, clippy::all)] // headless-chicken: upstream code, not ours to lint
 #![allow(clippy::uninlined_format_args)]
 use std::{
     env, fs,

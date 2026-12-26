@@ -1261,3 +1261,43 @@ fn removing_a_once_listener_during_dispatch_preserves_other_listeners() {
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(report.console[0].text, "l1,l3,---,l1,l3");
 }
+
+#[test]
+fn slow_builtins_respect_the_budget() {
+    let big = r#"const a = "x".repeat(8e6), b = "x".repeat(8e6);"#;
+    let huge = "const n = (1n << 500000n) - 1n;";
+    let array = "const t = new Float64Array(4e6).map((_, i) => (i * 7919) % 1000003);";
+    let straight = "a === b;".repeat(20_000);
+    let scripts = [
+        format!("{big} for (;;) a === b;"),
+        format!("{big} for (;;) a < b;"),
+        format!("{big} for (;;) a.indexOf('y');"),
+        format!("{big} for (;;) a.toUpperCase();"),
+        format!("{big} {straight}"),
+        format!("{big} for (;;) (a + b)[3];"),
+        // One call that would take hours.
+        format!("{big} const y = 'x'.repeat(4e6) + 'y'; a.indexOf(y);"),
+        format!("{big} const y = 'x'.repeat(4e6) + 'y'; a.replaceAll(y, 'z');"),
+        format!("{big} const y = 'x'.repeat(4e6) + 'y'; a.split(y);"),
+        format!("{big} const y = 'x'.repeat(4e6) + 'y'; a.lastIndexOf(y);"),
+        format!("{big} Array.from({{ length: 1e5 }}, (_, i) => i % 2 ? a : b).sort();"),
+        format!("{big} Array(1e5).fill(a).indexOf(b + 'y'); for (;;) [a].includes(b);"),
+        format!("{huge} for (;;) n * n;"),
+        format!("{huge} for (;;) n / 12345678901234567890123n;"),
+        format!("{huge} for (;;) String(n);"),
+        format!("{huge} const s = '9'.repeat(3e5); for (;;) BigInt(s);"),
+        format!("{array} for (;;) t.slice().sort();"),
+    ];
+    let config = JsConfig {
+        time_budget: Duration::from_millis(300),
+        ..JsConfig::default()
+    };
+    for script in scripts {
+        let started = std::time::Instant::now();
+        let html = format!("<script>{{ {script} }}</script>");
+        let (_, report) = run_with(&html, Box::new(NoNetwork), &config);
+        let (took, name) = (started.elapsed(), &script[..script.len().min(130)]);
+        assert!(report.timed_out, "{name}: {:?}", report.errors);
+        assert!(took < Duration::from_secs(3), "{name}: {took:?}");
+    }
+}

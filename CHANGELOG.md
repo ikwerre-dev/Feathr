@@ -118,6 +118,11 @@ All notable changes to this project are documented here. The format follows
 - A `max-age` too large for a date made the request fail.
 
 ### Fixed
+- The script time budget holds for slow built-in functions too. Searching,
+  comparing and sorting very long strings, large typed arrays and huge
+  `BigInt`s could run far past it, because QuickJS counts steps rather than
+  time. It now comes from `vendor/rquickjs-sys`, a copy that counts long work
+  as many steps.
 - `ReadableStream.tee()` kept writing to a branch the page had cancelled, and
   failed with "The stream is closed". Next.js sites such as leerob.com then
   showed only their error page.

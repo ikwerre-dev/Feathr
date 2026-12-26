@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -59,6 +60,10 @@ tower-http = { version = "0.7", default-features = false, features = ["fs"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 url = "2.5.9"
+
+# QuickJS with a stricter script time limit; see vendor/rquickjs-sys/README.md.
+[patch.crates-io]
+rquickjs-sys = { path = "vendor/rquickjs-sys" }
 
 [workspace.lints.rust]
 # Denied everywhere; the single audited exception is headless-chicken-js/src/prelude_cache.rs.

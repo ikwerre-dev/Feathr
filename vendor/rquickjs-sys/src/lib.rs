@@ -1,3 +1,4 @@
+#![allow(warnings, clippy::all)] // headless-chicken: upstream code, not ours to lint
 #![allow(non_upper_case_globals)]
 #![allow(non_camel_case_types)]
 #![allow(non_snake_case)]

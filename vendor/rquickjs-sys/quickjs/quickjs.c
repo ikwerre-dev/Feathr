@@ -1523,6 +1523,10 @@ static JSValue js_promise_then(JSContext *ctx, JSValueConst this_val,
                                int argc, JSValueConst *argv);
 static JSValue js_promise_resolve_thenable_job(JSContext *ctx,
                                                int argc, JSValueConst *argv);
+/* headless-chicken: see js_charge_steps() */
+static inline void js_charge_steps(JSContext *ctx, uint64_t steps);
+static inline void js_charge_bytes(JSContext *ctx, uint64_t bytes);
+static inline __exception int js_poll_interrupts(JSContext *ctx);
 static bool js_string_eq(JSString *p1, JSString *p2);
 static int js_string_compare(JSString *p1, JSString *p2);
 static int JS_NumberIsInteger(JSContext *ctx, JSValueConst val);
@@ -5618,6 +5622,10 @@ static JSValue js_linearize_string_rope(JSContext *ctx, JSValueConst rope)
         ret = js_dup(r->left);
         return ret;
     }
+    /* headless-chicken: see js_charge_steps() */
+    js_charge_bytes(ctx, r->len);
+    if (js_poll_interrupts(ctx))
+        goto fail;
     if (string_buffer_init2(ctx, b, r->len, r->is_wide_char))
         goto fail;
     if (string_buffer_concat_value(b, rope))
@@ -8916,6 +8924,25 @@ static inline __exception int js_poll_interrupts(JSContext *ctx)
     } else {
         return 0;
     }
+}
+
+/* headless-chicken: the interrupt counter counts steps, but one step can compare
+   or copy megabytes. Work that depends on the size of its input is charged
+   here, one step for every KB, so the handler still runs every few ms. */
+#define JS_INTERRUPT_NATIVE_CALL (JS_INTERRUPT_COUNTER_INIT / 10)
+
+static inline void js_charge_steps(JSContext *ctx, uint64_t steps)
+{
+    if (steps >= JS_INTERRUPT_COUNTER_INIT || ctx->interrupt_counter <= (int)steps)
+        ctx->interrupt_counter = 0;
+    else
+        ctx->interrupt_counter -= (int)steps;
+}
+
+static inline void js_charge_bytes(JSContext *ctx, uint64_t bytes)
+{
+    if (unlikely(bytes >= 1024))
+        js_charge_steps(ctx, bytes >> 10);
 }
 
 /* return -1 (exception) or true/false */
@@ -13152,6 +13179,10 @@ static JSBigInt *js_bigint_mul(JSContext *ctx, const JSBigInt *a,
 {
     JSBigInt *r;
 
+    /* headless-chicken: see js_charge_steps() */
+    js_charge_steps(ctx, ((uint64_t)a->len * b->len) >> 6);
+    if (js_poll_interrupts(ctx))
+        return NULL;
     r = js_bigint_new(ctx, a->len + b->len);
     if (!r)
         return NULL;
@@ -13183,6 +13214,12 @@ static JSBigInt *js_bigint_divrem(JSContext *ctx, const JSBigInt *a,
     b_sign = js_bigint_sign(b);
     na = a->len;
     nb = b->len;
+
+    /* headless-chicken: see js_charge_steps() */
+    if (na >= nb)
+        js_charge_steps(ctx, ((uint64_t)(na - nb + 1) * nb) >> 5);
+    if (js_poll_interrupts(ctx))
+        return NULL;
 
     r = js_bigint_new(ctx, na + 2);
     if (!r)
@@ -13457,14 +13494,18 @@ static JSBigInt *js_bigint_pow(JSContext *ctx, const JSBigInt *a, JSBigInt *b)
     memcpy(r->tab, a->tab, a->len * sizeof(a->tab[0]));
     for(i = n_bits - 2; i >= 0; i--) {
         r1 = js_bigint_mul(ctx, r, r);
-        if (!r1)
+        if (!r1) {
+            js_free(ctx, r); /* headless-chicken: was leaked */
             return NULL;
+        }
         js_free(ctx, r);
         r = r1;
         if ((e >> i) & 1) {
             r1 = js_bigint_mul(ctx, r, a);
-            if (!r1)
+            if (!r1) {
+                js_free(ctx, r); /* headless-chicken: was leaked */
                 return NULL;
+            }
             js_free(ctx, r);
             r = r1;
         }
@@ -13750,6 +13791,10 @@ static JSBigInt *js_bigint_from_string(JSContext *ctx,
     }
     /* we add one extra bit for the sign */
     n_limbs = max_int(1, n_bits / JS_LIMB_BITS + 1);
+    /* headless-chicken: see js_charge_steps() */
+    js_charge_steps(ctx, ((uint64_t)n_limbs * n_limbs) >> 7);
+    if (js_poll_interrupts(ctx))
+        return NULL;
     r = js_bigint_new(ctx, n_limbs);
     if (!r)
         return NULL;
@@ -13949,6 +13994,13 @@ static JSValue js_bigint_to_string1(JSContext *ctx, JSValueConst val, int radix)
                     }
                     break;
                 } else {
+                    /* headless-chicken: see js_charge_steps() */
+                    js_charge_steps(ctx, (uint64_t)len >> 5);
+                    if (js_poll_interrupts(ctx)) {
+                        js_free(ctx, buf);
+                        js_free(ctx, tmp);
+                        return JS_EXCEPTION;
+                    }
                     v = js_mp_div1(r->tab, r->tab, len, radix_base, 0);
                     q = js_limb_to_a(q, v, radix, js_digits_per_limb_table[radix - 2]);
                 }
@@ -16222,6 +16274,14 @@ static no_inline int js_relational_slow(JSContext *ctx, JSValue *sp,
     tag2 = JS_VALUE_GET_NORM_TAG(op2);
 
     if (tag_is_string(tag1) && tag_is_string(tag2)) {
+        /* headless-chicken: see js_charge_steps() */
+        js_charge_bytes(ctx, min_uint32(string_rope_get_len(op1),
+                                        string_rope_get_len(op2)));
+        if (js_poll_interrupts(ctx)) {
+            JS_FreeValue(ctx, op1);
+            JS_FreeValue(ctx, op2);
+            goto exception;
+        }
         if (tag1 == JS_TAG_STRING && tag2 == JS_TAG_STRING) {
             res = js_string_compare(JS_VALUE_GET_STRING(op1),
                                     JS_VALUE_GET_STRING(op2));
@@ -16378,6 +16438,8 @@ static no_inline __exception int js_eq_slow(JSContext *ctx, JSValue *sp,
         res = js_strict_eq2(ctx, op1, op2, JS_EQ_STRICT);
         JS_FreeValue(ctx, op1);
         JS_FreeValue(ctx, op2);
+        if (js_poll_interrupts(ctx)) /* headless-chicken */
+            goto exception;
     } else if ((tag1 == JS_TAG_NULL && tag2 == JS_TAG_UNDEFINED) ||
                (tag2 == JS_TAG_NULL && tag1 == JS_TAG_UNDEFINED)) {
         res = true;
@@ -16526,7 +16588,12 @@ static bool js_strict_eq2(JSContext *ctx, JSValueConst op1, JSValueConst op2,
         {
             if (!tag_is_string(tag2)) {
                 res = false;
-            } else if (tag1 == JS_TAG_STRING && tag2 == JS_TAG_STRING) {
+                break;
+            }
+            /* headless-chicken: see js_charge_steps() */
+            if (string_rope_get_len(op1) == string_rope_get_len(op2))
+                js_charge_bytes(ctx, string_rope_get_len(op1));
+            if (tag1 == JS_TAG_STRING && tag2 == JS_TAG_STRING) {
                 res = js_string_eq(JS_VALUE_GET_STRING(op1),
                                    JS_VALUE_GET_STRING(op2));
             } else {
@@ -16640,6 +16707,14 @@ static no_inline int js_strict_eq_slow(JSContext *ctx, JSValue *sp,
                                        bool is_neq)
 {
     bool res;
+    /* headless-chicken: code without loops or calls polls here */
+    if (js_poll_interrupts(ctx)) {
+        JS_FreeValue(ctx, sp[-2]);
+        JS_FreeValue(ctx, sp[-1]);
+        sp[-2] = JS_UNDEFINED;
+        sp[-1] = JS_UNDEFINED;
+        return -1;
+    }
     res = js_strict_eq(ctx, sp[-2], sp[-1]);
     JS_FreeValue(ctx, sp[-2]);
     JS_FreeValue(ctx, sp[-1]);
@@ -18377,6 +18452,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         not_a_function:
             return JS_ThrowTypeErrorNotAFunction(caller_ctx);
         }
+        js_charge_steps(caller_ctx, JS_INTERRUPT_NATIVE_CALL); /* headless-chicken: see above */
         return call_func(caller_ctx, func_obj, this_obj, argc,
                          argv, flags);
     }
@@ -21352,6 +21428,7 @@ static JSValue JS_CallConstructorInternal(JSContext *ctx,
         not_a_function:
             return JS_ThrowTypeErrorNotAFunction(ctx);
         }
+        js_charge_steps(ctx, JS_INTERRUPT_NATIVE_CALL); /* headless-chicken: see js_charge_steps() */
         return call_func(ctx, func_obj, new_target, argc,
                          argv, flags);
     }
@@ -45228,6 +45305,10 @@ static int js_array_cmp_generic(const void *a, const void *b, void *opaque) {
                 goto exception;
             bp->str = JS_VALUE_GET_STRING(str);
         }
+        /* headless-chicken: see js_charge_steps() */
+        js_charge_bytes(ctx, min_int(ap->str->len, bp->str->len));
+        if (js_poll_interrupts(ctx))
+            goto exception;
         cmp = js_string_compare(ap->str, bp->str);
     }
     if (cmp != 0)
@@ -47772,7 +47853,9 @@ static int string_indexof_char(JSString *p, int c, int from)
     return -1;
 }
 
-static int string_indexof(JSString *p1, JSString *p2, int from)
+/* headless-chicken: return -2 with an exception when interrupted. A needle that
+   nearly matches everywhere makes this quadratic. */
+static int string_indexof(JSContext *ctx, JSString *p1, JSString *p2, int from)
 {
     /* assuming 0 <= from <= p1->len */
     int c, i, j, len1 = p1->len, len2 = p2->len;
@@ -47782,6 +47865,9 @@ static int string_indexof(JSString *p1, JSString *p2, int from)
         j = string_indexof_char(p1, c, i);
         if (j < 0 || j + len2 > len1)
             break;
+        js_charge_bytes(ctx, (uint64_t)(j - i) + len2);
+        if (js_poll_interrupts(ctx))
+            return -2;
         if (!string_cmp(p1, p2, j + 1, 1, len2 - 1))
             return j;
     }
@@ -47922,9 +48008,14 @@ static JSValue js_string_indexOf(JSContext *ctx, JSValueConst this_val,
     ret = -1;
     if (inc > 0) {
         if (len >= v_len && start <= stop)
-            ret = string_indexof(p, p1, start);
+            ret = string_indexof(ctx, p, p1, start);
+        if (ret == -2)
+            goto fail;
     } else if (len >= v_len && inc * (stop - start) >= 0) {
         for (i = start;; i += inc) {
+            js_charge_bytes(ctx, v_len); /* headless-chicken */
+            if (js_poll_interrupts(ctx))
+                goto fail;
             if (!string_cmp(p, p1, i, 0, v_len)) {
                 ret = i;
                 break;
@@ -47990,9 +48081,12 @@ static JSValue js_string_includes(JSContext *ctx, JSValueConst this_val,
         start = stop = pos;
     }
     if (start >= 0 && start <= stop) {
-        if (magic == 0)
-            ret = string_indexof(p, p1, start) >= 0;
-        else
+        if (magic == 0) {
+            ret = string_indexof(ctx, p, p1, start);
+            if (ret == -2)
+                goto fail;
+            ret = ret >= 0;
+        } else
             ret = !string_cmp(p, p1, start, 0, v_len);
     }
  done:
@@ -48256,7 +48350,9 @@ static JSValue js_string_replace(JSContext *ctx, JSValueConst this_val,
             else
                 pos = endOfLastMatch + 1;
         } else {
-            pos = string_indexof(sp, searchp, endOfLastMatch);
+            pos = string_indexof(ctx, sp, searchp, endOfLastMatch);
+            if (pos == -2)
+                goto exception;
         }
         if (pos < 0) {
             if (is_first) {
@@ -48367,7 +48463,9 @@ static JSValue js_string_split(JSContext *ctx, JSValueConst this_val,
     }
     q = p;
     for (q = p; (q += !r) <= s - r - !r; q = p = e + r) {
-        e = string_indexof(sp, rp, q);
+        e = string_indexof(ctx, sp, rp, q);
+        if (e == -2)
+            goto exception;
         if (e < 0)
             break;
         T = js_sub_string(ctx, sp, p, e);
@@ -61924,7 +62022,20 @@ struct TA_sort_context {
     JSValueConst cmp;
     JSValue (*getfun)(JSContext *ctx, const void *a);
     int elt_size;
+    int (*plain)(const void *a, const void *b, void *opaque);
 };
+
+/* headless-chicken: sorting a large array takes seconds, so poll while at it */
+static int js_TA_cmp_polled(const void *a, const void *b, void *opaque) {
+    struct TA_sort_context *psc = opaque;
+    if (unlikely(psc->exception))
+        return 0;
+    if (unlikely(js_poll_interrupts(psc->ctx))) {
+        psc->exception = 1;
+        return 0;
+    }
+    return psc->plain(a, b, opaque);
+}
 
 static int js_TA_cmp_generic(const void *a, const void *b, void *opaque) {
     struct TA_sort_context *psc = opaque;
@@ -62119,7 +62230,8 @@ static JSValue js_typed_array_sort(JSContext *ctx, JSValueConst this_val,
         done:
             js_free(ctx, array_idx);
         } else {
-            rqsort(p->u.array.u.ptr, len, elt_size, cmpfun, &tsc);
+            tsc.plain = cmpfun;
+            rqsort(p->u.array.u.ptr, len, elt_size, js_TA_cmp_polled, &tsc);
             if (tsc.exception)
                 return JS_EXCEPTION;
         }
