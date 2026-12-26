@@ -67,6 +67,7 @@ impl<'a> SvgFontResolver<'a> {
         let FontContext {
             collection,
             source_cache,
+            ..
         } = &mut *font_ctx;
         let mut query = collection.query(source_cache);
         query.set_families(

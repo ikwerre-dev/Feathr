@@ -22,6 +22,9 @@ pub(crate) struct InlineLayoutBox {
 pub struct TextLayout {
     pub text: String,
     pub content_widths: Option<ContentWidths>,
+    /// headless-chicken: the width the text was last broken at, if it is one
+    /// line with nothing else in it.
+    pub(crate) one_line: Option<f32>,
     pub layout: parley::layout::Layout<TextBrush>,
     pub(crate) boxes: ThinVec<InlineLayoutBox>,
     /// Block-axis offset (in CSS px) of the line boxes from the top of the container's content
