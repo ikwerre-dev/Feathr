@@ -154,8 +154,10 @@ pub(crate) fn install<'js>(
 /// inspected pages show it.
 pub(crate) fn script_name(state: &Rc<RefCell<State>>, script: NodeId) -> Option<String> {
     let st = state.borrow();
-    st.inspector.as_ref()?;
     let url = script_url(&st.doc, script);
+    if st.inspector.is_none() {
+        return url.map(String::from);
+    }
     let url = url.as_ref().or_else(|| st.doc.base_url())?;
     Some(url.to_string())
 }

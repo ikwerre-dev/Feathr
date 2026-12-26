@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use headless_chicken_dom::Document;
-use headless_chicken_js::{JsConfig, JsReport, Viewport, Wait};
+use headless_chicken_js::{JsConfig, JsReport, ScriptCache, Viewport, Wait};
 use headless_chicken_net::{CookieJar, FetchConfig, Fetcher};
 use headless_chicken_signature::{PlanCache, Signature};
 use tokio::runtime::Handle;
@@ -51,6 +51,10 @@ pub struct BrowserConfig {
     /// JavaScript. Pages with quick scripts are kept from the second visit on.
     /// Pages without scripts, or whose scripts touched the network, are not.
     pub page_cache_bytes: usize,
+    /// Memory budget for keeping page scripts compiled, in memory only, so
+    /// that pages with the same scripts need not compile them again; 0
+    /// disables it. Not used if `js.scripts` is set.
+    pub script_cache_bytes: usize,
 }
 
 impl Default for BrowserConfig {
@@ -66,6 +70,7 @@ impl Default for BrowserConfig {
             screenshot_cache_capacity: 256,
             screenshot_cache_bytes: 32 * 1024 * 1024,
             page_cache_bytes: 32 * 1024 * 1024,
+            script_cache_bytes: 32 * 1024 * 1024,
         }
     }
 }
@@ -173,7 +178,10 @@ impl Page {
 impl Browser {
     /// Creates a browser.
     pub fn new(config: BrowserConfig) -> Result<Self, Error> {
-        let js = config.js;
+        let mut js = config.js;
+        if js.scripts.is_none() && config.script_cache_bytes > 0 {
+            js.scripts = Some(ScriptCache::new(config.script_cache_bytes));
+        }
         Ok(Self {
             view: js.viewport,
             block_trackers: config.block_trackers,
@@ -206,13 +214,21 @@ impl Browser {
         self.inner.fetcher.cached_responses()
     }
 
-    /// Drops pages, files and screenshots from the caches that were not used
+    /// Number of compiled scripts currently in the script cache.
+    pub fn script_cache_len(&self) -> usize {
+        self.inner.js.scripts.as_ref().map_or(0, ScriptCache::len)
+    }
+
+    /// Drops pages, files, scripts and screenshots from the caches that were not used
     /// for `age`. A program that keeps a browser for long can call this now
     /// and then, so that a quiet browser does not hold on to memory.
     pub fn forget_unused(&self, age: Duration) {
         self.inner.pages.forget_unused(age);
         self.inner.screenshots.forget_unused(age);
         self.inner.fetcher.forget_unused(age);
+        if let Some(scripts) = &self.inner.js.scripts {
+            scripts.forget_unused(age);
+        }
     }
 
     /// Number of screenshots currently in the result cache.
@@ -1164,6 +1180,26 @@ mod tests {
             .unwrap();
         assert!(!again.cached);
         assert!(again.js.unwrap().network_loads > 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pages_share_compiled_scripts() {
+        let server = FixtureServer::start().await;
+        for (script_cache_bytes, kept) in [(1 << 20, 1), (0, 0)] {
+            let b = Browser::new(BrowserConfig {
+                script_cache_bytes,
+                ..Default::default()
+            })
+            .unwrap();
+            for n in 0..4 {
+                let url = server.url(&format!("/library/{n}"));
+                let page = b.report(url.as_str(), &Extract::default()).await.unwrap();
+                assert_eq!(page.title.as_deref(), Some(format!("Hi {n}").as_str()));
+            }
+            assert_eq!(b.script_cache_len(), kept);
+            b.forget_unused(Duration::ZERO);
+            assert_eq!(b.script_cache_len(), 0);
+        }
     }
 
     #[tokio::test]

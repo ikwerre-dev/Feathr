@@ -47,7 +47,7 @@ pub use headless_chicken_dom::{
     Document, DomError, ElementData, Link, Metadata, NodeId, Table, Visit,
 };
 pub use headless_chicken_js::{
-    ConsoleLine, Inspector, JsConfig, JsReport, Navigation, Viewport, Wait, WaitUntil,
+    ConsoleLine, Inspector, JsConfig, JsReport, Navigation, ScriptCache, Viewport, Wait, WaitUntil,
 };
 pub use headless_chicken_net::{
     Cookie, CookieJar, FetchConfig, FetchError, RawResponse, SameSite, Visit as PageVisit,

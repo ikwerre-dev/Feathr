@@ -223,6 +223,23 @@ fn routes() -> Router {
         )
         .route("/ticker", get(|| async { html(TICKER_HTML.to_owned()) }))
         .route(
+            "/library/{page}",
+            get(|Path(page): Path<String>| async move {
+                html(format!(
+                    "<title></title><p>{page}</p><script src='/library.js'></script>\
+                     <script>document.title = greet({page:?})</script>"
+                ))
+            }),
+        )
+        .route(
+            "/library.js",
+            get(|| async {
+                let filler = "x".repeat(8000);
+                let script = format!("function greet(name) {{ return `Hi ${{name}}` }} // {filler}");
+                ([(header::CONTENT_TYPE, "application/javascript")], script)
+            }),
+        )
+        .route(
             "/spa.js",
             get(|| async { ([(header::CONTENT_TYPE, "application/javascript")], SPA_JS) }),
         )

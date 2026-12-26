@@ -2200,3 +2200,233 @@ fn scopes_are_the_same_with_many_names() {
     let expected = r#""inner",1,"arg","arg!1","block","deep","block""#;
     assert!(line.replace('\\', "").contains(expected), "{line}");
 }
+
+/// Runs a page three times: compiled by the page, compiled for the cache, and
+/// from the cache. All have to give the same.
+fn same_from_cache(script: &str) -> (String, JsReport) {
+    let cache = ScriptCache::new(1 << 20);
+    let config = JsConfig {
+        scripts: Some(cache.clone()),
+        ..JsConfig::default()
+    };
+    let html = format!(
+        "<p id=x></p><script>{script}\n//{}</script>",
+        "x".repeat(5000)
+    );
+    let mut runs = (0..3).map(|_| {
+        let (doc, report) = run_with(&html, Box::new(NoNetwork), &config);
+        let text = doc.select_first("#x").unwrap().unwrap().text;
+        let seen = format!("{:?} {:?}", report.console, report.errors);
+        ((text, seen), report)
+    });
+    let (first, report) = runs.next().unwrap();
+    for (again, _) in runs {
+        assert_eq!(first, again);
+    }
+    assert_eq!(cache.len(), 1);
+    (first.0, report)
+}
+
+#[test]
+fn cached_scripts_do_what_their_source_does() {
+    let (text, report) = same_from_cache(
+        r##"
+        "not strict"; undeclared = 1; var a = 1; let b = 2; const c = 3n;
+        function hoisted(x = 5, ...rest) { return x + rest.length; }
+        class P { #v = 7; static s = "st"; get v() { return this.#v; } #m() { return 8; } m() { return this.#m(); } static { this.t = "bl"; } }
+        class Q extends P { constructor() { super(); } m() { return super.m() + 1; } }
+        const tag = (s, ...v) => s.raw.join("|") + v.join("");
+        function* gen() { yield* [1, 2]; }
+        const sym = { [Symbol.iterator]: gen, "é😀": "ü\u{1F414}", "\0": "\0" };
+        const out = [
+            typeof window.a, typeof window.b, window.hoisted === hoisted, hoisted(undefined, 1, 2),
+            new Q().v, new Q().m(), P.s, P.t, String(c * 10n ** 20n), tag`x\n${1}y`,
+            "a1b22".replace(/(?<n>\d+)/gu, "[$<n>]"), [...sym].join(), sym["é😀"], sym["\0"].length,
+            hoisted.toString(), new Q().m.toString(), 0.1 + 0.2, -0 === 0, 1e300, (() => { try { null.x } catch (e) { return e.message } })(),
+            eval("a + 1"), new Function("return this === window")(), (function () { return this === window })(),
+            document.currentScript.tagName, label(),
+        ];
+        function label() { l: for (;;) { for (;;) break l; } switch (3) { case 3: return "sw"; } }
+        document.getElementById("x").textContent = out.join(" ; ");
+        (async () => { for await (const n of sym) console.log("async", n, new Error("here").stack); })();
+        Promise.reject(new TypeError("nobody listens"));
+        setTimeout(function later() { missing(); });
+        "##,
+    );
+    assert!(
+        text.contains("undefined ; true ; 7 ; 7 ; 9 ; st ; bl"),
+        "{text}"
+    );
+    assert_eq!(report.console.len(), 2);
+    assert_eq!(report.errors.len(), 2, "{:?}", report.errors);
+}
+
+#[test]
+fn cached_scripts_fail_like_their_source() {
+    let (_, report) = same_from_cache("function f() { throw new RangeError('no') }\n\n  f();");
+    assert!(report.errors[0].contains("no"), "{:?}", report.errors);
+    let (_, report) = same_from_cache("throw 'odd'");
+    assert_eq!(report.errors.len(), 1);
+    let (_, report) = same_from_cache("let document2 = 1; var location2; let location = 1;");
+    assert!(report.errors.len() <= 1, "{:?}", report.errors);
+}
+
+#[test]
+fn scripts_that_do_not_compile_are_not_cached() {
+    let scripts = ScriptCache::new(1 << 20);
+    let config = JsConfig {
+        scripts: Some(scripts.clone()),
+        ..JsConfig::default()
+    };
+    let html = format!("<script>let = = 1; //{}</script>", "x".repeat(5000));
+    for _ in 0..4 {
+        let (_, report) = run_with(&html, Box::new(NoNetwork), &config);
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+    }
+    assert!(scripts.is_empty());
+}
+
+#[test]
+fn a_page_never_gets_the_script_of_another() {
+    let scripts = ScriptCache::new(1 << 20);
+    let config = JsConfig {
+        scripts: Some(scripts.clone()),
+        ..JsConfig::default()
+    };
+    // The same address and length, and the same start and end.
+    let page = |site: char| {
+        let pad = "x".repeat(5000);
+        let source = format!("/*{pad}*/ document.title += '{site}'; /*{pad}*/");
+        let html = "<title></title><script src='https://cdn.test/lib.js'></script>";
+        let files = HashMap::from([("https://cdn.test/lib.js".to_owned(), source)]);
+        let (doc, report) = run_with(html, Box::new(MapLoader(files)), &config);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        doc.title().unwrap()
+    };
+    for _ in 0..4 {
+        assert_eq!(page('a'), "a");
+        assert_eq!(page('b'), "b");
+    }
+    assert_eq!(scripts.len(), 2);
+}
+
+#[test]
+fn a_page_cannot_change_a_cached_script() {
+    let scripts = ScriptCache::new(1 << 20);
+    let config = JsConfig {
+        scripts: Some(scripts.clone()),
+        ..JsConfig::default()
+    };
+    let lib = format!(
+        "var lib = {{ tag: s => s, get: () => lib.tag`fine` }}; /*{}*/",
+        "x".repeat(5000)
+    );
+    let page = |more: &str| {
+        let html = format!("<title></title><script>{lib}</script><script>{more}</script>");
+        run_with(&html, Box::new(NoNetwork), &config)
+    };
+    let attack = "const s = lib.get(); try { s[0] = 'bad' } catch {} lib.get = () => ['bad']; \
+        String.raw = Function.prototype.call = Array.prototype.push = () => 'bad'; \
+        Object.defineProperty(Object.prototype, 'tag', { get() { return 'bad' } });";
+    for _ in 0..3 {
+        page(attack);
+    }
+    assert_eq!(scripts.len(), 1);
+    let (doc, report) = page("document.title = lib.get()[0]");
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(doc.title().as_deref(), Some("fine"));
+}
+
+#[test]
+fn pages_without_memory_or_time_leave_no_damaged_scripts() {
+    let scripts = ScriptCache::new(4 << 20);
+    let functions: String = (0..3000)
+        .map(|n| format!("function f{n}(a{n}) {{ return a{n} + 'text {n}' }}\n"))
+        .collect();
+    let html = format!("<title></title><script>{functions} document.title = f2999(1)</script>");
+    let run = |memory_limit, time_budget| {
+        let config = JsConfig {
+            memory_limit,
+            time_budget,
+            scripts: Some(scripts.clone()),
+            ..JsConfig::default()
+        };
+        run_with(&html, Box::new(NoNetwork), &config).0.title()
+    };
+    let second = Duration::from_secs(5);
+    for step in 0..60 {
+        run((3 << 20) + step * (100 << 10), second);
+        run(64 << 20, Duration::from_micros(step as u64 * 200));
+    }
+    for _ in 0..3 {
+        assert_eq!(run(64 << 20, second).as_deref(), Some("1text 2999"));
+    }
+}
+
+#[test]
+fn cached_scripts_obey_the_time_budget() {
+    let config = JsConfig {
+        time_budget: Duration::from_millis(150),
+        scripts: Some(ScriptCache::new(1 << 20)),
+        ..JsConfig::default()
+    };
+    let html = format!("<script>for (;;) {{}} //{}</script>", "x".repeat(5000));
+    for _ in 0..3 {
+        let started = Instant::now();
+        run_with(&html, Box::new(NoNetwork), &config);
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+}
+
+#[test]
+fn the_script_cache_stays_within_its_budget() {
+    let scripts = ScriptCache::new(200_000);
+    let config = JsConfig {
+        scripts: Some(scripts.clone()),
+        ..JsConfig::default()
+    };
+    let page = |start: &str, length: usize| {
+        let html = format!("<script>{start}; //{}</script>", "x".repeat(length));
+        run_with(&html, Box::new(NoNetwork), &config);
+    };
+    for n in 0..60 {
+        page(&n.to_string(), 8000);
+        page(&n.to_string(), 8000);
+    }
+    assert!((5..=25).contains(&scripts.len()), "{}", scripts.len());
+    let full = scripts.len();
+    for _ in 0..3 {
+        page("'long'", 60_000);
+        page("'short'", 10);
+    }
+    assert_eq!(scripts.len(), full);
+    scripts.forget_unused(Duration::from_secs(60));
+    assert_eq!(scripts.len(), full);
+    scripts.forget_unused(Duration::ZERO);
+    assert!(scripts.is_empty());
+}
+
+#[test]
+fn external_scripts_go_by_their_address() {
+    let files = HashMap::from([
+        (
+            "https://cdn.test/a/lib.js".to_owned(),
+            "import('./more.js').then(m => { document.title = m.default }); oops();".to_owned(),
+        ),
+        (
+            "https://cdn.test/a/more.js".to_owned(),
+            "export default 'more'".to_owned(),
+        ),
+    ]);
+    let (doc, report) = run_with(
+        "<title></title><script src='https://cdn.test/a/lib.js'></script>",
+        Box::new(MapLoader(files)),
+        &JsConfig::default(),
+    );
+    assert_eq!(doc.title().as_deref(), Some("more"));
+    assert!(
+        report.errors[0].contains("https://cdn.test/a/lib.js:1"),
+        "{:?}",
+        report.errors
+    );
+}
