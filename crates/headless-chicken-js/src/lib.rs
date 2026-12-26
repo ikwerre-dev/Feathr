@@ -1920,7 +1920,13 @@ fn drain(ctx: &rquickjs::Ctx<'_>, state: &Rc<RefCell<State>>) {
         for _ in 0..100_000 {
             match ctx.drain_jobs() {
                 Ok(()) => return,
-                Err(err) => state.borrow_mut().error(err.to_string()),
+                Err(err) => {
+                    let reason = err
+                        .into_value(ctx)
+                        .map(|thrown| rquickjs::CaughtError::from_error(ctx, ctx.throw(thrown)))
+                        .map_or_else(|err| err.to_string(), |err| err.to_string());
+                    state.borrow_mut().error(reason);
+                }
             }
         }
     };
