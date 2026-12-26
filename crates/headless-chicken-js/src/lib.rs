@@ -377,6 +377,17 @@ pub(crate) struct State {
     rejections: Rc<Cell<bool>>,
 }
 
+/// The contents of a `data:` URL, which needs no loader.
+fn embedded(url: &Url) -> Result<PageResponse, String> {
+    let data = data_url::DataUrl::process(url.as_str()).map_err(|err| err.to_string())?;
+    let (body, _) = data.decode_to_vec().map_err(|err| err.to_string())?;
+    Ok(PageResponse {
+        status: 200,
+        body: String::from_utf8_lossy(&body).into_owned(),
+        content_type: Some(data.mime_type().to_string()),
+    })
+}
+
 /// Request headers a page may not set itself (a subset of the Fetch
 /// standard's forbidden names plus credentials).
 fn forbidden_header(name: &str) -> bool {
@@ -461,6 +472,11 @@ impl State {
             self.fetched.push_back((id, PageResponse::default()));
             return id;
         };
+        if url.scheme() == "data" {
+            let result = embedded(&url).map_err(|err| format!("data: URL: {err}"));
+            self.finish_fetch(id, result);
+            return id;
+        }
         if self.loads_left == 0 || self.network_left.is_zero() {
             self.finish_fetch(id, Err(format!("{url}: load limit reached")));
             return id;
@@ -569,6 +585,9 @@ impl State {
     }
 
     pub(crate) fn load(&mut self, url: &Url) -> Result<(u16, String), String> {
+        if url.scheme() == "data" {
+            return embedded(url).map(|file| (file.status, file.body));
+        }
         if self.loads_left == 0 {
             return Err("load limit reached".into());
         }

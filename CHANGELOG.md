@@ -118,6 +118,9 @@ All notable changes to this project are documented here. The format follows
 - A `max-age` too large for a date made the request fail.
 
 ### Fixed
+- Files written into the page as `data:` URLs work: images, backgrounds and
+  style sheets in screenshots, and scripts and `fetch` in pages.
+- Screenshots show CSS background images. They were never downloaded.
 - `ReadableStream.tee()` kept writing to a branch the page had cancelled, and
   failed with "The stream is closed". Next.js sites such as leerob.com then
   showed only their error page.

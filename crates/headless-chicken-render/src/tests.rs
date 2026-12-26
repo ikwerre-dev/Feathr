@@ -324,3 +324,62 @@ fn files_that_unpack_to_too_much_are_refused() {
     assert!(!limits::admit(b"\x1f\x8b...", &mut left), "compressed SVG");
     assert!(limits::admit(b"body{color:red}", &mut left));
 }
+
+const BLUE_PNG: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC";
+
+#[test]
+fn files_embedded_in_the_page_are_drawn() {
+    let svg = |color: &str| {
+        format!(
+            "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='50' height='50'%3E\
+             %3Crect width='50' height='50' fill='{color}'/%3E%3C/svg%3E"
+        )
+    };
+    // A 1x1 blue PNG, a red SVG, and a style sheet with a green background.
+    let page = format!(
+        r#"<link rel=stylesheet href="data:text/css,body%7Bmargin:0%7D%23c%7Bbackground:url(%22{}%22)%7D">
+        <style>img,div {{ display: block; width: 50px; height: 50px }}</style>
+        <img src="data:image/png;base64,{BLUE_PNG}"><img src="{}"><div id=c></div>"#,
+        svg("lime").replace('%', "%25").replace('#', "%23"),
+        svg("red"),
+    );
+    let options = RenderOptions {
+        width: 100,
+        height: 200,
+        max_resources: 0,
+        ..Default::default()
+    };
+    let shot = screenshot(&page, None, &Offline, &options).unwrap();
+    let (w, _, rgb) = decode(&shot.png);
+    assert_eq!(pixel(&rgb, w, 25, 25), [0, 0, 255], "PNG");
+    assert_eq!(pixel(&rgb, w, 25, 75), [255, 0, 0], "SVG");
+    assert_eq!(pixel(&rgb, w, 25, 125), [0, 255, 0], "background");
+    assert_eq!((shot.resources_loaded, shot.resources_failed), (0, 0));
+}
+
+#[test]
+fn background_images_are_downloaded_and_drawn() {
+    struct Files;
+    impl ResourceFetcher for Files {
+        fn fetch(&self, urls: &[Url]) -> Vec<Result<Vec<u8>, String>> {
+            let file = |url: &Url| match url.path() {
+                "/a.css" => b"body{margin:0} #c{height:50px;background:url(b.png)}".to_vec(),
+                _ => embedded(&Url::parse(&format!("data:;base64,{BLUE_PNG}")).unwrap()).unwrap(),
+            };
+            urls.iter().map(|url| Ok(file(url))).collect()
+        }
+    }
+    let base = Url::parse("https://headless-chicken.test/").unwrap();
+    let page = "<link rel=stylesheet href=a.css><div id=c></div>";
+    let options = RenderOptions {
+        width: 100,
+        height: 100,
+        ..Default::default()
+    };
+    let shot = screenshot(page, Some(&base), &Files, &options).unwrap();
+    let (w, _, rgb) = decode(&shot.png);
+    assert_eq!(pixel(&rgb, w, 50, 25), [0, 0, 255]);
+    assert_eq!(pixel(&rgb, w, 50, 75), [255, 255, 255]);
+    assert_eq!((shot.resources_loaded, shot.resources_failed), (2, 0));
+}

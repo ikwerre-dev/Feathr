@@ -1261,3 +1261,19 @@ fn removing_a_once_listener_during_dispatch_preserves_other_listeners() {
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(report.console[0].text, "l1,l3,---,l1,l3");
 }
+
+#[test]
+fn data_urls_need_no_network() {
+    let (doc, report) = run(
+        r#"<script src="data:text/javascript,document.title='one'"></script>
+        <script src="data:text/javascript;base64,ZG9jdW1lbnQudGl0bGUrPScgdHdvJw=="></script><script>
+        fetch('data:application/json,{"n":3}').then(async (r) => {
+            const { n } = await r.json();
+            document.title += ` ${n} ${r.headers.get("content-type")}`;
+        });
+    </script>"#,
+    );
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(doc.title().as_deref(), Some("one two 3 application/json"));
+    assert_eq!(report.network_loads, 0);
+}
