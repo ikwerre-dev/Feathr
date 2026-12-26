@@ -384,7 +384,7 @@ struct NetArgs {
     /// User-Agent header.
     #[arg(long)]
     user_agent: Option<String>,
-    /// Disable the HTTP, page and screenshot caches.
+    /// Disable the HTTP, script, page and screenshot caches.
     #[arg(long)]
     no_cache: bool,
     /// Refuse addresses that are not on the public internet (localhost, the
@@ -424,7 +424,7 @@ impl From<ExtractArgs> for Extract {
 
 /// `long_lived` is true for `serve`: only a process that sees the same pages
 /// again benefits from the page and screenshot caches. One-shot commands keep
-/// just the HTTP cache, which still dedupes shared scripts and stylesheets.
+/// just the HTTP cache and the compiled scripts, which pages of a batch share.
 fn browser(net: &NetArgs, concurrency: usize, long_lived: bool) -> Result<Browser> {
     let mut fetch = FetchConfig {
         timeout: Duration::from_secs(net.timeout),
@@ -443,6 +443,7 @@ fn browser(net: &NetArgs, concurrency: usize, long_lived: bool) -> Result<Browse
     };
     if net.no_cache {
         fetch.cache_bytes = 0;
+        config.script_cache_bytes = 0;
     }
     if net.no_cache || !long_lived {
         config.page_cache_bytes = 0;

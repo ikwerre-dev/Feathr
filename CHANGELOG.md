@@ -131,6 +131,10 @@ All notable changes to this project are documented here. The format follows
 - The script limit counts processor time instead of time on the clock, so a
   busy computer no longer cuts pages off. A run still ends after three times
   the limit on the clock.
+- Pages that share scripts, such as those of one React site, load faster in
+  `serve` and `batch`: scripts of 4 KB or more stay compiled, in memory only,
+  from the second time they are seen. `BrowserConfig::script_cache_bytes` sets
+  the limit (32 MB), and `--no-cache` turns it off.
 - Errors name external scripts by their address instead of `script-12.js`, and
   `import()` in them is relative to that address, as in browsers.
 - Long pages are laid out on several threads.

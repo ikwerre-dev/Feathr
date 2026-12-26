@@ -14,8 +14,8 @@ Read `CONTRIBUTING.md` (workflow and code patterns) and
 - Keep crate boundaries: `dom` has no network code, `net` has no HTML code,
   `js` and `render` load resources only through caller-supplied loaders.
 - Disk-light test runs: `cargo test --release --workspace` reuses release builds.
-- Library code: no `unwrap`/`expect`, no printing, no new `unsafe` (the only
-  allowed block is in `headless-chicken-js/src/prelude_cache.rs`), `thiserror`
+- Library code: no `unwrap`/`expect`, no printing, no new `unsafe` (only
+  allowed in `headless-chicken-js/src/prelude_cache.rs`), `thiserror`
   errors with a stable `code()` when they reach the API.
 - Every untrusted input needs a limit; tree algorithms must be iterative.
 - Tests use `headless-chicken-testkit`, never the public internet.

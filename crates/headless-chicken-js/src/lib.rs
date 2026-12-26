@@ -23,6 +23,7 @@ mod gl;
 mod inspect;
 mod modules;
 mod prelude_cache;
+mod script_cache;
 mod wasm;
 
 use std::cell::{Cell, RefCell};
@@ -41,6 +42,7 @@ use url::Url;
 
 use budget::Budget;
 pub use inspect::Inspector;
+pub use script_cache::ScriptCache;
 
 /// Script `type` values that are executed as classic scripts.
 const CLASSIC_TYPES: &[&str] = &[
@@ -291,6 +293,8 @@ pub struct JsConfig {
     /// Ends the run early once another thread sets it to `true`, for when
     /// nobody waits for the page any more.
     pub stop: Option<Arc<AtomicBool>>,
+    /// Where pages share compiled scripts, if they should.
+    pub scripts: Option<ScriptCache>,
 }
 
 impl JsConfig {
@@ -322,6 +326,7 @@ impl Default for JsConfig {
             .to_owned(),
             viewport: Viewport::default(),
             stop: None,
+            scripts: None,
         }
     }
 }
@@ -577,6 +582,8 @@ pub(crate) struct State {
     pub(crate) viewport: Viewport,
     deadline: Rc<Budget>,
     stop: Option<Arc<AtomicBool>>,
+    /// Compiled scripts, and the limits on memory and stack for making more.
+    scripts: Option<(ScriptCache, usize, usize)>,
     network_left: Duration,
     /// Longest wait for the next answer.
     patience: Duration,
@@ -674,6 +681,10 @@ impl State {
             viewport: config.viewport,
             deadline,
             stop: config.stop.clone(),
+            scripts: config
+                .scripts
+                .clone()
+                .map(|scripts| (scripts, config.memory_limit, config.max_stack)),
             network_left: config.network_budget,
             patience: config.request_patience,
             timer_limit: config.max_timers,
@@ -1827,12 +1838,17 @@ fn run_script(ctx: &rquickjs::Ctx<'_>, state: &Rc<RefCell<State>>, script: NodeI
             // Classic scripts run in sloppy mode in browsers; rquickjs
             // defaults to strict, which breaks ordinary page code (e.g.
             // assigning read-only props).
+            let name = name_of.unwrap_or_else(|| format!("script-{handle}.js"));
+            let compiled = compiled(state, &source, &name);
             let mut options = rquickjs::context::EvalOptions::default();
             options.strict = false;
-            options.filename = Some(name_of.unwrap_or_else(|| format!("script-{handle}.js")));
-            ctx.eval_with_options::<(), _>(source, options)
-                .catch(ctx)
-                .map(|()| None)
+            options.filename = Some(name);
+            match compiled {
+                Some(code) => code.run(ctx),
+                None => ctx.eval_with_options::<(), _>(source, options),
+            }
+            .catch(ctx)
+            .map(|()| None)
         }
     };
     // Like browsers, a script's promise jobs still see it as the current
@@ -1850,6 +1866,24 @@ fn run_script(ctx: &rquickjs::Ctx<'_>, state: &Rc<RefCell<State>>, script: NodeI
         Ok(None) => {}
         Err(err) => inspect::uncaught(ctx, state, err),
     }
+}
+
+/// A classic script from the cache of compiled ones.
+fn compiled(
+    state: &Rc<RefCell<State>>,
+    source: &str,
+    name: &str,
+) -> Option<Arc<prelude_cache::Compiled>> {
+    let st = state.borrow();
+    let (scripts, memory, stack) = st.scripts.as_ref()?;
+    scripts.compiled(source, name, || {
+        let (deadline, stop) = (Rc::clone(&st.deadline), st.stop.clone());
+        prelude_cache::Limits {
+            memory: *memory,
+            stack: *stack,
+            stop: Rc::new(move || is_set(stop.as_ref()) || deadline.is_used_up()),
+        }
+    })
 }
 
 /// Loads an external script, recording why it failed when it does.

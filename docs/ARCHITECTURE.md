@@ -161,13 +161,14 @@ page uses them.
 
 ## Caches
 
-Three bounded caches let an agent revisit pages cheaply. They live in the
+Four bounded caches let an agent revisit pages cheaply. They live in the
 `Browser`, so they help long-lived processes (`headless-chicken serve`, the Rust
-library); one-shot CLI commands keep only the HTTP cache.
+library); one-shot CLI commands keep only the HTTP and script caches.
 
 | Cache | Key | Skips | Budget |
 |---|---|---|---|
 | HTTP (`headless-chicken-net`) | request URL | the download (`max-age`) or the body (`304` after `ETag`/`Last-Modified` revalidation) | 32 MB |
+| Script (`headless-chicken-js`) | name and full source of a classic script of 4 KB or more | compiling it, from the third time on | 32 MB of source and bytecode |
 | Page (`headless-chicken`) | BLAKE3 of final URL + HTML + JS flag | parsing and JavaScript | 32 MB of DOM |
 | Screenshot (`headless-chicken`) | BLAKE3 of final URL + post-JS HTML, plus render options | layout, paint, PNG encoding | 32 MB of PNG |
 
@@ -185,9 +186,26 @@ All caches evict oldest-first when over budget.
 ## `unsafe`
 
 `unsafe` is denied workspace-wide. The single exception is
-`headless-chicken-js/src/prelude_cache.rs`, which loads bytecode that the build script
-compiled from the prelude in this repository, so no page or program start
-parses it. Bytecode from any other source must never be loaded.
+`headless-chicken-js/src/prelude_cache.rs`, which loads two kinds of bytecode:
+
+- what the build script compiled from the prelude in this repository, so no
+  page or program start parses it;
+- page scripts that this process compiled itself and kept in memory
+  (`script_cache.rs`).
+
+Bytecode from any other source must never be loaded: QuickJS trusts it, so
+damaged or hostile bytecode can break out of the engine. For page scripts that
+means:
+
+- `Compiled` holds the bytes in a private field. Only its constructor, which
+  takes source text, can make one, and nothing writes one to disk.
+- Compiling happens in an engine of its own that has run no page code, under
+  the page's limits on memory, stack and time. QuickJS does not notice when
+  memory runs out while it writes bytecode, so the limit is lifted for that
+  step, whose size follows from what was compiled within the limit.
+- A copy is used only for the same script name and, byte for byte, the same
+  source, so a page cannot choose what another page runs.
+- Each page loads its own copy of the functions, within its memory limit.
 
 ## Page signatures
 
