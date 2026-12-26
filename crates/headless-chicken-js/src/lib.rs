@@ -19,6 +19,7 @@
 mod bindings;
 mod crypto;
 mod gl;
+mod inspect;
 mod modules;
 mod prelude_cache;
 
@@ -35,6 +36,8 @@ use rquickjs::{
 };
 use serde::{Deserialize, Serialize};
 use url::Url;
+
+pub use inspect::Inspector;
 
 const PRELUDE: &str = include_str!("prelude.js");
 
@@ -553,6 +556,11 @@ pub(crate) struct State {
     /// Read when a module first needs it.
     imports: Option<modules::ImportMap>,
     pub(crate) started: Instant,
+    /// How much of the time since `started` the page's clock shows already,
+    /// in milliseconds. Zero unless the clock follows real time.
+    pub(crate) clock_base: f64,
+    /// Who watches and drives this page, for [`JsPage::inspected`].
+    inspector: Option<Box<dyn Inspector>>,
     pub(crate) user_agent: String,
     pub(crate) viewport: Viewport,
     deadline: Rc<Cell<Instant>>,
@@ -646,6 +654,8 @@ impl State {
             executed: std::collections::HashSet::new(),
             imports: None,
             started: Instant::now(),
+            clock_base: 0.0,
+            inspector: None,
             user_agent: config.user_agent.clone(),
             viewport: config.viewport,
             deadline,
@@ -947,6 +957,9 @@ impl State {
     }
 
     pub(crate) fn console(&mut self, level: &str, text: &str) {
+        if let Some(inspector) = &mut self.inspector {
+            return inspector.log(level, text);
+        }
         if self.report.console.len() < MAX_CONSOLE_LINES {
             self.report.console.push(ConsoleLine {
                 level: clip(level),
@@ -956,6 +969,9 @@ impl State {
     }
 
     pub(crate) fn error(&mut self, message: String) {
+        if let Some(inspector) = &mut self.inspector {
+            return inspector.log("error", &message);
+        }
         if self.report.errors.len() < MAX_ERRORS {
             self.report.errors.push(clip(&message));
         }
@@ -1029,6 +1045,8 @@ pub struct JsPage {
     // Field order is drop order: contexts must go before the runtime.
     /// Global objects of the page's workers.
     realms: RefCell<Vec<Context>>,
+    /// Set for a page with an [`Inspector`].
+    inspection: Option<inspect::Inspection>,
     context: Context,
     runtime: Runtime,
     state: Rc<RefCell<State>>,
@@ -1051,6 +1069,8 @@ pub struct Navigation {
     /// `application/x-www-form-urlencoded` body for a `POST` form; `None`
     /// means `GET`.
     pub form: Option<String>,
+    /// The `target` of the link or form, such as `_blank`; empty without one.
+    pub target: String,
 }
 
 /// Why an interaction failed.
@@ -1172,6 +1192,7 @@ impl JsPage {
         })?;
         Ok(Self {
             realms: RefCell::default(),
+            inspection: None,
             context,
             runtime,
             state: Rc::clone(state),
@@ -1181,17 +1202,21 @@ impl JsPage {
         })
     }
 
+    /// Parser-inserted scripts first, then modules and `defer` scripts.
+    fn initial_scripts(&self) -> VecDeque<NodeId> {
+        let st = self.state.borrow();
+        let (now, later): (Vec<NodeId>, Vec<NodeId>) = st
+            .doc
+            .elements_by_tag("script")
+            .into_iter()
+            .partition(|&id| !script_kind(&st.doc, id).deferred(&st.doc, id));
+        now.into_iter().chain(later).collect()
+    }
+
     fn run_initial(&self, wait: &Wait) {
-        // Parser-inserted scripts first, then modules and `defer` scripts.
-        let (now, later): (Vec<NodeId>, Vec<NodeId>) = {
-            let st = self.state.borrow();
-            st.doc
-                .elements_by_tag("script")
-                .into_iter()
-                .partition(|&id| !script_kind(&st.doc, id).deferred(&st.doc, id))
-        };
+        let scripts = self.initial_scripts();
         self.context.with(|ctx| {
-            for script in now.into_iter().chain(later) {
+            for script in scripts {
                 if self.state.borrow().expired() {
                     break;
                 }
@@ -1563,21 +1588,24 @@ impl JsPage {
         });
         let mut raw = raw?.into_iter();
         let (url, method, body) = (raw.next()?, raw.next()?, raw.next()?);
+        let target = raw.next().unwrap_or_default();
         let form = (method == "POST").then_some(body);
         let url = Url::parse(&url).ok()?;
-        matches!(url.scheme(), "http" | "https").then_some(Navigation { url, form })
+        matches!(url.scheme(), "http" | "https").then_some(Navigation { url, form, target })
     }
 
     /// Stops the page and returns its document and report.
     pub fn finish(self) -> (Document, JsReport) {
         let Self {
             realms,
+            inspection,
             context,
             runtime,
             state,
             ..
         } = self;
         drop(realms);
+        drop(inspection);
         drop(context);
         drop(runtime);
         into_parts(state)
@@ -1733,6 +1761,7 @@ fn run_script(ctx: &rquickjs::Ctx<'_>, state: &Rc<RefCell<State>>, script: NodeI
         }
     };
 
+    let name_of = inspect::script_name(state, script);
     // `document.currentScript` is null while a module runs.
     let classic = module.is_none();
     if classic {
@@ -1758,7 +1787,7 @@ fn run_script(ctx: &rquickjs::Ctx<'_>, state: &Rc<RefCell<State>>, script: NodeI
             // assigning read-only props).
             let mut options = rquickjs::context::EvalOptions::default();
             options.strict = false;
-            options.filename = Some(format!("script-{handle}.js"));
+            options.filename = Some(name_of.unwrap_or_else(|| format!("script-{handle}.js")));
             ctx.eval_with_options::<(), _>(source, options)
                 .catch(ctx)
                 .map(|()| None)
@@ -1773,11 +1802,11 @@ fn run_script(ctx: &rquickjs::Ctx<'_>, state: &Rc<RefCell<State>>, script: NodeI
     match result {
         Ok(Some(promise)) => {
             if let Some(Err(err)) = promise.result::<()>().map(|r| r.catch(ctx)) {
-                state.borrow_mut().error(err.to_string());
+                inspect::uncaught(ctx, state, err);
             }
         }
         Ok(None) => {}
-        Err(err) => state.borrow_mut().error(err.to_string()),
+        Err(err) => inspect::uncaught(ctx, state, err),
     }
 }
 

@@ -298,8 +298,11 @@
   }
 
   let consoleLines = 0;
+  // Set by inspector.js, which wants the error itself.
+  let onError = null;
   function reportError(e) {
     if (host) return host.failed(e);
+    if (onError) return onError(e);
     F.console("error", e && e.stack ? `${e}\n${e.stack}` : String(e));
   }
 
@@ -2128,6 +2131,16 @@
     realms,
     host: () => host,
     setHost: (page) => (host = page),
+    // For inspector.js.
+    timers,
+    rejected,
+    isFocusable,
+    setNow: (ms) => (vnow = ms),
+    setOnError: (fn) => (onError = fn),
+    setView(width, height, words) {
+      [viewWidth, viewHeight] = [width, height];
+      Object.assign(MEDIA_WORDS, words);
+    },
     pixelsOf: (source) => chunk("canvas").pixelsOf(source),
     needsElements: () => !!loaded.elements,
     provide: (name, api) => {
@@ -2159,7 +2172,7 @@
     for (let i = 0; i < bytes.length; i += 8192) out += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
     return out;
   }
-  const [viewWidth, viewHeight, pixelRatio, phone] = F.viewport();
+  let [viewWidth, viewHeight, pixelRatio, phone] = F.viewport();
   const MEDIA_WORDS = {
     all: true,
     screen: true,
@@ -2521,15 +2534,16 @@
       return done ? 0 : (value ?? 1);
     };
   };
-  // Returns [url, method, body] for a navigation the page asked for.
+  // Returns [url, method, body, target] for a navigation the page asked for.
   globalThis.__headless_chicken_takeNavigation = () => {
     let nav = pendingNav;
     pendingNav = null;
     if (!nav && stripHash(location.href) !== stripHash(docHref)) nav = { url: location.href, body: null };
     docHref = location.href;
-    return nav ? [nav.url, nav.body === null ? "GET" : "POST", nav.body ?? ""] : null;
+    return nav ? [nav.url, nav.body === null ? "GET" : "POST", nav.body ?? "", nav.target ?? ""] : null;
   };
   globalThis.__headless_chicken_vnow = () => vnow;
+  globalThis.__headless_chicken_inspect = (setup) => chunk("inspector").start(setup);
   // Elements are global variables under their ids.
   globalThis.__headless_chicken_names = (names) => {
     for (const name of names) {

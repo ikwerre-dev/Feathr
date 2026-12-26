@@ -43,7 +43,7 @@ __headless_chicken_withInternals((I) => {
       window.dispatchEvent(new Event("hashchange"));
       return;
     }
-    I.setNav({ url: target, body: null });
+    I.setNav({ url: target, body: null, target: a.getAttribute("target") });
   }
   const encodeField = (s) => encodeURIComponent(String(s).replace(/\r?\n/g, "\r\n")).replace(/%20/g, "+");
   function formFields(form, submitter) {
@@ -76,18 +76,19 @@ __headless_chicken_withInternals((I) => {
     }
     const action = new URL(attr("action") || location.href, location.href);
     const body = formFields(form, submitter);
-    if ((attr("method") ?? "").toLowerCase() === "post") I.setNav({ url: action.href, body });
+    const target = attr("target");
+    if ((attr("method") ?? "").toLowerCase() === "post") I.setNav({ url: action.href, body, target });
     else {
       action.search = body;
       action.hash = "";
-      I.setNav({ url: action.href, body: null });
+      I.setNav({ url: action.href, body: null, target });
     }
   }
   // Generators below yield where a browser runs promise jobs, after each
   // event, and TURN between the presses of a user, when timers run as well.
   // Frameworks update their state there, so the next event must see it.
   const TURN = 2;
-  function* activating(el) {
+  function* activating(el, event = new PointerEvent("click", { ...POINTER, detail: 1 })) {
     const control = el.closest("button, input, select, textarea");
     if (isDisabled(control ?? el)) return;
     const type = inputType(el);
@@ -108,7 +109,6 @@ __headless_chicken_withInternals((I) => {
         others.forEach((r) => setChecked(r, true));
       };
     }
-    const event = new PointerEvent("click", { ...POINTER, detail: 1 });
     if (!el.dispatchEvent(event)) {
       undo?.();
       return;
@@ -287,5 +287,5 @@ __headless_chicken_withInternals((I) => {
     }
   }
 
-  I.provide("automation", { activate, submitForm, formFields, act });
+  I.provide("automation", { activate, submitForm, formFields, act, activating, focusByMouse, implicitSubmit, isDisabled, setValue, editable });
 });

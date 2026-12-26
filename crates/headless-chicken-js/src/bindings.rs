@@ -389,7 +389,8 @@ pub(crate) fn install<'js>(
         ])
     });
     native!("elapsed", s, move || -> f64 {
-        s.borrow().started.elapsed().as_secs_f64() * 1000.0
+        let st = s.borrow();
+        st.started.elapsed().as_secs_f64() * 1000.0 - st.clock_base
     });
     native!("resolve", s, move |input: String,
                                 base: Option<String>|
@@ -685,6 +686,7 @@ pub(crate) fn install<'js>(
         })?,
     )?;
 
+    crate::inspect::install(ctx, &api, &state)?;
     ctx.globals().set("__headless_chicken", api)?;
     Ok(())
 }
