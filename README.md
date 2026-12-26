@@ -124,6 +124,7 @@ headless-chicken open <url> [-s <css>]... [--links] [--text] [--no-js]     # one
 headless-chicken batch urls.txt -j 64 -s h1                                 # many pages → JSON lines
 headless-chicken screenshot <url> -o page.png [--full-page] [--scale 2]     # render to PNG
 headless-chicken screenshot <url> --mobile                                # as a phone sees it
+headless-chicken open <url> --text --block-trackers                         # skip ads and trackers
 headless-chicken stream <url> -i 2 -d 60 -o frames                          # watch it live
 headless-chicken run <url> '[{"action":"click","selector":"text=Next"}]'    # drive a page
 headless-chicken serve --addr 127.0.0.1:7070                                # HTTP API
@@ -188,6 +189,13 @@ the Rust `RenderOptions`:
 Page scripts see the chosen size (`innerWidth`, `matchMedia`,
 `devicePixelRatio`). A `screenshot` step in a session resizes only the picture:
 the page's scripts have already run.
+
+#### Ads and trackers
+
+`--block-trackers` skips files from about 90 well-known hosts that only serve
+ads or watch visitors, which makes many pages load faster. It is off unless you
+ask, because a few pages wait for those files. API requests to `open`, `batch`,
+`screenshot` and `stream` can set `"block_trackers": true` themselves.
 
 ### HTTP API
 

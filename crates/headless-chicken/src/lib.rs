@@ -79,6 +79,7 @@ impl Error {
             Self::Dom(DomError::TooLarge(_)) => "too_large",
             Self::Fetch(FetchError::UnsupportedScheme(_)) => "unsupported_scheme",
             Self::Fetch(FetchError::PrivateAddress) => "private_address",
+            Self::Fetch(FetchError::Tracker) => "tracker",
             Self::Fetch(FetchError::Timeout) => "timeout",
             Self::Fetch(FetchError::TooLarge { .. } | FetchError::OverBudget { .. }) => "too_large",
             Self::Fetch(FetchError::NotADocument(_)) => "not_a_document",

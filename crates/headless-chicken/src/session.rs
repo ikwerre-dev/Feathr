@@ -576,7 +576,7 @@ impl Driver {
                 }
                 let fetcher = BatchFetcher {
                     preloads: std::sync::Mutex::new(Preloads::new(
-                        self.browser.fetcher(),
+                        self.browser.file_fetcher(),
                         self.runtime.clone(),
                     )),
                 };
@@ -679,7 +679,7 @@ impl Driver {
             status = response.status;
             let doc = Document::parse(&response.body, Some(&response.url));
             let loader = NetLoader::new(
-                fetcher.clone(),
+                self.browser.file_fetcher(),
                 self.runtime.clone(),
                 &doc,
                 config.max_loads,

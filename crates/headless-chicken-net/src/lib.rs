@@ -14,6 +14,7 @@ mod cache;
 mod cookies;
 mod gate;
 mod guard;
+mod trackers;
 
 pub use cookies::{CookieJar, MAX_COOKIE_BYTES, MAX_COOKIES};
 
@@ -97,6 +98,10 @@ pub enum FetchError {
     /// [`FetchConfig::block_private`] is set.
     #[error("this address is on a private network, which is off limits here")]
     PrivateAddress,
+    /// The host only serves ads or watches visitors, and this client was
+    /// told to skip those.
+    #[error("skipped, as this host serves ads or tracks visitors")]
+    Tracker,
     /// The request did not finish within the configured timeout.
     #[error("request timed out")]
     Timeout,
@@ -188,6 +193,7 @@ pub struct Fetcher {
     cache: Option<Arc<cache::HttpCache>>,
     gate: Arc<gate::Gate>,
     mobile: bool,
+    skip_trackers: bool,
     /// Bytes this client and its clones may still receive; see
     /// [`Fetcher::with_budget`].
     budget: Option<Arc<Budget>>,
@@ -271,6 +277,7 @@ impl Fetcher {
                 .then(|| Arc::new(cache::HttpCache::new(config.cache_bytes))),
             gate: Arc::default(),
             mobile: false,
+            skip_trackers: false,
             budget: None,
         })
     }
@@ -307,6 +314,15 @@ impl Fetcher {
         Err(FetchError::OverBudget {
             limit: budget.limit,
         })
+    }
+
+    /// The same client refusing well-known hosts that only serve ads or
+    /// watch visitors, with [`FetchError::Tracker`].
+    #[must_use]
+    pub fn without_trackers(&self) -> Self {
+        let mut quiet = self.clone();
+        quiet.skip_trackers = true;
+        quiet
     }
 
     /// The same client introducing itself as a phone, unless the
@@ -423,6 +439,9 @@ impl Fetcher {
     }
 
     async fn fetch(&self, url: &Url, document_only: bool) -> Result<RawResponse, FetchError> {
+        if self.skip_trackers && trackers::is_tracker(url) {
+            return Err(FetchError::Tracker);
+        }
         let started = Instant::now();
         // Sites may answer phones differently.
         let phone_key = self.mobile.then(|| format!("mobile {url}"));
@@ -527,6 +546,9 @@ impl Fetcher {
         'request: loop {
             if !matches!(current.scheme(), "http" | "https") {
                 return Err(FetchError::UnsupportedScheme(current.scheme().to_owned()));
+            }
+            if self.skip_trackers && trackers::is_tracker(&current) {
+                return Err(FetchError::Tracker);
             }
             if self.config.block_private && guard::names_private_address(&current) {
                 return Err(FetchError::PrivateAddress);

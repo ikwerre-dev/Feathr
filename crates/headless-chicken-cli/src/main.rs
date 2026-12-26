@@ -265,6 +265,10 @@ struct NetArgs {
     /// local network, cloud metadata). Use it when others choose the URLs.
     #[arg(long)]
     block_private: bool,
+    /// Skip files from well-known ad and tracking hosts, which makes many
+    /// pages load faster.
+    #[arg(long)]
+    block_trackers: bool,
 }
 
 impl From<ExtractArgs> for Extract {
@@ -274,6 +278,7 @@ impl From<ExtractArgs> for Extract {
             links: a.links,
             text: a.text,
             js: a.no_js.then_some(false),
+            block_trackers: None,
             wait: a.wait.into(),
         }
     }
@@ -293,6 +298,7 @@ fn browser(net: &NetArgs, concurrency: usize, long_lived: bool) -> Result<Browse
     }
     let mut config = BrowserConfig {
         max_concurrency: concurrency,
+        block_trackers: net.block_trackers,
         ..Default::default()
     };
     if net.no_cache {
@@ -399,6 +405,7 @@ fn main() -> Result<()> {
                     ..size.into()
                 },
                 js: no_js.then_some(false),
+                block_trackers: None,
                 wait: wait.into(),
             };
             let shot = rt.block_on(browser.screenshot(&url, &options))?;
@@ -427,6 +434,7 @@ fn main() -> Result<()> {
                 interval_ms: (interval * 1000.0) as u64,
                 duration_ms: (duration * 1000.0) as u64,
                 render: size.into(),
+                block_trackers: None,
             };
             rt.block_on(async {
                 let mut stream = browser.stream(&url, &options).await?;

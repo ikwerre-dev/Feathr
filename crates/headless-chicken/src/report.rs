@@ -22,6 +22,10 @@ pub struct Extract {
     /// Run JavaScript for this page; `None` uses the browser default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub js: Option<bool>,
+    /// Skip files from well-known ad and tracking hosts; `None` uses the
+    /// browser default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block_trackers: Option<bool>,
     /// How long to let the page run: `wait_until`, `wait_for`, `wait_ms`.
     #[serde(flatten)]
     pub wait: Wait,
@@ -107,6 +111,10 @@ pub struct ScreenshotOptions {
     /// Run JavaScript before rendering; `None` uses the browser default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub js: Option<bool>,
+    /// Skip files from well-known ad and tracking hosts; `None` uses the
+    /// browser default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block_trackers: Option<bool>,
     /// How long to let the page run before rendering.
     #[serde(flatten)]
     pub wait: Wait,
