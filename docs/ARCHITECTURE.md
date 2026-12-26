@@ -168,12 +168,14 @@ library); one-shot CLI commands keep only the HTTP cache.
 | Cache | Key | Skips | Budget |
 |---|---|---|---|
 | HTTP (`headless-chicken-net`) | request URL | the download (`max-age`) or the body (`304` after `ETag`/`Last-Modified` revalidation) | 32 MB |
-| Page (`headless-chicken`) | BLAKE3 of final URL + HTML + JS flag | parsing and JavaScript | 32 MB (estimated DOM size) |
+| Page (`headless-chicken`) | BLAKE3 of final URL + HTML + JS flag | parsing and JavaScript | 32 MB of DOM |
 | Screenshot (`headless-chicken`) | BLAKE3 of final URL + post-JS HTML, plus render options | layout, paint, PNG encoding | 32 MB of PNG |
 
 Correctness rules: `no-store` responses are never stored and `no-cache` ones
 are always revalidated; pages whose scripts made network requests or hit the
-time budget are not page-cached (their DOM may differ next time); the
+time budget are not page-cached (their DOM may differ next time). To not fill
+memory with pages a crawl opens once, pages without scripts are not page-cached
+either, and those with quick scripts only from the second visit on. The
 screenshot key covers the full HTML, not just the text, so style changes are
 misses. External stylesheets that change behind an unchanged URL are not
 detected by the screenshot cache.

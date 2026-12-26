@@ -7,15 +7,26 @@
 //! requests or hit the time budget are never cached, because the same HTML
 //! could produce a different DOM next time.
 //!
+//! A crawl opens most pages once, so storing all of them fills the memory for
+//! nothing. Pages without scripts are not stored: parsing them again is about
+//! as fast as copying them. Pages with quick scripts are stored the second time
+//! they are opened, and pages with slow scripts the first time.
+//!
 //! Entries are evicted oldest-first by an approximate memory budget.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use headless_chicken_dom::Document;
 use headless_chicken_js::JsReport;
 use headless_chicken_signature::Signature;
+
+/// Scripts that take this long are not run twice before the page is stored.
+const SLOW_MS: f64 = 10.0;
+
+/// How many pages that were opened once are remembered (as eight bytes each).
+const MAX_SEEN: usize = 8192;
 
 /// The reusable part of a page. Documents are not `Sync`, so the cache
 /// hands out clones (copying a tree is far cheaper than parsing it again and
@@ -36,6 +47,9 @@ struct Entry {
 struct Inner {
     entries: HashMap<[u8; 32], Entry>,
     order: VecDeque<[u8; 32]>,
+    /// The start of the keys of pages opened once, oldest first in `seen_order`.
+    seen: HashSet<u64>,
+    seen_order: VecDeque<u64>,
     bytes: usize,
 }
 
@@ -78,6 +92,8 @@ impl PageCache {
             inner: Mutex::new(Inner {
                 entries: HashMap::new(),
                 order: VecDeque::new(),
+                seen: HashSet::new(),
+                seen_order: VecDeque::new(),
                 bytes: 0,
             }),
             max_bytes,
@@ -93,6 +109,34 @@ impl PageCache {
         let entry = inner.entries.get_mut(key)?;
         entry.used = Instant::now();
         Some(entry.content.clone())
+    }
+
+    /// Whether keeping this page is worth its memory. Remembers that it was
+    /// opened.
+    pub(crate) fn wants(&self, key: &[u8; 32], js: Option<&JsReport>) -> bool {
+        let Some(js) = js.filter(|js| js.scripts_run > 0) else {
+            return false;
+        };
+        if !self.enabled() || js.elapsed_ms >= SLOW_MS {
+            return self.enabled();
+        }
+        let Ok(mut inner) = self.inner.lock() else {
+            return false;
+        };
+        let short = key
+            .iter()
+            .take(8)
+            .fold(0, |n, &byte| n << 8 | u64::from(byte));
+        if !inner.seen.insert(short) {
+            return true;
+        }
+        inner.seen_order.push_back(short);
+        if inner.seen_order.len() > MAX_SEEN
+            && let Some(oldest) = inner.seen_order.pop_front()
+        {
+            inner.seen.remove(&oldest);
+        }
+        false
     }
 
     pub(crate) fn insert(&self, key: [u8; 32], content: PageContent) {
@@ -144,6 +188,7 @@ impl PageCache {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -165,6 +210,34 @@ mod tests {
         assert!((5..=10).contains(&cache.len()));
         assert!(cache.get(&[0; 32]).is_none());
         assert!(cache.get(&[99; 32]).is_some());
+    }
+
+    #[test]
+    fn only_pages_worth_it_are_stored() {
+        let cache = PageCache::new(1 << 20);
+        let ran = |scripts_run, elapsed_ms| JsReport {
+            scripts_run,
+            elapsed_ms,
+            ..JsReport::default()
+        };
+        for _ in 0..3 {
+            assert!(!cache.wants(&[1; 32], None));
+            assert!(!cache.wants(&[1; 32], Some(&ran(0, 50.0))));
+        }
+        assert!(cache.wants(&[2; 32], Some(&ran(1, 50.0))));
+        assert!(!cache.wants(&[3; 32], Some(&ran(1, 1.0))));
+        assert!(cache.wants(&[3; 32], Some(&ran(1, 1.0))));
+        assert!(!PageCache::new(0).wants(&[2; 32], Some(&ran(1, 50.0))));
+
+        for n in 0..=MAX_SEEN as u32 {
+            let mut key = [4; 32];
+            key[..4].copy_from_slice(&n.to_be_bytes());
+            cache.wants(&key, Some(&ran(1, 1.0)));
+        }
+        assert!(!cache.wants(&[3; 32], Some(&ran(1, 1.0))), "too long ago");
+        let inner = cache.inner.lock().unwrap();
+        assert_eq!(inner.seen.len(), inner.seen_order.len());
+        assert!(inner.seen.len() <= MAX_SEEN);
     }
 
     #[test]
