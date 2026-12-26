@@ -26,6 +26,8 @@ mod screenshot_cache;
 mod session;
 mod stop;
 mod stream;
+mod tab;
+mod traffic;
 
 pub use browser::{Browser, BrowserConfig, Page, Stage};
 pub use headless_chicken_render::{RenderError, RenderOptions};
@@ -37,10 +39,16 @@ pub use session::{
     Step, StepError, StepResult,
 };
 pub use stream::{Frame, PageStream, StreamOptions};
+pub use tab::{Area, Tab, TabControl, TabOptions};
+pub use traffic::{Decision, FileKind, FileRequest, Later, Traffic};
 
 pub use headless_chicken_dom::{Document, DomError, ElementData, Link, NodeId, Visit};
-pub use headless_chicken_js::{ConsoleLine, JsConfig, JsReport, Viewport, Wait, WaitUntil};
-pub use headless_chicken_net::{FetchConfig, FetchError};
+pub use headless_chicken_js::{
+    ConsoleLine, Inspector, JsConfig, JsReport, Navigation, Viewport, Wait, WaitUntil,
+};
+pub use headless_chicken_net::{
+    Cookie, CookieJar, FetchConfig, FetchError, RawResponse, SameSite, Visit as PageVisit,
+};
 pub use headless_chicken_signature::{CacheHit, PlanCache, Signature};
 
 /// Errors returned by the browser.

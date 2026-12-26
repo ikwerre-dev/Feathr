@@ -1,6 +1,7 @@
 //! Loads what pages ask for: scripts, `fetch` calls, stylesheets, images.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use headless_chicken_dom::{Change, Geometry, NodeId};
@@ -9,17 +10,16 @@ use headless_chicken_js::{
     JsConfig, PageEvent, PageLayout, PageRequest, PageResponse, Painter, ResourceLoader,
     TextExtent, Viewport,
 };
-use headless_chicken_net::{
-    Call, Connection, CookieJar, Credentials, FetchError, Fetcher, RawResponse, Said,
-};
+use headless_chicken_net::{Connection, CookieJar, FetchError, RawResponse, Said};
 use headless_chicken_render::{LiveLayout, RenderOptions};
 use tokio::runtime::Handle;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 use url::Url;
 
 use crate::stop::Stop;
+use crate::traffic::{FileKind, Line};
 
 /// Most downloads started ahead of time for one page.
 const MAX_PRELOADS: usize = 96;
@@ -40,21 +40,22 @@ const DRAWN: Limits = Limits {
 /// Downloads started before anything asked for them, so files the page is
 /// known to need arrive in parallel. Dropping it cancels the rest.
 pub(crate) struct Preloads {
-    fetcher: Fetcher,
+    line: Line,
     runtime: Handle,
     tasks: HashMap<String, JoinHandle<Result<RawResponse, FetchError>>>,
 }
 
 impl Preloads {
-    pub(crate) fn new(fetcher: Fetcher, runtime: Handle) -> Self {
+    pub(crate) fn new(line: impl Into<Line>, runtime: Handle) -> Self {
         Self {
-            fetcher: fetcher.with_budget(MAX_PAGE_BYTES),
+            line: line.into().with_budget(MAX_PAGE_BYTES),
             runtime,
             tasks: HashMap::new(),
         }
     }
 
-    pub(crate) fn start(&mut self, urls: impl IntoIterator<Item = Url>) {
+    /// Starts downloads. Without a kind, addresses tell what a file is.
+    pub(crate) fn start(&mut self, urls: impl IntoIterator<Item = Url>, kind: Option<FileKind>) {
         for url in urls {
             if self.tasks.len() >= MAX_PRELOADS {
                 return;
@@ -62,21 +63,25 @@ impl Preloads {
             if !matches!(url.scheme(), "http" | "https") || self.tasks.contains_key(url.as_str()) {
                 continue;
             }
-            let fetcher = self.fetcher.clone();
+            let line = self.line.clone();
             let key = url.to_string();
             let task = self
                 .runtime
-                .spawn(async move { fetcher.get_bytes(&url).await });
+                .spawn(async move { line.get(&url, kind).await });
             self.tasks.insert(key, task);
         }
     }
 
     /// The download of `url`: the one already started, or a new one.
-    fn take(&mut self, url: &Url) -> JoinHandle<Result<RawResponse, FetchError>> {
+    fn take(
+        &mut self,
+        url: &Url,
+        kind: Option<FileKind>,
+    ) -> JoinHandle<Result<RawResponse, FetchError>> {
         self.tasks.remove(url.as_str()).unwrap_or_else(|| {
-            let (fetcher, url) = (self.fetcher.clone(), url.clone());
+            let (line, url) = (self.line.clone(), url.clone());
             self.runtime
-                .spawn(async move { fetcher.get_bytes(&url).await })
+                .spawn(async move { line.get(&url, kind).await })
         })
     }
 }
@@ -173,22 +178,25 @@ pub(crate) struct NetLoader {
     /// Longest wait for one script.
     patience: Duration,
     stop: Stop,
+    /// Ends [`ResourceLoader::next`] early.
+    waker: Option<Arc<Notify>>,
 }
 
 impl NetLoader {
     /// A loader for `doc` that starts downloading its scripts right away.
     /// `jar` holds the cookies of the page's requests.
     pub(crate) fn new(
-        fetcher: Fetcher,
+        line: impl Into<Line>,
         runtime: Handle,
         doc: &Document,
         config: &JsConfig,
         stop: Stop,
         jar: CookieJar,
     ) -> Self {
-        let mut preloads = Preloads::new(fetcher, runtime);
+        let mut preloads = Preloads::new(line, runtime);
         let scripts = headless_chicken_js::script_urls(doc);
-        preloads.start(scripts.into_iter().take(config.max_loads));
+        let scripts = scripts.into_iter().take(config.max_loads);
+        preloads.start(scripts, Some(FileKind::Script));
         Self {
             preloads,
             page: doc.base_url().cloned(),
@@ -198,13 +206,25 @@ impl NetLoader {
             heard: mpsc::channel(64),
             patience: config.request_patience,
             stop,
+            waker: None,
         }
+    }
+
+    /// Lets `waker` end a wait for news.
+    pub(crate) fn woken_by(mut self, waker: Arc<Notify>) -> Self {
+        self.waker = Some(waker);
+        self
     }
 }
 
 impl ResourceLoader for NetLoader {
+    fn is_here(&self, url: &Url) -> bool {
+        let task = self.preloads.tasks.get(url.as_str());
+        task.is_none_or(|task| task.is_finished())
+    }
+
     fn load(&mut self, url: &Url) -> Result<(u16, String), String> {
-        let task = self.preloads.take(url);
+        let task = self.preloads.take(url, Some(FileKind::Script));
         let deadline = Instant::now() + self.patience;
         let raw = self
             .preloads
@@ -215,48 +235,34 @@ impl ResourceLoader for NetLoader {
     }
 
     fn prefetch(&mut self, urls: &[Url]) {
-        self.preloads.start(urls.iter().cloned());
+        self.preloads
+            .start(urls.iter().cloned(), Some(FileKind::Script));
     }
 
     fn renew(&mut self) {
-        self.preloads.fetcher = self.preloads.fetcher.with_budget(MAX_PAGE_BYTES);
+        self.preloads.line = self.preloads.line.with_budget(MAX_PAGE_BYTES);
     }
 
     fn start(&mut self, id: u32, request: &PageRequest) -> bool {
-        let fetcher = self.preloads.fetcher.clone();
+        let line = self.preloads.line.clone();
         let request = request.clone();
         let page = self.page.clone().unwrap_or_else(|| request.url.clone());
         let jar = self.jar.clone();
         self.requests.spawn_on(
             async move {
-                if request.image {
-                    let result = fetcher.get_bytes(&request.url).await;
-                    let result = result.map(|image| PageResponse {
+                let url = request.url.clone();
+                let result = if request.image {
+                    let image = line.get(&url, Some(FileKind::Image)).await;
+                    image.map(|image| PageResponse {
                         status: image.status,
                         body: image.body,
                         headers: Vec::new(),
                         url: None,
-                    });
-                    return (id, result.map_err(|err| format!("{}: {err}", request.url)));
-                }
-                let call = Call {
-                    page: &page,
-                    url: &request.url,
-                    method: &request.method,
-                    headers: &request.headers,
-                    body: request.body,
-                    credentials: match request.credentials {
-                        headless_chicken_js::Credentials::Omit => Credentials::Omit,
-                        headless_chicken_js::Credentials::SameOrigin => Credentials::SameOrigin,
-                        headless_chicken_js::Credentials::Include => Credentials::Include,
-                    },
-                    jar: Some(&jar),
+                    })
+                } else {
+                    line.call(&page, request, &jar).await.map(answer)
                 };
-                let result = fetcher
-                    .call(call)
-                    .await
-                    .map(answer)
-                    .map_err(|err| format!("{}: {err}", request.url));
+                let result = result.map_err(|err| format!("{url}: {err}"));
                 (id, result)
             },
             &self.preloads.runtime,
@@ -271,7 +277,7 @@ impl ResourceLoader for NetLoader {
             protocols,
             jar: Some(self.jar.clone()),
         };
-        let fetcher = self.preloads.fetcher.clone();
+        let fetcher = self.preloads.line.fetcher.clone();
         let (say, said) = mpsc::channel(256);
         let (hear, mut hearing) = mpsc::channel(1);
         let heard = self.heard.0.clone();
@@ -313,7 +319,7 @@ impl ResourceLoader for NetLoader {
         };
         Some(Box::new(NetLayout {
             layout: LiveLayout::new(self.page.as_ref(), &options),
-            fetcher: self.preloads.fetcher.clone(),
+            line: self.preloads.line.clone(),
             runtime: self.preloads.runtime.clone(),
             stop: self.stop.clone(),
             wanted: Vec::new(),
@@ -341,6 +347,13 @@ impl ResourceLoader for NetLoader {
     fn next(&mut self, timeout: Duration) -> Option<(u32, PageEvent)> {
         let requests = &mut self.requests;
         let heard = &mut self.heard.1;
+        let waker = self.waker.clone();
+        let woken = async {
+            match &waker {
+                Some(waker) => waker.notified().await,
+                None => std::future::pending().await,
+            }
+        };
         self.preloads.runtime.block_on(async {
             tokio::select! {
                 Some(done) = requests.join_next() => {
@@ -354,6 +367,7 @@ impl ResourceLoader for NetLoader {
                     Said::Closed { code, reason } => PageEvent::Closed { code, reason },
                 })),
                 () = tokio::time::sleep(timeout) => None,
+                () = woken => None,
                 () = self.stop.wait() => None,
             }
         })
@@ -423,7 +437,7 @@ impl Painter for PagePainter {
 /// The layout scripts ask, with its stylesheets from the network.
 struct NetLayout {
     layout: LiveLayout,
-    fetcher: Fetcher,
+    line: Line,
     runtime: Handle,
     stop: Stop,
     wanted: Vec<Url>,
@@ -447,9 +461,10 @@ impl PageLayout for NetLayout {
             let tasks: Vec<_> = std::mem::take(&mut self.wanted)
                 .into_iter()
                 .map(|url| {
-                    let fetcher = self.fetcher.clone();
+                    let line = self.line.clone();
+                    let kind = Some(FileKind::Stylesheet);
                     self.runtime
-                        .spawn(async move { fetcher.get_bytes(&url).await })
+                        .spawn(async move { line.get(&url, kind).await })
                 })
                 .collect();
             let sheets = self.runtime.block_on(async {
@@ -557,7 +572,7 @@ impl headless_chicken_render::ResourceFetcher for BatchFetcher {
         let Ok(mut preloads) = self.preloads.lock() else {
             return urls.iter().map(|_| Err("not loaded".to_owned())).collect();
         };
-        let tasks: Vec<_> = urls.iter().map(|url| preloads.take(url)).collect();
+        let tasks: Vec<_> = urls.iter().map(|url| preloads.take(url, None)).collect();
         let deadline = Instant::now() + self.patience;
         let mut stop = self.stop.clone();
         preloads.runtime.block_on(async {

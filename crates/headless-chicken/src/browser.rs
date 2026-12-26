@@ -364,7 +364,7 @@ impl Browser {
         let mut parse_time = parse_started.elapsed();
 
         if let Some(preloads) = render {
-            preloads.start(crate::loader::render_urls(&document));
+            preloads.start(crate::loader::render_urls(&document), None);
         }
 
         let mut js_report = None;
