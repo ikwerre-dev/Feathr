@@ -67,6 +67,7 @@ tower = { version = "0.5.3", features = ["util"] }
 tower-http = { version = "0.7", default-features = false, features = ["fs"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+wasmparser = { version = "=0.258.3", default-features = false, features = ["std", "validate", "features"] }
 url = "2.5.9"
 
 # QuickJS with a stricter script time limit; see vendor/rquickjs-sys/README.md.

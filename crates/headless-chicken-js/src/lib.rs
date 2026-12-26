@@ -21,6 +21,7 @@ mod crypto;
 mod gl;
 mod modules;
 mod prelude_cache;
+mod wasm;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -382,6 +383,9 @@ const LAID_OUT: Limits = Limits {
 /// Longest wait for stylesheets when a script first asks for the layout.
 const LAYOUT_PATIENCE: Duration = Duration::from_secs(5);
 
+/// Bytes of all WebAssembly modules of a page.
+pub(crate) const MAX_WASM: usize = 64 << 20;
+
 /// Elements whose ids scripts can use as variables.
 const MAX_NAMES: usize = 1000;
 
@@ -575,6 +579,8 @@ pub(crate) struct State {
     layout: Option<Option<Box<dyn PageLayout>>>,
     /// Like `layout`.
     painter: Option<Option<Box<dyn Painter>>>,
+    /// WebAssembly modules.
+    pub(crate) wasm: HashMap<u32, wasm::Module>,
     /// Global objects for workers that scripts wait for.
     pub(crate) realms_wanted: usize,
     /// Ids that are global variables already.
@@ -660,6 +666,7 @@ impl State {
             rejections: Rc::new(Cell::new(false)),
             layout: None,
             painter: None,
+            wasm: HashMap::new(),
             realms_wanted: 0,
             named: std::collections::HashSet::new(),
             images: Vec::new(),

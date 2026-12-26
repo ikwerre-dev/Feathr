@@ -591,6 +591,70 @@ pub(crate) fn install<'js>(
         Ok(module.eval()?.1)
     });
     native!("paints", s, move || s.borrow_mut().paints());
+    native!("wasmValid", s, move |bytes: String| -> bool {
+        let _ = &s;
+        crate::wasm::Module::check(&from_latin1(&bytes)).is_ok()
+    });
+    // The number of a module and what is in it, or 0 and what is wrong.
+    native!("wasmRead", s, move |ctx: Ctx<'js>, bytes: String| {
+        let mut st = s.borrow_mut();
+        let used: usize = st.wasm.values().map(crate::wasm::Module::size).sum();
+        let read = if used + bytes.len() > crate::MAX_WASM {
+            Err("the page has too many modules".to_owned())
+        } else {
+            crate::wasm::Module::read(from_latin1(&bytes))
+        };
+        let (id, text) = match read {
+            Ok((module, about)) => {
+                let id = st.wasm.keys().max().map_or(1, |last| last + 1);
+                st.wasm.insert(id, module);
+                (id, about.to_string())
+            }
+            Err(problem) => (0, problem),
+        };
+        let made = rquickjs::Array::new(ctx)?;
+        made.set(0, id)?;
+        made.set(1, text)?;
+        Ok::<_, rquickjs::Error>(made)
+    });
+    native!("wasmDiscard", s, move |id: u32| {
+        if let Ok(mut st) = s.try_borrow_mut() {
+            st.wasm.remove(&id);
+        }
+    });
+    native!("wasmCode", s, move |ctx: Ctx<'js>,
+                                 id: u32,
+                                 index: usize|
+          -> Result<String> {
+        let st = s.borrow();
+        let code = match st.wasm.get(&id) {
+            Some(module) => module.code(index),
+            None => Err("the module is gone".to_owned()),
+        };
+        code.map_err(|problem| Exception::throw_range(&ctx, &problem))
+    });
+    native!(
+        "wasmData",
+        s,
+        move |ctx: Ctx<'js>, id: u32, index: usize| {
+            let st = s.borrow();
+            let data = st.wasm.get(&id).map(|module| module.data(index).to_vec());
+            TypedArray::<u8>::new(ctx, data.unwrap_or_default())
+        }
+    );
+    native!(
+        "wasmCustom",
+        s,
+        move |ctx: Ctx<'js>, id: u32, name: String| {
+            let st = s.borrow();
+            let parts = st.wasm.get(&id).map(|module| module.custom(&name));
+            parts
+                .unwrap_or_default()
+                .into_iter()
+                .map(|part| TypedArray::<u8>::new(ctx.clone(), part.to_vec()))
+                .collect::<Result<Vec<_>>>()
+        }
+    );
     // Opens a WebSocket or an event stream; what happens to it arrives
     // through `__headless_chicken_heard`.
     native!("connect", s, move |url: String,

@@ -85,11 +85,24 @@ runs timers until none are due within the horizon, `load` stops after the
 `load` event, and `wait_for` stops as soon as a selector matches, which is
 often well before the page is idle.
 
-Code most pages never run lives outside the prelude, in `automation.js`
-(clicks, typing, form submission) and `webapis.js` (`FormData`,
-`AbortController`, …). Each is compiled to bytecode once per process and
+Code most pages never run lives outside the prelude, in files such as
+`automation.js` (clicks, typing, form submission), `webapis.js` (`FormData`,
+`AbortController`, …), `canvas.js` and `wasm.js`. Each is compiled to bytecode once per process and
 loaded into a page only when the page first needs it, because loading
 bytecode costs time in proportion to its size.
+
+Layout is asked for, not kept: the first script that measures an element
+hands the current document to the renderer, and the answers stay valid until
+the document changes. Canvas pictures, images and styles come from the same
+place, through the `Painter` and layout traits that the caller supplies.
+
+Workers are further QuickJS contexts in the page's runtime. The event loop
+gives each its turn, so they share the page's thread, clock and limits.
+
+QuickJS has no WebAssembly. `wasm.rs` validates a module and writes each
+function as JavaScript when it is first called; memory is an ordinary
+`ArrayBuffer`. That needs no `unsafe`, and the page's limits hold inside
+WebAssembly too.
 
 ## Sessions
 

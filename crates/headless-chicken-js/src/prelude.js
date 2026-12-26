@@ -2486,6 +2486,7 @@
   lazyNames("view", "MutationObserver ResizeObserver");
   lazyNames("elements", "ShadowRoot");
   lazyNames("realm", "Worker SharedWorker");
+  lazyNames("wasm", "WebAssembly");
   lazyNames("data", "FileReader CryptoKey SubtleCrypto PerformanceEntry PerformanceMark PerformanceMeasure PerformanceObserver BroadcastChannel");
   lazyNames("database", "indexedDB IDBFactory IDBDatabase IDBObjectStore IDBIndex IDBKeyRange IDBTransaction IDBRequest IDBOpenDBRequest IDBCursor IDBCursorWithValue IDBVersionChangeEvent");
   lazyNames("net", "Headers Request Response XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload WebSocket EventSource");

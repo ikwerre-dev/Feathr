@@ -2080,3 +2080,75 @@ fn workers_have_a_global_object_of_their_own() {
         ]
     );
 }
+
+/// The expected sum is what V8 gives for the same script.
+#[test]
+fn webassembly_calculates_like_other_engines() {
+    let source = concat!(
+        "<script>",
+        include_str!("../tests/data/wasm.js"),
+        "</script><script>
+        const lines = [];
+        wasmOps((line) => lines.push(line));
+        let sum = 0; for (const line of lines) for (let i = 0; i <= line.length; i++) sum = (Math.imul(sum, 31) + (line.charCodeAt(i) || 10)) | 0;
+        console.log(lines.length, sum);
+        </script>"
+    );
+    let (_, report) = run(source);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.console[0].text, "847 804761319");
+}
+
+#[test]
+fn webassembly_has_the_javascript_interface() {
+    // (import "env" "log" (func (param i32))) (memory (export "m") 1 2)
+    // (data (i32.const 8) "hi") (table (export "t") 2 funcref) (elem (i32.const 0) 1)
+    // (global (export "g") (mut i64) (i64.const 7)) (custom "note" "x")
+    // (func (export "f") (param i32) local.get 0 call 0)
+    // (func (export "go") (param i32) (i32.const 5) local.get 0 call_indirect)
+    let (_, report) = run(r#"<script>
+        const text = (s) => [s.length, ...[...s].map((c) => c.charCodeAt())];
+        const section = (id, ...bytes) => [id, bytes.length, ...bytes];
+        const bytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0,
+            ...section(1, 1, 0x60, 1, 0x7f, 0),
+            ...section(2, 1, ...text("env"), ...text("log"), 0, 0),
+            ...section(3, 2, 0, 0),
+            ...section(4, 1, 0x70, 0, 2),
+            ...section(5, 1, 1, 1, 2),
+            ...section(6, 1, 0x7e, 1, 0x42, 7, 0x0b),
+            ...section(7, 5, ...text("m"), 2, 0, ...text("t"), 1, 0, ...text("g"), 3, 0, ...text("f"), 0, 1, ...text("go"), 0, 2),
+            ...section(9, 1, 0, 0x41, 0, 0x0b, 1, 1),
+            ...section(10, 2, 6, 0, 0x20, 0, 0x10, 0, 0x0b, 9, 0, 0x41, 5, 0x20, 0, 0x11, 0, 0, 0x0b),
+            ...section(11, 1, 0, 0x41, 8, 0x0b, ...text("hi")),
+            ...section(0, ...text("note"), 120)]);
+        (async () => {
+            const seen = [];
+            const env = { log: (n) => seen.push(n) };
+            const { module, instance } = await WebAssembly.instantiate(bytes, { env });
+            const { m, t, g, f, go } = instance.exports;
+            f(3.7); go(0); t.get(0)(9); t.set(1, f); go(1);
+            console.log(seen.join(), t.get(0) === f, t.length, g.value);
+            g.value = 2n ** 63n;
+            const before = m.buffer;
+            console.log(g.value, String.fromCharCode(...new Uint8Array(m.buffer, 8, 2)), m.grow(1), before.byteLength, m.buffer.byteLength);
+            const failed = (run) => { try { run(); return "nothing" } catch (e) { return e.name } };
+            console.log(failed(() => m.grow(1)), failed(() => go(7)), failed(() => new WebAssembly.Instance(module, { env: {} })), failed(() => new WebAssembly.Module(new Uint8Array(9))), failed(() => t.set(0, () => 1)));
+            console.log(JSON.stringify(WebAssembly.Module.imports(module)), WebAssembly.Module.exports(module).length, new Uint8Array(WebAssembly.Module.customSections(module, "note")[0])[0]);
+            const answer = (type) => new Response(bytes, { headers: { "content-type": type } });
+            const streamed = await WebAssembly.instantiateStreaming(answer("application/wasm"), { env });
+            console.log(typeof streamed.instance.exports.f, await WebAssembly.compileStreaming(answer("text/html")).catch((e) => e.name));
+        })();
+        </script>"#);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let lines: Vec<_> = report.console.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(
+        lines,
+        [
+            "3,5,9,5 true 2 7",
+            "-9223372036854775808 hi 1 0 131072",
+            "RangeError RuntimeError LinkError CompileError TypeError",
+            r#"[{"module":"env","name":"log","kind":"function"}] 5 120"#,
+            "function TypeError",
+        ]
+    );
+}

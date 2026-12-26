@@ -7,6 +7,19 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- WebAssembly: functions are turned into JavaScript the first time they are
+  called and run under the same time and memory limits as every script.
+- Web workers and shared workers, each with a global object of its own, on
+  the page's thread.
+- Canvases that draw: the 2D context with gradients, patterns, shadows, text
+  and images, `OffscreenCanvas`, `ImageBitmap`, `toDataURL` and `toBlob`.
+  What scripts draw shows in screenshots. Images load for scripts, with
+  `naturalWidth`, `decode` and their events.
+- WebGL 1 and 2 in software.
+- Shadow DOM, with slots and scoped styles, in queries and in screenshots;
+  dialogs, popovers and the documents of frames.
+- `crypto.subtle`, `FileReader`, `FormData` with files, `IndexedDB` and
+  performance measurements.
 - Scripts see the page laid out: `getBoundingClientRect`, `offsetWidth` and
   its relatives, `elementFromPoint`, scrolling, `getComputedStyle`,
   `CSS.supports` and `ResizeObserver` answer from the same engine that draws
@@ -22,11 +35,10 @@ All notable changes to this project are documented here. The format follows
   `:focus`, `:target` and the like, which used to be errors, and
   `document.fonts`.
 - Custom elements: `customElements.define`, with their constructor and the
-  connected, disconnected and attribute callbacks. What they put in a shadow
-  root is still not shown.
+  connected, disconnected and attribute callbacks.
 - Much more of what popular sites use: import maps, `import.meta.url`,
   `DOMParser`, tree walkers, `<style>` sheets that scripts add rules to (the
-  rules show in screenshots), a canvas context that draws nothing, and some
+  rules show in screenshots), and some
   sixty classes that pages test for, such as `DocumentType` and `NodeList`.
 - Skipping files from about 90 well-known ad and tracking hosts, so pages
   that use them load faster: `--block-trackers` for the program and the server,
@@ -62,8 +74,7 @@ All notable changes to this project are documented here. The format follows
 - ES module scripts: `<script type="module">` (inline and external), static
   `import` and dynamic `import()`, loaded through the page's loader and
   counted against its load limit. `nomodule` scripts are now skipped, and
-  `defer` scripts run after parsing. Bare specifiers (import maps) are not
-  supported yet.
+  `defer` scripts run after parsing.
 - Wait options for `open`, `batch`, `screenshot` and the API: `wait_for`
   (run until a selector appears, stopping as soon as it does),
   `wait_until: load` (skip timers) and `wait_ms` (a longer virtual horizon).
