@@ -314,13 +314,18 @@
     const kind = F.kind(h);
     let C = kind === 11 ? DocumentFragment : Node;
     if (kind === 1) {
-      const tag = F.tag(h);
-      C = tag === FRAGMENT_TAG ? DocumentFragment : (ELEMENT_CLASSES[tag] ?? HTMLElement);
+      C = ELEMENT_CLASSES[F.tag(h)] ?? HTMLElement;
     } else if (kind === 3) C = Text;
     else if (kind === 8) C = Comment;
     else if (kind === 9) C = Document;
-    n = Object.create(C.prototype);
-    Object.defineProperty(n, "__h", { value: h });
+    return made(h, C);
+  }
+  // Used again for every node, and without a prototype to search.
+  const HANDLE = { __proto__: null, value: 0 };
+  function made(h, C) {
+    const n = Object.create(C.prototype);
+    HANDLE.value = h;
+    Object.defineProperty(n, "__h", HANDLE);
     wrappers.set(h, n);
     return n;
   }
@@ -522,6 +527,9 @@
   }
 
   class CharacterData extends Node {
+    get nodeType() {
+      return this instanceof Text ? 3 : F.kind(this.__h);
+    }
     get data() {
       return F.text(this.__h);
     }
@@ -738,6 +746,9 @@
   }
 
   class Element extends Node {
+    get nodeType() {
+      return 1;
+    }
     get nodeName() {
       return this.tagName;
     }
@@ -1465,6 +1476,7 @@
   // Only the root: SVG children wrap as HTMLElement. A table entry per
   // SVG tag, or a regex test per element, costs every page time.
   const ELEMENT_CLASSES = {
+    __proto__: null,
     svg: SVGSVGElement,
     math: MathMLElement,
     a: HTMLAnchorElement,
@@ -1521,6 +1533,8 @@
   let currentScript = null;
   // Only used without a network that keeps cookies.
   const cookieJar = new Map();
+
+  ELEMENT_CLASSES[FRAGMENT_TAG] = DocumentFragment;
 
   class Document extends Node {
     get nodeName() {
@@ -1627,7 +1641,8 @@
       return this.querySelectorAll("script");
     }
     createElement(tag) {
-      return wrap(F.create(String(tag)));
+      const h = F.create((tag = String(tag)));
+      return made(h, ELEMENT_CLASSES[tag] ?? ELEMENT_CLASSES[tag.toLowerCase()] ?? HTMLElement);
     }
     createElementNS(ns, tag) {
       const el = this.createElement(tag);
@@ -1638,7 +1653,7 @@
       return { currentTime: performance.now() };
     }
     createTextNode(text) {
-      return wrap(F.createText(String(text)));
+      return made(F.createText(String(text)), Text);
     }
     createComment(text) {
       return wrap(F.createComment(String(text)));

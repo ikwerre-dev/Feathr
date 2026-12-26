@@ -546,7 +546,7 @@ fn script_kind(doc: &Document, id: NodeId) -> ScriptKind {
 pub(crate) struct State {
     pub(crate) doc: Document,
     handles: Vec<NodeId>,
-    ids: HashMap<NodeId, u32>,
+    ids: Vec<u32>,
     pub(crate) report: JsReport,
     pub(crate) loader: Box<dyn ResourceLoader>,
     pub(crate) loads_left: usize,
@@ -642,7 +642,7 @@ impl State {
         Self {
             doc,
             handles: Vec::new(),
-            ids: HashMap::new(),
+            ids: Vec::new(),
             report: JsReport::default(),
             loader,
             loads_left: config.max_loads,
@@ -938,13 +938,15 @@ impl State {
     }
 
     pub(crate) fn handle(&mut self, id: NodeId) -> u32 {
-        if let Some(h) = self.ids.get(&id) {
-            return *h;
+        let at = id.index();
+        if self.ids.len() <= at {
+            self.ids.resize((at + 1).next_power_of_two(), 0);
         }
-        self.handles.push(id);
-        let h = self.handles.len() as u32;
-        self.ids.insert(id, h);
-        h
+        if self.ids[at] == 0 {
+            self.handles.push(id);
+            self.ids[at] = self.handles.len() as u32;
+        }
+        self.ids[at]
     }
 
     pub(crate) fn node(&self, h: u32) -> Option<NodeId> {

@@ -25,7 +25,9 @@ impl NodeId {
 
     pub(crate) const ROOT: NodeId = NodeId(0);
 
-    pub(crate) fn index(self) -> usize {
+    /// A small number that no other node of the document has, for tables
+    /// with an entry per node.
+    pub fn index(self) -> usize {
         self.0 as usize
     }
 }
