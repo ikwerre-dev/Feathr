@@ -1261,3 +1261,52 @@ fn removing_a_once_listener_during_dispatch_preserves_other_listeners() {
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(report.console[0].text, "l1,l3,---,l1,l3");
 }
+
+/// Accepts requests and never answers.
+struct SilentLoader;
+
+impl ResourceLoader for SilentLoader {
+    fn load(&mut self, _: &Url) -> Result<(u16, String), String> {
+        Err("unused".into())
+    }
+    fn start(&mut self, _: u32, _: &PageRequest) -> bool {
+        true
+    }
+    fn next(&mut self, timeout: Duration) -> Option<(u32, Result<PageResponse, String>)> {
+        std::thread::sleep(timeout);
+        None
+    }
+}
+
+#[test]
+fn pages_hear_about_requests_that_were_given_up() {
+    let config = JsConfig {
+        network_budget: Duration::from_millis(600),
+        request_patience: Duration::from_millis(50),
+        ..JsConfig::default()
+    };
+    let html = r#"<p id=a>loading</p><p id=b>loading</p><script>
+        fetch("/a").catch((e) => { a_.textContent = e.name; });
+        const a_ = document.getElementById("a"), x = new XMLHttpRequest();
+        x.onerror = () => { document.getElementById("b").textContent = "error"; };
+        x.open("GET", "/b");
+        x.send();
+    </script>"#;
+    let started = std::time::Instant::now();
+    let (doc, report) = run_with(html, Box::new(SilentLoader), &config);
+    assert!(started.elapsed() < Duration::from_millis(500));
+    assert_eq!(doc.select("#a").unwrap()[0].text, "TypeError");
+    assert_eq!(doc.select("#b").unwrap()[0].text, "error");
+    assert!(report.errors[0].contains("2 of the page's requests"));
+
+    // Someone waiting for an element gets the whole budget.
+    let started = std::time::Instant::now();
+    let wait = Wait {
+        wait_for: Some("#never".into()),
+        ..Wait::default()
+    };
+    let base = Url::parse("https://headless-chicken.test/").unwrap();
+    let doc = Document::parse(html, Some(&base));
+    run_page(doc, Box::new(SilentLoader), &config, &wait);
+    assert!(started.elapsed() >= Duration::from_millis(590));
+}

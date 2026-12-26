@@ -579,6 +579,7 @@ impl Driver {
                         self.browser.fetcher(),
                         self.runtime.clone(),
                     )),
+                    patience: self.browser.inner.js.request_patience,
                 };
                 let _permit = self
                     .runtime
@@ -678,12 +679,7 @@ impl Driver {
             })?;
             status = response.status;
             let doc = Document::parse(&response.body, Some(&response.url));
-            let loader = NetLoader::new(
-                fetcher.clone(),
-                self.runtime.clone(),
-                &doc,
-                config.max_loads,
-            );
+            let loader = NetLoader::new(fetcher.clone(), self.runtime.clone(), &doc, &config);
             let _permit = self.runtime.block_on(inner.js_limiter.acquire()).ok();
             let mut js = JsPage::load(doc, Box::new(loader), &config, wait).map_err(|failed| {
                 let (_, report) = *failed;
