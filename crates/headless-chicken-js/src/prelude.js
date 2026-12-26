@@ -891,6 +891,11 @@
   Object.assign(Element.prototype, { scrollTop: 0, scrollLeft: 0, clientTop: 0, clientLeft: 0 });
 
   class HTMLElement extends Element {
+    // Only custom elements are made with `new`; `wrap` skips constructors.
+    constructor() {
+      super();
+      return chunk("webapis").makeCustom(this, new.target);
+    }
     get hidden() {
       return this.hasAttribute("hidden");
     }
@@ -1961,6 +1966,8 @@
     UIEvent,
     Node,
     HTMLElement,
+    Document,
+    wrappers,
     detachedDocument,
     nodeList,
     EventTarget,
@@ -2245,7 +2252,13 @@
     IntersectionObserver,
     ResizeObserver: Observer,
     PerformanceObserver,
-    customElements: { define() {}, get() {}, whenDefined: () => Promise.resolve(), upgrade() {} },
+    customElements: {
+      define: (name, C) => chunk("webapis").elements.define(name, C),
+      get: (name) => chunk("webapis").elements.get(name),
+      getName: (C) => chunk("webapis").elements.getName(C),
+      whenDefined: (name) => chunk("webapis").elements.whenDefined(name),
+      upgrade: (root) => chunk("webapis").elements.upgrade(root),
+    },
     crypto: {
       getRandomValues(arr) {
         for (let i = 0; i < arr.length; i++) arr[i] = Math.floor(Math.random() * 256);

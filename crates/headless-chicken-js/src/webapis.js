@@ -974,7 +974,154 @@ __headless_chicken_withInternals((I) => {
     drawing[k] = function () {};
   }
 
+  // ----------------------------------------------------- custom elements
+  // Until a page defines one, none of this costs anything: `watch` then
+  // replaces the native functions that move nodes around.
+  const definitions = new Map(); // by tag name
+  const classes = new Map(); // the same, by class
+  const waiting = new Map(); // `whenDefined` promises
+  const upgraded = new Map(); // definition by element handle
+  let upgrading = null;
+  let selector = "";
+
+  function makeCustom(made, C) {
+    const definition = classes.get(C);
+    if (!definition) throw new TypeError("Illegal constructor");
+    if (upgrading) {
+      const el = upgrading;
+      upgrading = null;
+      return el;
+    }
+    const h = F.create(definition.name);
+    Object.defineProperty(made, "__h", { value: h });
+    I.wrappers.set(h, made);
+    upgraded.set(h, definition);
+    return made;
+  }
+  function react(el, hook, ...args) {
+    try {
+      el[hook]?.(...args);
+    } catch (e) {
+      I.reportError(e);
+    }
+  }
+  function upgrade(h) {
+    const definition = definitions.get(F.tag(h));
+    if (!definition || upgraded.has(h)) return;
+    upgraded.set(h, definition);
+    const el = I.wrap(h);
+    Object.setPrototypeOf(el, definition.C.prototype);
+    upgrading = el;
+    try {
+      new definition.C();
+    } catch (e) {
+      I.reportError(e);
+    } finally {
+      upgrading = null;
+    }
+    for (const name of definition.observed) {
+      const value = F.attr(h, name) ?? null;
+      if (value !== null) react(el, "attributeChangedCallback", name, null, value, null);
+    }
+  }
+  const isLive = (h) => {
+    const page = F.document();
+    while (h && h !== page) h = F.parent(h);
+    return h === page;
+  };
+  // Custom elements at and below `h`, in document order.
+  function customIn(h) {
+    if (F.kind(h) !== 1) return [];
+    const found = F.near(h, 0) ? F.query(h, selector, false) : [];
+    return definitions.has(F.tag(h)) ? [h, ...found] : found;
+  }
+  function arrived(handles) {
+    for (const h of handles) {
+      upgrade(h);
+      if (isLive(h)) react(I.wrap(h), "connectedCallback");
+    }
+  }
+  function left(handles) {
+    for (const h of handles) if (upgraded.has(h)) react(I.wrap(h), "disconnectedCallback");
+  }
+  function watch() {
+    const { insert, detach, setInnerHTML, setText, setAttr, removeAttr } = F;
+    const below = (h) => (F.near(h, 0) && isLive(h) ? F.query(h, selector, false) : []);
+    F.insert = (parent, child, before) => {
+      const custom = customIn(child);
+      const moved = custom.length && isLive(child) ? custom : [];
+      const done = insert(parent, child, before);
+      if (done && custom.length) {
+        left(moved);
+        if (isLive(parent)) arrived(custom);
+      }
+      return done;
+    };
+    F.detach = (h) => {
+      const custom = customIn(h);
+      const gone = custom.length && isLive(h) ? custom : [];
+      detach(h);
+      left(gone);
+    };
+    F.setInnerHTML = (h, html) => {
+      const gone = below(h);
+      setInnerHTML(h, html);
+      left(gone);
+      arrived(below(h));
+    };
+    F.setText = (h, text) => {
+      const gone = below(h);
+      setText(h, text);
+      left(gone);
+    };
+    const observed = (h, name) => upgraded.get(h)?.observed.includes(name);
+    F.setAttr = (h, name, value) => {
+      if (!observed(h, name)) return setAttr(h, name, value);
+      const old = F.attr(h, name) ?? null;
+      setAttr(h, name, value);
+      react(I.wrap(h), "attributeChangedCallback", name, old, value, null);
+    };
+    F.removeAttr = (h, name) => {
+      const old = observed(h, name) ? (F.attr(h, name) ?? null) : null;
+      removeAttr(h, name);
+      if (old !== null) react(I.wrap(h), "attributeChangedCallback", name, old, null, null);
+    };
+    const { createElement } = I.Document.prototype;
+    I.Document.prototype.createElement = function (tag) {
+      const el = createElement.call(this, tag);
+      upgrade(el.__h);
+      return el;
+    };
+  }
+  const elements = {
+    define(name, C) {
+      if (!/^[a-z][a-z0-9_]*-[a-z0-9_-]*$/.test(name)) throw new DOMException(`"${name}" is not a valid custom element name`, "SyntaxError");
+      if (definitions.has(name) || classes.has(C)) throw new DOMException(`"${name}" or its class was defined before`, "NotSupportedError");
+      if (typeof C !== "function") throw new TypeError("The second argument is not a class");
+      const definition = { name, C, observed: [...(C.observedAttributes ?? [])].map(String) };
+      if (!definitions.size) watch();
+      definitions.set(name, definition);
+      classes.set(C, definition);
+      selector = [...definitions.keys()].join(",");
+      arrived(F.query(F.document(), name, false));
+      waiting.get(name)?.resolve(C);
+      waiting.delete(name);
+    },
+    get: (name) => definitions.get(name)?.C,
+    getName: (C) => classes.get(C)?.name ?? null,
+    whenDefined(name) {
+      const C = elements.get(name);
+      if (C) return Promise.resolve(C);
+      if (!waiting.has(name)) waiting.set(name, defer());
+      return waiting.get(name).promise;
+    },
+    upgrade(root) {
+      if (definitions.size) for (const h of customIn(root.__h)) upgrade(h);
+    },
+  };
+
   I.provide("webapis", {
+    makeCustom, elements,
     ErrorEvent, PromiseRejectionEvent, MessageEvent, ProgressEvent, PopStateEvent, HashChangeEvent, PageTransitionEvent, StorageEvent,
     TransitionEvent, AnimationEvent, SubmitEvent, WheelEvent, DragEvent, ClipboardEvent, CloseEvent, CompositionEvent,
     NodeList, HTMLCollection, NamedNodeMap, DOMTokenList, DOMStringMap, Attr, DocumentType, ShadowRoot, Range, Selection, HTMLUnknownElement,

@@ -1429,3 +1429,63 @@ fn imports_are_found_ahead_of_time() {
     assert_eq!(found, ["/js/a.js", "/c.js", "/b.js"]);
     assert_eq!(modules::imported(source, &base, 1).len(), 1);
 }
+
+#[test]
+fn custom_elements_live_with_the_page() {
+    let lines = lines_of(
+        r##"<body><my-tag id=a size=1><b>x</b></my-tag><script>
+        const log = [];
+        class MyTag extends HTMLElement {
+            static observedAttributes = ["size"];
+            constructor() { super(); this.made = true; log.push("new"); }
+            connectedCallback() { log.push("in" + this.isConnected); }
+            disconnectedCallback() { log.push("out"); }
+            attributeChangedCallback(name, old, now) { log.push(`${name}:${old}>${now}`); }
+        }
+        const before = document.getElementById("a");
+        const flush = () => console.log(log.splice(0).join(" "));
+        customElements.whenDefined("my-tag").then((C) => console.log("defined", C === MyTag));
+        customElements.define("my-tag", MyTag);
+        flush();
+        console.log(before instanceof MyTag, before.made, before.querySelector("b").textContent);
+        before.setAttribute("size", "2"); before.setAttribute("other", "2"); before.removeAttribute("size");
+        flush();
+        const second = new MyTag(); second.id = "n"; const third = document.createElement("my-tag");
+        const holder = document.createElement("div"); holder.append(second, third);
+        flush();
+        document.body.append(holder);
+        flush();
+        holder.innerHTML = "<p><my-tag size=3></my-tag></p>";
+        flush();
+        holder.remove();
+        flush();
+        console.log(second.localName, second.outerHTML);
+        for (const bad of [() => customElements.define("plain", class {}), () => customElements.define("my-tag", class {}), () => new HTMLElement()])
+            try { bad(); } catch (e) { console.log(e.name); }
+        class Broken extends HTMLElement { connectedCallback() { throw new Error("oops"); } }
+        customElements.define("broken-tag", Broken);
+        document.body.append(document.createElement("broken-tag"));
+        console.log("still here");
+    </script>"##,
+    );
+    assert_eq!(
+        lines[..14],
+        [
+            "new size:null>1 intrue",
+            "true true x",
+            "size:1>2 size:2>null",
+            "new new",
+            "intrue intrue",
+            "out out new size:null>3 intrue",
+            "out",
+            "my-tag <my-tag id=\"n\"></my-tag>",
+            "SyntaxError",
+            "NotSupportedError",
+            "TypeError",
+            &lines[11],
+            "still here",
+            "defined true",
+        ]
+    );
+    assert!(lines[11].contains("oops"), "{}", lines[11]);
+}

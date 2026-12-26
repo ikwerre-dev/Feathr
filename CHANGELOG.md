@@ -7,6 +7,9 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Custom elements: `customElements.define`, with their constructor and the
+  connected, disconnected and attribute callbacks. What they put in a shadow
+  root is still not shown.
 - Much more of what popular sites use: import maps, `import.meta.url`,
   `DOMParser`, tree walkers, `<style>` sheets that scripts add rules to (the
   rules show in screenshots), a canvas context that draws nothing, and some
