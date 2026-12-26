@@ -7,6 +7,10 @@ the MIT license. Upstream asks the interrupt handler whether to stop once every
 its input counts as many steps, so a page cannot outlast its time budget. The
 parser looks ahead less, and tracing is left out of the interpreter.
 
+Modules read from bytecode load their imports when they are evaluated or
+imported, not while they are read, so that modules can import each other. Modules
+with import attributes are not written, because the format loses them.
+
 Every change is marked `headless-chicken` in the source. Files for WebAssembly,
 tests, documentation and rarer platforms are left out.
 
@@ -17,4 +21,4 @@ Do this whenever `rquickjs` changes version in `Cargo.toml`:
 1. Get the new sources with `cargo download` or from `~/.cargo/registry/src`.
 2. Copy the same files over this folder and apply the marked changes again.
 3. Run `cargo test -p headless-chicken-js`. `slow_builtins_respect_the_budget`
-   fails if a change is missing.
+   and the tests of cached modules fail if a change is missing.

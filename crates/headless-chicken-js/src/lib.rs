@@ -34,9 +34,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use headless_chicken_dom::{Change, Document, Geometry, Limits, MAX_DOM_BYTES, NodeId};
-use rquickjs::{
-    CatchResultExt, Context, Function, IntoJs, Module, Persistent, Runtime, TypedArray, Value,
-};
+use rquickjs::{CatchResultExt, Context, Function, IntoJs, Persistent, Runtime, TypedArray, Value};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -1827,7 +1825,7 @@ fn run_script(ctx: &rquickjs::Ctx<'_>, state: &Rc<RefCell<State>>, script: NodeI
     let result = match module {
         // Declaring a module loads its imports through `modules::Loader`,
         // so no borrow of the state may be held here.
-        Some(name) => Module::declare(ctx.clone(), name.as_str(), source)
+        Some(name) => modules::declare(ctx, state, &name, source)
             .and_then(|module| {
                 module.meta()?.set("url", name)?;
                 module.eval()
@@ -1839,7 +1837,7 @@ fn run_script(ctx: &rquickjs::Ctx<'_>, state: &Rc<RefCell<State>>, script: NodeI
             // defaults to strict, which breaks ordinary page code (e.g.
             // assigning read-only props).
             let name = name_of.unwrap_or_else(|| format!("script-{handle}.js"));
-            let compiled = compiled(state, &source, &name);
+            let compiled = compiled(state, prelude_cache::Kind::Classic, &source, &name);
             let mut options = rquickjs::context::EvalOptions::default();
             options.strict = false;
             options.filename = Some(name);
@@ -1868,15 +1866,16 @@ fn run_script(ctx: &rquickjs::Ctx<'_>, state: &Rc<RefCell<State>>, script: NodeI
     }
 }
 
-/// A classic script from the cache of compiled ones.
+/// A script from the cache of compiled ones.
 fn compiled(
     state: &Rc<RefCell<State>>,
+    kind: prelude_cache::Kind,
     source: &str,
     name: &str,
 ) -> Option<Arc<prelude_cache::Compiled>> {
     let st = state.borrow();
     let (scripts, memory, stack) = st.scripts.as_ref()?;
-    scripts.compiled(source, name, || {
+    scripts.compiled(kind, source, name, || {
         let (deadline, stop) = (Rc::clone(&st.deadline), st.stop.clone());
         prelude_cache::Limits {
             memory: *memory,

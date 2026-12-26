@@ -16,6 +16,7 @@ use rquickjs::{Ctx, Error, Module};
 use url::Url;
 
 use crate::State;
+use crate::prelude_cache::Kind;
 
 /// Most entries read from a page's import maps.
 const MAX_IMPORTS: usize = 10_000;
@@ -104,6 +105,20 @@ pub(crate) fn imported(source: &str, base: &Url, limit: usize) -> Vec<Url> {
     urls
 }
 
+/// Declares a module, from its compiled form if the cache has it. No borrow of
+/// the state may be held: this loads its imports.
+pub(crate) fn declare<'js>(
+    ctx: &Ctx<'js>,
+    state: &Rc<RefCell<State>>,
+    name: &str,
+    source: String,
+) -> rquickjs::Result<Module<'js, Declared>> {
+    match crate::compiled(state, Kind::Module, &source, name) {
+        Some(code) => code.declare(ctx),
+        None => Module::declare(ctx.clone(), name, source),
+    }
+}
+
 pub(crate) struct Resolver(pub(crate) Rc<RefCell<State>>);
 
 impl rquickjs::loader::Resolver for Resolver {
@@ -160,7 +175,7 @@ impl rquickjs::loader::Loader for Loader {
         match loaded {
             Ok((status, source)) if status < 400 => {
                 self.0.borrow_mut().prefetch_imports(&source, &url);
-                let module = Module::declare(ctx.clone(), name, source)?;
+                let module = declare(ctx, &self.0, name, source)?;
                 module.meta()?.set("url", name)?;
                 Ok(module)
             }
