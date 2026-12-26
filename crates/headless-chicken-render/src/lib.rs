@@ -353,6 +353,10 @@ fn draw(
         doc.add_user_agent_stylesheet(UserAgentStylesheet::parse(TOP_LAYER));
     }
 
+    if html.contains("<select") || html.contains("type=\"file\"") {
+        doc.add_user_agent_stylesheet(UserAgentStylesheet::parse(CONTROLS));
+    }
+
     // Load subresources in rounds: stylesheets can import more stylesheets
     // and fonts, so keep going until nothing new is requested.
     let resources_started = Instant::now();
@@ -608,6 +612,18 @@ const TOP_LAYER: &str = "\
     [popover][data-popover-open]:not(dialog[open]){display:block!important;position:fixed;\
     inset:0;width:fit-content;height:fit-content;margin:auto;border:solid;padding:.25em;\
     overflow:auto;color:CanvasText;background-color:Canvas;z-index:2147483647}";
+
+/// Controls the engine leaves out. A closed `<select>` is as wide as its
+/// widest option and has room for one, which is the chosen one or the first.
+const CONTROLS: &str = "\
+    select{display:inline-flex;flex-direction:column;box-sizing:border-box;\
+    border:1px solid #767676;background-color:#fff;color:#000;padding:1px 4px;\
+    min-width:3em;height:1.6em;overflow:hidden;white-space:nowrap}\
+    select[multiple]{height:5em}\
+    select optgroup{display:contents}\
+    select option{display:block;flex:none;line-height:1.3;pointer-events:none}\
+    select:not([multiple]) option[selected]{order:-1}\
+    input[type=file]{display:inline-block;width:250px;height:21px}";
 
 #[cfg(test)]
 mod tests;
