@@ -467,7 +467,7 @@
       }
     }
   }
-  // Set while frames wait to be put into the page.
+  // Set while frames or links wait to be put into the page.
   let frames = 0;
   // Set once there are documents besides the page.
   let detached = false;
@@ -516,6 +516,27 @@
       this.append(...nodes);
     },
   };
+  // Puts nodes in front of `next`, or of what follows if it is one of them.
+  const put = (parent, nodes, next) => {
+    nodes = nodes.map(toNode);
+    while (next && nodes.includes(next)) next = next.nextSibling;
+    for (const n of nodes) parent.insertBefore(n, next);
+    return nodes;
+  };
+  const ChildNodeMixin = {
+    before(...nodes) {
+      const parent = this.parentNode;
+      if (parent) put(parent, nodes, this);
+    },
+    after(...nodes) {
+      const parent = this.parentNode;
+      if (parent) put(parent, nodes, this.nextSibling);
+    },
+    replaceWith(...nodes) {
+      const parent = this.parentNode;
+      if (parent && !put(parent, nodes, this.nextSibling).includes(this)) this.remove();
+    },
+  };
   const mixin = (C, m) => Object.defineProperties(C.prototype, Object.getOwnPropertyDescriptors(m));
 
   function itemOf(i) {
@@ -553,10 +574,36 @@
       F.detach(this.__h);
       if (parent) chunk("elements").slotsMayChange(parent);
     }
+    substringData(from, count) {
+      const { data } = this;
+      if (from >>> 0 > data.length) throw new DOMException("The offset is larger than the text", "IndexSizeError");
+      return data.slice(from >>> 0, (from >>> 0) + (count >>> 0));
+    }
+    replaceData(from, count, text) {
+      const { data } = this;
+      const old = this.substringData(from, count);
+      this.data = data.slice(0, from >>> 0) + text + data.slice((from >>> 0) + old.length);
+    }
+    appendData(text) {
+      this.data += text;
+    }
+    insertData(from, text) {
+      this.replaceData(from, 0, text);
+    }
+    deleteData(from, count) {
+      this.replaceData(from, count, "");
+    }
   }
+  mixin(CharacterData, ChildNodeMixin);
   class Text extends CharacterData {
     get nodeName() {
       return "#text";
+    }
+    splitText(from) {
+      const rest = document.createTextNode(this.substringData(from, this.length));
+      this.after(rest);
+      this.data = this.data.slice(0, from >>> 0);
+      return rest;
     }
     get wholeText() {
       return this.data;
@@ -571,15 +618,19 @@
   // ------------------------------------------------------------- elements
   const attrCache = new WeakMap();
 
-  function classList(el) {
-    const read = () => (el.getAttribute("class") ?? "").split(/\s+/).filter(Boolean);
-    const write = (list) => el.setAttribute("class", list.join(" "));
+  // The words of an attribute. `known` are those `supports` says yes to.
+  function tokenList(el, name, known) {
+    const read = () => (el.getAttribute(name) ?? "").split(/\s+/).filter(Boolean);
+    const write = (list) => el.setAttribute(name, list.join(" "));
     return {
       get length() {
         return read().length;
       },
       get value() {
-        return el.getAttribute("class") ?? "";
+        return el.getAttribute(name) ?? "";
+      },
+      set value(text) {
+        el.setAttribute(name, text);
       },
       item: (i) => read()[i] ?? null,
       contains: (c) => read().includes(c),
@@ -604,11 +655,29 @@
         write(l);
         return true;
       },
+      supports: (token) => {
+        if (!known) throw new TypeError(`${name} has no list of supported tokens`);
+        return known.includes(String(token).toLowerCase());
+      },
       forEach: (fn) => read().forEach(fn),
       [Symbol.iterator]: () => read()[Symbol.iterator](),
-      toString: () => el.getAttribute("class") ?? "",
+      toString: () => el.getAttribute(name) ?? "",
     };
   }
+
+  // Adds a property with the words of an attribute to a kind of element.
+  const reflectTokens = (C, prop, name, known) => {
+    Object.defineProperty(C.prototype, prop, {
+      get() {
+        return cached(this, prop, (el) => tokenList(el, name, known));
+      },
+      set(text) {
+        this.setAttribute(name, text);
+      },
+      enumerable: true,
+      configurable: true,
+    });
+  };
 
   function parseStyle(text) {
     const out = new Map();
@@ -781,7 +850,7 @@
       this.setAttribute("class", v);
     }
     get classList() {
-      return cached(this, "classList", classList);
+      return cached(this, "classList", (el) => tokenList(el, "class"));
     }
     get style() {
       return cached(this, "style", styleObject);
@@ -888,20 +957,6 @@
     }
     remove() {
       F.detach(this.__h);
-    }
-    before(...nodes) {
-      const p = this.parentNode;
-      if (p) for (const n of nodes) p.insertBefore(toNode(n), this);
-    }
-    after(...nodes) {
-      const p = this.parentNode;
-      if (!p) return;
-      const next = this.nextSibling;
-      for (const n of nodes) p.insertBefore(toNode(n), next);
-    }
-    replaceWith(...nodes) {
-      this.before(...nodes);
-      this.remove();
     }
     insertAdjacentElement(pos, el) {
       switch (String(pos).toLowerCase()) {
@@ -1010,6 +1065,7 @@
     }
   }
   mixin(Element, ParentNodeMixin);
+  mixin(Element, ChildNodeMixin);
 
   class HTMLElement extends Element {
     // Only custom elements are made with `new`; `wrap` skips constructors.
@@ -1093,6 +1149,7 @@
   class HTMLAnchorElement extends HTMLElement {}
   reflectUrl(HTMLAnchorElement, ["href"]);
   reflect(HTMLAnchorElement, ["target", "rel", "download", "hreflang", "type"]);
+  reflectTokens(HTMLAnchorElement, "relList", "rel", ["noopener", "noreferrer", "opener"]);
   for (const part of ["protocol", "host", "hostname", "port", "pathname", "search", "hash", "origin"]) {
     Object.defineProperty(HTMLAnchorElement.prototype, part, {
       get() {
@@ -1153,18 +1210,23 @@
   const heeded = (img) => {
     if (img.hasAttribute("src") || img.hasAttribute("srcset")) chunk("canvas").consider(img);
   };
-  for (const type of ["load", "error"]) {
-    Object.defineProperty(HTMLImageElement.prototype, "on" + type, {
-      get() {
-        return this["_on" + type] ?? inlineHandler(this, type);
-      },
-      set(fn) {
-        Object.defineProperty(this, "_on" + type, { value: fn, configurable: true });
-        if (fn) heeded(this);
-      },
-      configurable: true,
-    });
-  }
+  // Calls `heard` when a script sets `onload` or `onerror`.
+  const hearing = (C, heard) => {
+    for (const type of ["load", "error"]) {
+      Object.defineProperty(C.prototype, "on" + type, {
+        get() {
+          const own = this["_on" + type];
+          return own === undefined ? inlineHandler(this, type) : own;
+        },
+        set(fn) {
+          Object.defineProperty(this, "_on" + type, { value: fn, configurable: true });
+          if (fn) heard(this);
+        },
+        configurable: true,
+      });
+    }
+  };
+  hearing(HTMLImageElement, heeded);
   reflectUrl(HTMLImageElement, ["src"]);
   reflect(HTMLImageElement, ["alt", "srcset", "sizes", "loading", "crossOrigin", "decoding", "fetchPriority"]);
   // As wide and high as shown, or as asked for if it is not shown.
@@ -1180,9 +1242,27 @@
       configurable: true,
     });
   }
-  class HTMLLinkElement extends HTMLElement {}
+  class HTMLLinkElement extends HTMLElement {
+    setAttribute(name, value) {
+      super.setAttribute(name, value);
+      if (/^(href|rel|onload|onerror)$/i.test(name)) awaited(this);
+    }
+    addEventListener(type, ...rest) {
+      super.addEventListener(type, ...rest);
+      if (type === "load" || type === "error") awaited(this);
+    }
+  }
+  // Has a link looked at once it is in the page, if a script waits for it.
+  const awaited = (link) => {
+    if (listens(link, "load") || listens(link, "error")) frames = chunk("elements").checkFrames(link);
+  };
+  hearing(HTMLLinkElement, awaited);
   reflectUrl(HTMLLinkElement, ["href"]);
   reflect(HTMLLinkElement, ["rel", "type", "as", "media", "hreflang"]);
+  // As in Chromium. A page that hears no often downloads the files itself.
+  reflectTokens(HTMLLinkElement, "relList", "rel", [
+    "alternate", "canonical", "dns-prefetch", "icon", "manifest", "modulepreload", "next", "preconnect", "prefetch", "preload", "stylesheet",
+  ]);
   class HTMLMetaElement extends HTMLElement {}
   reflect(HTMLMetaElement, ["name", "content", "charset"]);
 
@@ -1466,7 +1546,40 @@
     }
     pause() {}
     load() {}
+    canPlayType() {
+      return "";
+    }
+    get textTracks() {
+      const tracks = [...this.querySelectorAll("track")].map((el) => el.track);
+      return Object.assign(cached(this, "textTracks", () => Object.assign([], noopListenerTarget)), { length: 0 }, tracks);
+    }
   }
+  // Nothing is ever played: these are what a player starts with.
+  for (const [name, value] of Object.entries({ currentTime: 0, duration: NaN, paused: true, ended: false, seeking: false, volume: 1, playbackRate: 1, readyState: 0, networkState: 0, error: null })) {
+    Object.defineProperty(HTMLMediaElement.prototype, name, {
+      get() {
+        return this["_" + name] ?? value;
+      },
+      set(v) {
+        if (/^(currentTime|volume|playbackRate)$/.test(name)) Object.defineProperty(this, "_" + name, { value: +v, configurable: true });
+      },
+      enumerable: true,
+      configurable: true,
+    });
+  }
+  reflectUrl(HTMLMediaElement, ["src", "poster"]);
+  reflect(HTMLMediaElement, ["preload"]);
+  reflectBool(HTMLMediaElement, ["autoplay", "controls", "loop", "muted", "playsInline"]);
+  // Subtitles, which are never loaded.
+  class HTMLTrackElement extends HTMLElement {
+    get track() {
+      const { kind, label, srclang: language, id } = this;
+      return cached(this, "track", () => Object.assign(new EventTarget(), { kind, label, language, id, mode: "disabled", cues: null, activeCues: null }));
+    }
+  }
+  reflectUrl(HTMLTrackElement, ["src"]);
+  reflect(HTMLTrackElement, ["kind", "label", "srclang"]);
+  reflectBool(HTMLTrackElement, ["default"]);
 
   class SVGElement extends Element {
     get ownerSVGElement() {
@@ -1502,6 +1615,7 @@
     canvas: HTMLCanvasElement,
     video: HTMLMediaElement,
     audio: HTMLMediaElement,
+    track: HTMLTrackElement,
   };
 
   class DocumentFragment extends Node {
@@ -2506,6 +2620,7 @@
     HTMLMediaElement,
     HTMLVideoElement: HTMLMediaElement,
     HTMLAudioElement: HTMLMediaElement,
+    HTMLTrackElement,
     HTMLDivElement: HTMLElement,
     HTMLSpanElement: HTMLElement,
     HTMLBodyElement: HTMLElement,
@@ -2550,9 +2665,9 @@
     "webapis",
       "ErrorEvent PromiseRejectionEvent MessageEvent ProgressEvent PopStateEvent HashChangeEvent PageTransitionEvent StorageEvent TransitionEvent AnimationEvent SubmitEvent WheelEvent DragEvent ClipboardEvent CloseEvent CompositionEvent " +
       "NodeList HTMLCollection NamedNodeMap DOMTokenList DOMStringMap Attr DocumentType Range Selection NodeFilter TreeWalker NodeIterator DOMParser XMLSerializer " +
-      "CSSStyleDeclaration StyleSheet CSSStyleSheet StyleSheetList CSSRule SVGAnimatedString HTMLUnknownElement IntersectionObserverEntry Navigator Location Screen Performance " +
+      "CSSStyleDeclaration StyleSheet CSSStyleSheet StyleSheetList CSSRule SVGAElement SVGGraphicsElement SVGAnimatedString HTMLUnknownElement IntersectionObserverEntry Navigator Location Screen Performance " +
       // Elements without a class of their own.
-      "HTMLAreaElement HTMLBRElement HTMLEmbedElement HTMLFieldSetElement HTMLHeadingElement HTMLHRElement HTMLLabelElement HTMLLIElement HTMLObjectElement HTMLOListElement HTMLOptGroupElement HTMLParagraphElement HTMLPictureElement HTMLPreElement HTMLProgressElement HTMLQuoteElement HTMLSourceElement HTMLTableElement HTMLTableCellElement HTMLTableRowElement HTMLTableSectionElement HTMLTitleElement HTMLTrackElement HTMLUListElement",
+      "HTMLAreaElement HTMLBRElement HTMLEmbedElement HTMLFieldSetElement HTMLHeadingElement HTMLHRElement HTMLLabelElement HTMLLIElement HTMLObjectElement HTMLOListElement HTMLOptGroupElement HTMLParagraphElement HTMLPictureElement HTMLPreElement HTMLProgressElement HTMLQuoteElement HTMLSourceElement HTMLTableElement HTMLTableCellElement HTMLTableRowElement HTMLTableSectionElement HTMLTitleElement HTMLUListElement",
   );
   Object.defineProperty(document, "adoptedStyleSheets", {
     get: () => {
@@ -2599,6 +2714,7 @@
       });
     }
   };
+  globalThis.__headless_chicken_arrived = (id, worked) => chunk("elements").arrived(id, worked);
   globalThis.__headless_chicken_pictured = (id, made) => chunk("canvas").pictured(id, made);
   // Bytes for a worker have to be of its own kind.
   const ownBytes = (v) => (host && typeof v === "object" && v ? new Uint8Array(v) : v);
@@ -2650,6 +2766,7 @@
   };
   globalThis.__headless_chicken_lifecycle = () => {
     for (const h of F.query(document.__h, "img[onload]", false)) heeded(wrap(h));
+    for (const h of F.query(document.__h, "link[onload]", false)) awaited(wrap(h));
     readyState = "interactive";
     document.dispatchEvent(new Event("readystatechange"));
     document.dispatchEvent(new Event("DOMContentLoaded", { bubbles: true }));

@@ -7,7 +7,7 @@ use std::time::Duration;
 use headless_chicken_dom::{Change, Geometry, NodeId};
 use headless_chicken_dom::{Document, Limits};
 use headless_chicken_js::{
-    JsConfig, PageEvent, PageLayout, PageRequest, PageResponse, Painter, ResourceLoader,
+    JsConfig, PageEvent, PageLayout, PageRequest, PageResponse, Painter, Purpose, ResourceLoader,
     TextExtent, Viewport,
 };
 use headless_chicken_net::{Connection, CookieJar, FetchError, RawResponse, Said};
@@ -251,11 +251,16 @@ impl ResourceLoader for NetLoader {
         self.requests.spawn_on(
             async move {
                 let url = request.url.clone();
-                let result = if request.image {
-                    let image = line.get(&url, Some(FileKind::Image)).await;
-                    image.map(|image| PageResponse {
-                        status: image.status,
-                        body: image.body,
+                let kind = match request.purpose {
+                    Purpose::Fetch => None,
+                    Purpose::Image => Some(FileKind::Image),
+                    Purpose::Stylesheet => Some(FileKind::Stylesheet),
+                    Purpose::Link => Some(FileKind::of(&url)),
+                };
+                let result = if kind.is_some() {
+                    line.get(&url, kind).await.map(|file| PageResponse {
+                        status: file.status,
+                        body: file.body,
                         headers: Vec::new(),
                         url: None,
                     })

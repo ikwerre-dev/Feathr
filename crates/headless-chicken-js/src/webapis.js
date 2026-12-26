@@ -646,6 +646,8 @@ __headless_chicken_withInternals((I) => {
   const DOMStringMap = nameOnly();
   const CSSStyleDeclaration = nameOnly();
   const Selection = nameOnly();
+  const SVGAElement = nameOnly();
+  const SVGGraphicsElement = nameOnly((value) => value?.nodeType === 1 && value.namespaceURI === "http://www.w3.org/2000/svg");
   const SVGAnimatedString = nameOnly();
   const Attr = nameOnly((value) => value?.nodeType === 2);
   const HTMLUnknownElement = nameOnly();
@@ -656,7 +658,7 @@ __headless_chicken_withInternals((I) => {
     HTMLObjectElement: "object", HTMLOListElement: "ol", HTMLOptGroupElement: "optgroup", HTMLParagraphElement: "p", HTMLPictureElement: "picture",
     HTMLPreElement: "pre", HTMLProgressElement: "progress", HTMLQuoteElement: /^(blockquote|q)$/, HTMLSourceElement: "source",
     HTMLTableElement: "table", HTMLTableCellElement: /^t[dh]$/, HTMLTableRowElement: "tr", HTMLTableSectionElement: /^t(head|body|foot)$/,
-    HTMLTitleElement: "title", HTMLTrackElement: "track", HTMLUListElement: "ul",
+    HTMLTitleElement: "title", HTMLUListElement: "ul",
   };
   const byTag = Object.fromEntries(
     Object.entries(TAGS).map(([name, tag]) => {
@@ -1116,7 +1118,7 @@ __headless_chicken_withInternals((I) => {
     TransitionEvent, AnimationEvent, SubmitEvent, WheelEvent, DragEvent, ClipboardEvent, CloseEvent, CompositionEvent,
     NodeList, HTMLCollection, NamedNodeMap, DOMTokenList, DOMStringMap, Attr, DocumentType, Range, Selection, HTMLUnknownElement,
     NodeFilter, TreeWalker, NodeIterator, DOMParser, XMLSerializer, doctype,
-    CSSStyleDeclaration, StyleSheet, CSSStyleSheet, StyleSheetList, CSSRule, SVGAnimatedString, 
+    CSSStyleDeclaration, StyleSheet, CSSStyleSheet, StyleSheetList, CSSRule, SVGAElement, SVGGraphicsElement, SVGAnimatedString, 
     ...byTag, Navigator, Location, Screen, Performance, IntersectionObserverEntry,
     AbortController, AbortSignal, FormData, TextEncoder, TextDecoder, DOMException,
     ReadableStream, WritableStream, TransformStream, TextDecoderStream, TextEncoderStream,

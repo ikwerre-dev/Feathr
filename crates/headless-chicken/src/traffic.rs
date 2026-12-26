@@ -30,7 +30,7 @@ pub enum FileKind {
 
 impl FileKind {
     /// What the end of an address says, for files a page needs to be drawn.
-    fn of(url: &Url) -> Self {
+    pub(crate) fn of(url: &Url) -> Self {
         let name = url.path().to_ascii_lowercase();
         match name.rsplit_once('.').map_or("", |(_, ending)| ending) {
             "css" => Self::Stylesheet,

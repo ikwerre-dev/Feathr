@@ -353,13 +353,39 @@ __headless_chicken_withInternals((I) => {
       el.dispatchEvent(new Event("load"));
     }, () => loaded(el));
   }
-  // Loads the frames that entered the page or got something else to show.
+  // Links scripts wait for: what each names, and the requests for those.
+  const named = new WeakMap();
+  const requests = new Map();
+  function arrived(id, worked) {
+    const done = requests.get(id);
+    requests.delete(id);
+    done?.(worked);
+  }
+  // Tells a link that its file is there, if anything will hear of it. The
+  // others are only loaded for screenshots and the layout.
+  function loadLink(el) {
+    later(() => {
+      if (!el.isConnected || !(I.listens(el, "load") || I.listens(el, "error"))) return;
+      const kind = ["stylesheet", "preload", "modulepreload", "prefetch"].find((rel) => el.relList.contains(rel));
+      const url = el.getAttribute("href") && el.href;
+      const name = `${kind} ${url}`;
+      if (!kind || !url || named.get(el) === name) return;
+      named.set(el, name);
+      const done = (worked) => named.get(el) === name && el.dispatchEvent(new Event(worked ? "load" : "error"));
+      // Nobody comes back to use what is only for the next page.
+      if (kind === "prefetch") done(true);
+      else requests.set(F.loadLink(url, kind === "stylesheet" || (kind === "preload" && el.as === "style")), done);
+    });
+  }
+
+  // Loads the frames and links that entered the page or name something else.
   function checkFrames(el) {
     if (el) waiting.add(el);
     for (const el of [...waiting]) {
       if (!el.isConnected) continue;
       waiting.delete(el);
-      loadFrame(el);
+      if (el.localName === "link") loadLink(el);
+      else loadFrame(el);
     }
     return waiting.size;
   }
@@ -367,6 +393,6 @@ __headless_chicken_withInternals((I) => {
   I.provide("elements", {
     ShadowRoot, attachShadow, shadowRoot, rootAt, assigned, slotOf, slotsMayChange, sheetChanged, adopt,
     adopted: (root) => sheetsOf.get(root),
-    dialog, popover, clicked, escape, opened, frame, checkFrames,
+    dialog, popover, clicked, escape, opened, frame, checkFrames, arrived,
   });
 });

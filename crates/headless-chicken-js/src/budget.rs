@@ -90,8 +90,8 @@ mod tests {
         std::thread::sleep(limit * 4);
         assert!(!budget.is_used_up());
 
-        budget.renew(limit);
         let started = Instant::now();
+        budget.renew(limit);
         while !budget.is_used_up() {
             std::hint::spin_loop();
         }

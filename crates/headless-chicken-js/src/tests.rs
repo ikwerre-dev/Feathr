@@ -2674,3 +2674,177 @@ fn modules_without_memory_or_time_leave_no_damage() {
     }
     assert_eq!(scripts.len(), 2);
 }
+
+#[test]
+fn links_have_a_list_of_relations() {
+    let (_, report) = run(
+        r##"<link rel="Preload  icon"><a rel=nofollow></a><p class=x></p><script>
+        const [link, a, p] = document.querySelectorAll("link, a, p");
+        console.log(link.relList.length, link.relList.contains("icon"), link.relList === link.relList);
+        console.log(["modulepreload", "PREFETCH", "stylesheet", "nonsense"].map((r) => link.relList.supports(r)).join());
+        a.relList.add("noopener");
+        console.log(a.rel, a.relList.supports("noopener"), a.relList.supports("stylesheet"));
+        a.relList = "me"; console.log(a.getAttribute("rel"), a.relList.value);
+        p.classList.value = "y z"; console.log(p.className);
+        try { p.classList.supports("y") } catch (e) { console.log(e.name) }
+    </script>"##,
+    );
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let console: Vec<_> = report.console.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(
+        console,
+        [
+            "2 true true",
+            "true,true,true,false",
+            "nofollow noopener true false",
+            "me me",
+            "y z",
+            "TypeError"
+        ]
+    );
+}
+
+#[test]
+fn links_say_when_their_file_is_there() {
+    let files = HashMap::from([
+        (
+            "https://headless-chicken.test/a.css".to_owned(),
+            "a{}".to_owned(),
+        ),
+        (
+            "https://headless-chicken.test/b.css".to_owned(),
+            "b{}".to_owned(),
+        ),
+    ]);
+    let html = r##"<link id=late rel=preload as=style href=/a.css onload="this.onload=null;this.rel='stylesheet';console.log('late')">
+        <link rel=stylesheet href=/quiet.css><script>
+        const add = (rel, href, after) => {
+            const link = document.createElement("link");
+            link.rel = rel;
+            link.href = href;
+            link.onload = () => console.log(rel, link.getAttribute("href"));
+            link.addEventListener("error", () => console.log("no", rel, href));
+            if (after !== false) document.head.append(link);
+            return link;
+        };
+        add("stylesheet", "/b.css");
+        add("stylesheet", "/missing.css");
+        add("prefetch", "/next.html");
+        add("icon", "/icon.png");
+        add("stylesheet", "/outside.css", false);
+        const moved = add("preload", "/a.css");
+        setTimeout(() => { moved.href = "/b.css" }, 100);
+    </script>"##;
+    let (doc, report) = run_with(html, Box::new(MapLoader(files)), &JsConfig::default());
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let mut console: Vec<_> = report.console.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(console.pop(), Some("preload /b.css"));
+    console.retain(|line| !line.starts_with("fetch failed"));
+    console.sort_unstable();
+    assert_eq!(
+        console,
+        [
+            "late",
+            "no stylesheet /missing.css",
+            "prefetch /next.html",
+            "preload /a.css",
+            "stylesheet /b.css"
+        ]
+    );
+    assert_eq!(doc.select("#late[rel=stylesheet]").unwrap().len(), 1);
+}
+
+#[test]
+fn links_cannot_load_without_end() {
+    let (_, report) = run(r##"<script>
+        let n = 0;
+        const link = document.createElement("link");
+        link.rel = "stylesheet";
+        link.onload = link.onerror = () => { link.href = `/${++n}.css` };
+        link.href = "/0.css";
+        document.head.append(link);
+        fetch("/x").catch(() => console.log("fetched"));
+    </script>"##);
+    assert!(
+        report.network_loads <= MAX_IMAGES + 1,
+        "{}",
+        report.network_loads
+    );
+    assert!(report.console.iter().any(|l| l.text == "fetched"));
+}
+
+#[test]
+fn texts_and_comments_have_neighbours() {
+    let (_, report) = run(r##"<p>one</p><script>
+        const p = document.querySelector("p");
+        const text = p.firstChild;
+        const mark = document.createComment("m");
+        text.after(mark);
+        mark.before("two", document.createElement("i"));
+        mark.after("end");
+        console.log(p.innerHTML);
+        // Nodes that are their own neighbours.
+        mark.after(mark.nextSibling);
+        mark.before(mark, text);
+        text.after(text);
+        console.log(p.innerHTML);
+        mark.replaceWith("x", mark);
+        console.log(p.innerHTML);
+        mark.replaceWith();
+        p.querySelector("i").replaceWith(...p.childNodes);
+        console.log(p.innerHTML);
+        document.createTextNode("free").replaceWith("nothing");
+
+        p.textContent = "chicken";
+        const word = p.firstChild;
+        const rest = word.splitText(4);
+        console.log(word.data, rest.data, rest.previousSibling === word);
+        word.insertData(0, "a ");
+        word.deleteData(2, 1);
+        word.replaceData(2, 99, "hen");
+        word.appendData("!");
+        console.log(word.data, word.substringData(2, 3));
+        try { word.splitText(99) } catch (e) { console.log(e.name) }
+    </script>"##);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let console: Vec<_> = report.console.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(
+        console,
+        [
+            "onetwo<i></i><!--m-->end",
+            "two<i></i><!--m-->oneend",
+            "two<i></i>x<!--m-->oneend",
+            "two<i></i>xoneend",
+            "chic ken true",
+            "a hen! hen",
+            "IndexSizeError",
+        ]
+    );
+}
+
+#[test]
+fn media_have_tracks_and_drawings_have_classes() {
+    let (_, report) = run(
+        r##"<video><track kind=captions srclang=en src=/a.vtt></video><svg><a href=/x></a></svg><script>
+        const [video, track, svg, a] = document.querySelectorAll("video, track, svg, svg a");
+        console.log(video.canPlayType("video/mp4") === "", track instanceof HTMLTrackElement);
+        console.log(track.track.cues, track.track.kind, track.track.mode, track.track === track.track);
+        console.log(video.textTracks.length, video.textTracks[0] === track.track, video.textTracks === video.textTracks);
+        video.currentTime = 3; video.paused = false; video.muted = true;
+        console.log(video.currentTime, video.paused, String(video.duration), video.volume, video.muted);
+        console.log(svg instanceof SVGGraphicsElement, a instanceof SVGAElement, typeof a.href);
+    </script>"##,
+    );
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let console: Vec<_> = report.console.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(
+        console,
+        [
+            "true true",
+            "null captions disabled true",
+            "1 true true",
+            "3 true NaN 1 true",
+            "true false string"
+        ]
+    );
+}
